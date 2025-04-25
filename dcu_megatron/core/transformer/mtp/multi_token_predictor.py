@@ -46,7 +46,6 @@ class MultiTokenPredictor(MegatronModule):
             rotary_percent: float = 1.0,
             rotary_base: int = 10000,
             seq_len_interpolation_factor: Optional[float] = None,
-            share_mtp_embedding_and_output_weight=True,
             recompute_mtp_norm=False,
             recompute_mtp_layer=False,
             add_output_layer_bias=False
@@ -65,19 +64,9 @@ class MultiTokenPredictor(MegatronModule):
         self.parallel_output = parallel_output
         self.position_embedding_type = position_embedding_type
         
-        # share with main model
-        self.share_mtp_embedding_and_output_weight = share_mtp_embedding_and_output_weight
         self.recompute_layer_norm = recompute_mtp_norm
         self.recompute_mtp_layer = recompute_mtp_layer
         self.add_output_layer_bias = add_output_layer_bias
-
-        self.embedding = LanguageModelEmbedding(
-            config=self.config,
-            vocab_size=self.vocab_size,
-            max_sequence_length=self.max_sequence_length,
-            position_embedding_type=self.position_embedding_type,
-            skip_weight_param_allocation=self.pre_process and self.share_mtp_embedding_and_output_weight
-        )
 
         if self.position_embedding_type == 'rope':
             self.rotary_pos_emb = RotaryEmbedding(
@@ -138,23 +127,6 @@ class MultiTokenPredictor(MegatronModule):
             self.embedding_activation_buffer = None
             self.grad_output_buffer = None
 
-        if int(os.getenv("USE_FLUX_OVERLAP", "0")):
-            column_parallel_linear_impl = FluxColumnParallelLinear
-        else:
-            column_parallel_linear_impl = tensor_parallel.ColumnParallelLinear
-        self.output_layer = column_parallel_linear_impl(
-                self.config.hidden_size,
-                self.vocab_size,
-                config=self.config,
-                init_method=self.config.init_method,
-                bias=False,
-                skip_bias_add=False,
-                gather_output=not self.parallel_output,
-                skip_weight_param_allocation=self.share_mtp_embedding_and_output_weight,
-                embedding_activation_buffer=self.embedding_activation_buffer,
-                grad_output_buffer=self.grad_output_buffer,
-            )
-
     def forward(
             self,
             hidden_input_ids: Tensor,
@@ -165,16 +137,16 @@ class MultiTokenPredictor(MegatronModule):
             inference_params: InferenceParams = None,
             packed_seq_params: PackedSeqParams = None,
             extra_block_kwargs: dict = None,
-            embeding_weight: Optional[torch.Tensor] = None,
-            output_weight: Optional[torch.Tensor] = None,
+            embedding_layer=None,
+            output_layer=None,
+            output_weight=None
     ):
         """Forward function of the MTP module"""
 
         # Decoder embedding.
-        decoder_input = self.embedding(
+        decoder_input = embedding(
             input_ids=embed_input_ids,
             position_ids=position_ids,
-            weight=embeding_weight,
         )
 
         # Rotary positional embeddings (embedding is None for PP intermediate devices)
@@ -251,7 +223,7 @@ class MultiTokenPredictor(MegatronModule):
         else:
             finalnorm_output = hidden_states
 
-        logits, _ = self.output_layer(finalnorm_output, weight=output_weight)
+        logits, _ = output_layer(finalnorm_output, weight=output_weight)
 
         if self.recompute_layer_norm:
             self.finalnorm_ckpt.discard_output()
