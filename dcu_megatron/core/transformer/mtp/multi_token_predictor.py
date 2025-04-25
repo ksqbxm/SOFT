@@ -144,7 +144,7 @@ class MultiTokenPredictor(MegatronModule):
         """Forward function of the MTP module"""
 
         # Decoder embedding.
-        decoder_input = embedding(
+        decoder_input = embedding_layer(
             input_ids=embed_input_ids,
             position_ids=position_ids,
         )
