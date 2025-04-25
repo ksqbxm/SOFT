@@ -5,7 +5,7 @@ import warnings
 from functools import wraps
 from typing import Callable, List, Optional
 
-if int(os.getenv("USE_FLUX_OVERLAP", "0"))
+if int(os.getenv("USE_FLUX_OVERLAP", "0")):
     try:
         import flux
         from dcu_megatron.core.utils import is_flux_min_version
@@ -53,7 +53,6 @@ from megatron.core.tensor_parallel.layers import (
     linear_with_frozen_weight,
     linear_with_grad_accumulation_and_async_allreduce
 )
-
 
 _grad_accum_fusion_available = True
 try:
