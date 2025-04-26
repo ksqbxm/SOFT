@@ -4,6 +4,7 @@ import torch
 
 from megatron.core import parallel_state
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
+from megatron.core.models.common.language_module.language_module import LanguageModule
 from megatron.core.utils import make_tp_sharded_tensor_for_checkpoint
 
 
@@ -27,7 +28,7 @@ def setup_embeddings_and_output_layer(self) -> None:
     # So we need to copy embedding weights from pre processing stage as initial parameters
     # in these cases.
     if not self.share_embeddings_and_output_weights and not getattr(
-        self.config, 'num_nextn_predict_layers', 0
+        self.config, 'mtp_num_layers', 0
     ):
         return
 
@@ -41,10 +42,10 @@ def setup_embeddings_and_output_layer(self) -> None:
     if parallel_state.is_pipeline_first_stage() and self.pre_process and not self.post_process:
         self.shared_embedding_or_output_weight().shared_embedding = True
 
-    if self.post_process and not self.pre_process:
+    if (self.post_process or getattr(self, 'mtp_process', False)) and not self.pre_process:
         assert not parallel_state.is_pipeline_first_stage()
-        # set word_embeddings weights to 0 here, then copy first
-        # stage's weights using all_reduce below.
+        # set weights of the duplicated embedding to 0 here,
+        # then copy weights from pre processing stage using all_reduce below.
         weight = self.shared_embedding_or_output_weight()
         weight.data.fill_(0)
         weight.shared = True
@@ -114,7 +115,7 @@ def tie_embeddings_and_output_weights_state_dict(
     # layer in mtp process stage. In this case, if share_embeddings_and_output_weights is True,
     # the shared weights will be stored in embedding layer, and output layer will not have
     # any weight.
-    if self.post_process and getattr(self, 'num_nextn_predict_layers', False):
+    if getattr(self, 'mtp_process', False):
         # No output layer
         assert output_layer_weight_key not in sharded_state_dict, sharded_state_dict.keys()
         return
