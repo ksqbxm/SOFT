@@ -5,8 +5,6 @@ import types
 import argparse
 import torch
 
-from .adaptor_arguments import get_adaptor_args
-
 
 class MegatronAdaptation:
     """
