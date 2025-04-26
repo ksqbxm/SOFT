@@ -24,16 +24,6 @@ class MegatronAdaptation:
             adaptation.execute()
         MegatronAdaptation.apply()
 
-        # from .patch_utils import MegatronPatchesManager
-        
-        # args = get_adaptor_args()
-        # for feature in FEATURES_LIST:
-        #     if (getattr(args, feature.feature_name, None) and feature.optimization_level > 0) or feature.optimization_level == 0:
-        #         feature.register_patches(MegatronPatchesManager, args)
-        # MindSpeedPatchesManager.apply_patches()
-
-        # MegatronAdaptation.post_execute()
-
     @classmethod
     def register(cls, orig_func_name, new_func=None, force_patch=False, create_dummy=False, apply_wrapper=False, remove_origin_wrappers=False):
         """
