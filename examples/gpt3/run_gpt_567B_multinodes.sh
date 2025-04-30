@@ -5,11 +5,11 @@ do
     fi
 done
 
-mpirun -np 512 --hostfile hostfile_gpt_567B \
+mpirun -np 1024 --hostfile hostfile_gpt_567B \
               --allow-run-as-root \
               --bind-to none \
               --mca plm_rsh_no_tree_spawn 1 \
-              train_gpt_567B_multinodes.sh node059 --profiling=$profiling > output.log 2>&1
+              train_gpt_567B_multinodes.sh node059 --profiling=$profiling > log-1024nodes-`date +%F-%H%M`.log 2>&1
 
 wait
 

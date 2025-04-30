@@ -93,11 +93,11 @@ TRAINING_ARGS=(
     --global-batch-size 256
     --lr 1e-4
     --train-iters 10
-    --lr-decay-iters 320000
+    --lr-decay-iters 10000
     --lr-decay-style cosine
-    --min-lr 1.0e-5
+    --min-lr 1.0e-6
     --weight-decay 0.1
-    --lr-warmup-iters 500
+    --lr-warmup-iters 2000
     --clip-grad 1.0
     --bf16
     --overlap-param-gather
@@ -126,6 +126,7 @@ MODEL_PARALLEL_ARGS=(
     --pipeline-model-parallel-size 1
     --expert-model-parallel-size 4
     --expert-tensor-parallel-size 2
+    --context-parallel-size 1
     --use-distributed-optimizer
     --sequence-parallel
 )
@@ -173,42 +174,34 @@ fi
 case ${LOCAL_RANK} in
 [0])
   export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-  ${APP}
-  #numactl --cpunodebind=0 --membind=0 ${APP}
+  numactl --cpunodebind=0 --membind=0 ${APP}
   ;;
 [1])
   export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-  ${APP}
-  #numactl --cpunodebind=1 --membind=1 ${APP}
+  numactl --cpunodebind=1 --membind=1 ${APP}
   ;;
 [2])
   export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-  ${APP}
-  #numactl --cpunodebind=2 --membind=2 ${APP}
+  numactl --cpunodebind=2 --membind=2 ${APP}
   ;;
 [3])
   export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-  ${APP}
-  #numactl --cpunodebind=3 --membind=3 ${APP}
+  numactl --cpunodebind=3 --membind=3 ${APP}
   ;;
 [4])
   export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-  ${APP}
-  #numactl --cpunodebind=4 --membind=4 ${APP}
+  numactl --cpunodebind=4 --membind=4 ${APP}
   ;;
 [5])
   export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-  ${APP}
-  #numactl --cpunodebind=5 --membind=5 ${APP}
+  numactl --cpunodebind=5 --membind=5 ${APP}
   ;;
 [6])
   export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-  ${APP}
-  #numactl --cpunodebind=6 --membind=6 ${APP}
+  numactl --cpunodebind=6 --membind=6 ${APP}
   ;;
 [7])
   export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-  ${APP}
-  #numactl --cpunodebind=7 --membind=7 ${APP}
+  numactl --cpunodebind=7 --membind=7 ${APP}
   ;;
 esac

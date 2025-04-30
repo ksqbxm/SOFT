@@ -170,7 +170,7 @@ def model_provider(
             rope_scaling=args.use_rope_scaling,
             mtp_block_spec=mtp_block_spec,
         )
-
+    print_rank_0(model)
     return model
 
 
