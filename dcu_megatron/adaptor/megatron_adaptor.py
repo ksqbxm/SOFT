@@ -89,9 +89,12 @@ class CoreAdaptation(MegatronAdaptationABC):
         pass
 
     def patch_core_models(self):
-        from ..core.models.gpt.gpt_model import gpt_model_forward
+        from ..core.models.gpt.gpt_model import gpt_model_init_wrapper, gpt_model_forward
 
         # GPT Model
+        MegatronAdaptation.register('megatron.core.models.gpt.gpt_model.GPTModel.__init__',
+                                    gpt_model_init_wrapper,
+                                    apply_wrapper=True)
         MegatronAdaptation.register('megatron.core.models.gpt.gpt_model.GPTModel.forward',
                                     gpt_model_forward)
 
@@ -171,8 +174,6 @@ class CoreAdaptation(MegatronAdaptationABC):
                                         FluxRowParallelLinear)
             MegatronAdaptation.register("megatron.core.models.gpt.gpt_layer_specs.get_gpt_layer_with_transformer_engine_spec",
                                         get_gpt_layer_with_flux_spec)
-            MegatronAdaptation.register("megatron.core.tensor_parallel.layers",
-                                        FluxColumnParallelLinear)
 
     def patch_pipeline_parallel(self):
         pass
