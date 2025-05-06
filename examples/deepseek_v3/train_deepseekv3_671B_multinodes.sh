@@ -36,7 +36,7 @@ export NCCL_TOPO_FILE="./topo-input.xml"
 
 # enable BatchLinear
 export GROUPED_GEMM_BatchLinear=1
-export MP_PP0_LAYERS=2 # 是否使能视实际情况而定
+export MP_PP0_LAYERS=5 # 是否使能视实际情况而定
 
 ### BASE CONFIG ###
 MODEL_SIZE=A37B
