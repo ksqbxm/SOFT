@@ -114,8 +114,8 @@ moe_options=" \
     --moe-pad-expert-input-to-capacity \
     --moe-token-dispatcher-type alltoall \
     --moe-router-topk ${ROUTER_TOPK} \
-    --moe-router-group-topk 2 \
-    --moe-router-num-groups 4 \
+    --moe-router-group-topk 1 \
+    --moe-router-num-groups 1 \
     --num-experts ${NUM_EXPERTS} \
     --expert-model-parallel-size ${EP} \
     --expert-tensor-parallel-size ${ETP} \
