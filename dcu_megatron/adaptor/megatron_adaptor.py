@@ -165,7 +165,7 @@ class CoreAdaptation(MegatronAdaptationABC):
 
         # flux
         if int(os.getenv("USE_FLUX_OVERLAP", "0")):
-            from ..core.tensor_parallel import (
+            from ..core.tensor_parallel.layers import (
                 FluxColumnParallelLinear,
                 FluxRowParallelLinear
             )
