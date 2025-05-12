@@ -2,17 +2,20 @@
 
 for para in $*
 do
-    if [[ $para == --profiling* ]];then
+    if [[ $para == --data_path* ]];then
+        data_path=${para#*=}
+    elif [[ $para == --tokenizer_path* ]];then
+        tokenizer_path=${para#*=}
+    elif [[ $para == --checkpoint_path* ]];then
+        checkpoint_path=${para#*=}
+    elif [[ $para == --profiling* ]];then
         profiling=${para#*=}
     fi
 done
 
-# Runs DeepseekV3 671B model
-source /opt/dtk/env.sh
-
 # default env
 DIST_URL=${1}
-DIST_PORT=25900
+DIST_PORT=${2}
 RANK=$OMPI_COMM_WORLD_RANK
 LOCAL_RANK=$OMPI_COMM_WORLD_LOCAL_RANK
 WORLD_SIZE=$OMPI_COMM_WORLD_SIZE
@@ -32,7 +35,7 @@ export NCCL_NET_GDR_LEVEL=7
 export NCCL_NET_GDR_READ=1
 export RCCL_SDMA_COPY_ENABLE=0
 export NCCL_IB_HCA=mlx5_2:1,mlx5_3:1,mlx5_4:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_9:1
-export NCCL_TOPO_FILE="./topo-input.xml"
+export NCCL_TOPO_FILE="${MEGATRON_PATH}/topo-input.xml"
 
 # enable BatchLinear
 export GROUPED_GEMM_BatchLinear=1
@@ -51,7 +54,7 @@ PR=bf16
 
 ### PARALLEL / BOOL OPTION ###
 TP=1
-PP=2
+PP=1
 CP=1
 ETP=1
 EP=4
@@ -65,17 +68,17 @@ SFT=false
 AC=none
 OPTIMIZER_OFFLOAD=false
 SAVE_INTERVAL=500
-DATASET_PATH="path to mmap_deepseekv3_datasets_text_document"
-VALID_DATASET_PATH="path to mmap_deepseekv3_datasets_text_document"
-PRETRAIN_CHECKPOINT_PATH="./output"
-TOKENIZER_MODEL_PATH="path to deepseekv3_dataset"
+DATASET_PATH=${data_path}
+VALID_DATASET_PATH=${data_path}
+PRETRAIN_CHECKPOINT_PATH=${checkpoint_path}
+TOKENIZER_MODEL_PATH=${tokenizer_path}
 
 # the following two values will not be used when SFT is true
 TRAIN_TOKENS=$((10000 * ${GLOBAL_BATCH_SIZE} * ${SEQ_LEN}))
 WARMUP_TOKENS=$((2000 * ${GLOBAL_BATCH_SIZE} * ${SEQ_LEN}))
 ###############################
 
-OUTPUT_BASEPATH=./output
+OUTPUT_BASEPATH=${checkpoint_path}
 ### OTHERS ###
 
 if [ $FL = true ]; then
@@ -389,7 +392,7 @@ TORCH_PROFIE_ARGS="  \
     --profile-ranks 0 1 2 3 4 5 6 7 \
     --profile-step-start 3 \
     --profile-step-end 4 \
-    --profile-dir torch_prof_deepseekv3_4nodes_tp2-pp2-ep16-etp1-cp1 \
+    --profile-dir torch_prof_deepseekv3_1nodes_tp1-pp1-ep4-etp1-cp1 \
     --use-pytorch-profiler \
 "
 
