@@ -32,16 +32,6 @@ export HSA_FORCE_FINE_GRAIN_PCIE=1
 export OMP_NUM_THREADS=1
 export GPU_MAX_HW_QUEUES=10
 
-# nccl env
-export NCCL_ALGO=Ring
-export NCCL_MIN_NCHANNELS=32
-export NCCL_MAX_NCHANNELS=32
-export NCCL_NET_GDR_LEVEL=7
-export NCCL_NET_GDR_READ=1
-export RCCL_SDMA_COPY_ENABLE=0
-export NCCL_IB_HCA=mlx5_2:1,mlx5_3:1,mlx5_4:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_9:1
-export NCCL_TOPO_FILE="${MEGATRON_PATH}/topo-input.xml"
-
 # enable BatchLinear
 export GROUPED_GEMM_BatchLinear=1
 
@@ -56,11 +46,11 @@ MODEL_ARGS=(
     --use-mcore-models
     --disable-bias-linear
     --seq-length 4096
-    --max-position-embeddings 65536
-    --num-layers 56
-    --hidden-size 6144
-    --ffn-hidden-size 16384
-    --num-attention-heads 48
+    --max-position-embeddings 32768
+    --num-layers 32
+    --hidden-size 4096
+    --ffn-hidden-size 14336
+    --num-attention-heads 32
     --init-method-std 0.01
     --attention-dropout 0.0
     --hidden-dropout 0.0
@@ -80,7 +70,7 @@ MOE_ARGS=(
     --num-experts 8
     --moe-router-topk 2
     --moe-router-load-balancing-type aux_loss
-    --moe-aux-loss-coeff 1e-3
+    --moe-aux-loss-coeff 1e-2
     --moe-token-dispatcher-type alltoall
     --moe-expert-capacity-factor 0.5
     --moe-pad-expert-input-to-capacity
@@ -111,8 +101,8 @@ TRAINING_ARGS=(
 )
 
 MODEL_PARALLEL_ARGS=(
-    --tensor-model-parallel-size 4
-    --pipeline-model-parallel-size 8
+    --tensor-model-parallel-size 2
+    --pipeline-model-parallel-size 4
     --expert-model-parallel-size 8
     --expert-tensor-parallel-size 1
     --context-parallel-size 1
@@ -136,10 +126,10 @@ LOGGING_ARGS=(
 
 TORCH_PROFIE_ARGS=(
     --profile
-    --profile-ranks 0 1 2 3 4 5 6 7
+    --profile-ranks 0 1 2 3 8 9 10 11 
     --profile-step-start 3
     --profile-step-end 4
-    --profile-dir torch_prof_mixtral8x22B_8nodes_tp4-pp8-ep8-etp1-cp1
+    --profile-dir torch_prof_mixtral8x7B_4nodes_tp2-pp4-ep8-etp1-cp1
     --use-pytorch-profiler
 )
 
@@ -154,7 +144,7 @@ HIP_PROFIE_ARGS=(
 if [ -n "${WANDB_API_KEY}" ]; then
     LOGGING_ARGS+=(
         --wandb-project ${WANDB_PROJECT:-"Mixtral"}
-        --wandb-exp-name ${WANDB_NAME:-"Mixtral_8x22B"}
+        --wandb-exp-name ${WANDB_NAME:-"Mixtral_8x7B"}
     )
 fi
 
