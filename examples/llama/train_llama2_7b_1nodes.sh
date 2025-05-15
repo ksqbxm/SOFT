@@ -158,37 +158,14 @@ elif [[ $profiling == "hip" ]]; then
 fi
 
 #for hygon cpu
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 
 case ${LOCAL_RANK} in
-[0])
-  export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-  numactl --cpunodebind=0 --membind=0 ${APP}
-  ;;
-[1])
-  export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-  numactl --cpunodebind=1 --membind=1 ${APP}
-  ;;
-[2])
-  export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-  numactl --cpunodebind=2 --membind=2 ${APP}
-  ;;
-[3])
-  export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-  numactl --cpunodebind=3 --membind=3 ${APP}
-  ;;
-[4])
-  export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-  numactl --cpunodebind=4 --membind=4 ${APP}
-  ;;
-[5])
-  export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-  numactl --cpunodebind=5 --membind=5 ${APP}
-  ;;
-[6])
-  export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-  numactl --cpunodebind=6 --membind=6 ${APP}
-  ;;
-[7])
-  export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-  numactl --cpunodebind=7 --membind=7 ${APP}
-  ;;
+    0) numactl --cpunodebind=0 --membind=0 ${APP} ;;
+    1) numactl --cpunodebind=1 --membind=1 ${APP} ;;
+    2) numactl --cpunodebind=2 --membind=2 ${APP} ;;
+    3) numactl --cpunodebind=3 --membind=3 ${APP} ;;
+    4) numactl --cpunodebind=4 --membind=4 ${APP} ;;
+    5) numactl --cpunodebind=5 --membind=5 ${APP} ;;
+    6) numactl --cpunodebind=6 --membind=6 ${APP} ;;
+    7) numactl --cpunodebind=7 --membind=7 ${APP} ;;
 esac
