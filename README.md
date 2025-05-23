@@ -71,6 +71,9 @@ def unpermute(
 
 
 ### 使用方式
+
+建议优先使用core0.12.0版本
+
 在使用时，进入到examples目录下，有相关模型执行脚本，所用数据集请自行下载：https://r0ddbu55vzx.feishu.cn/drive/folder/ZxHHfCoX4lg75td2hTqcmiAin3g
 ```
 examples/
