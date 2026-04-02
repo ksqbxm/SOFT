@@ -140,6 +140,7 @@ class TransformerBlock(MegatronModule):
                     self.config.num_layers,
                     self.config.cpu_offloading_activations,
                     self.config.cpu_offloading_weights,
+                    double_buffering = False,
                 )
             )
             self.config._cpu_offloading_context = (

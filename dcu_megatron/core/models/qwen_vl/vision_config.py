@@ -15,7 +15,7 @@ import torch
 from typing import List
 from dataclasses import dataclass, field
 from megatron.core.transformer import TransformerConfig
-from megatron.training.activations import quick_gelu
+from megatron.core.activations import quick_gelu
 from megatron.core import parallel_state
 
 
