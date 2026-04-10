@@ -193,7 +193,7 @@ class AGLinear(torch.autograd.Function):
                         allocate_output_on_init=False,
                     )
 
-            output = torch.empty((sequence_len * tp_group.size(), weight.shape[0]),
+            output = torch.empty((sequence_len * batch_size * tp_group.size(), weight.shape[0]),
                                  dtype=input.dtype,
                                  device=torch.cuda.current_device())
             output = fw_ag_gemm_op.forward(
@@ -656,6 +656,8 @@ class LinearRS(torch.autograd.Function):
                 total_grad_output = bw_ag_gemm_op.gather_input()
             else:
                 total_grad_output = grad_output
+            if input.dim() == 3:
+                input = input.view(input.shape[0]*input.shape[1], input.shape[2])
             total_grad_output, total_input = prepare_input_tensors_for_wgrad_compute(
                 total_grad_output, input
             )
