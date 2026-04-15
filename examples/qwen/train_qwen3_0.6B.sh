@@ -62,7 +62,7 @@ GPT_MODEL_ARGS=(
     --hidden-size 1024
     --ffn-hidden-size 3072
     --num-attention-heads 16
-    --kv-channel 128
+    --kv-channels 128
     --max-position-embeddings 32768
     --num-query-groups 8
     --group-query-attention
