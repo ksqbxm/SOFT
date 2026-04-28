@@ -2,7 +2,10 @@ import logging
 
 import torch
 
-from megatron.core import parallel_state
+from megatron.core.pipeline_parallel.utils import (
+    is_pp_first_stage,
+    is_vp_first_stage,
+)
 from megatron.training.utils import unwrap_model
 
 
