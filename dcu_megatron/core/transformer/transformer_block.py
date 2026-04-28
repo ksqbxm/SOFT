@@ -448,6 +448,7 @@ class TransformerBlock(MegatronCoreTransformerBlock):
                         context,
                         context_mask,
                         rotary_pos_emb,
+                        padding_mask,
                     )
 
         elif self.config.recompute_method == 'block':
@@ -507,6 +508,7 @@ class TransformerBlock(MegatronCoreTransformerBlock):
                             context,
                             context_mask,
                             rotary_pos_emb,
+                            padding_mask,
                         )
         else:
             raise ValueError("Invalid activation recompute method.")
