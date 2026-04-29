@@ -1,0 +1,11 @@
+{
+  "performance":
+  {
+    "test_llama2_7b_tp2_pp2_seq1f1b": "210",
+    "test_llama2_7b_tp1_pp2_seq1f1b": "220"
+  },
+  "accuracy":
+  {
+
+  }
+}
