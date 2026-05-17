@@ -276,6 +276,7 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
             second_model = model_provider_func(
                 pre_process=False,
                 post_process=is_pp_first_stage(pg_collection.pp),
+                vp_stage=0,
                 config=config,
                 pg_collection=pg_collection,
             )
@@ -288,6 +289,7 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
             model = model_provider_func(
                 pre_process=pre_process,
                 post_process=post_process,
+                vp_stage=1,
                 config=config,
                 pg_collection=pg_collection,
             )
