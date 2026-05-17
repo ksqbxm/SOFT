@@ -64,7 +64,7 @@ class RiPipeFeature(AbstractFeature):
 
         if getattr(args, 'recompute_in_bubble', False) or getattr(args, 'recompute_in_advance', False):
             assert args.schedule_method == "ripipe", "--recompute-in-bubble or --recompute-in-advance requires --schedule-method=ripipe"
-        
+
         # Feature-specific validation and argument adjustments.
         if getattr(args, 'recompute_in_advance', False):
             # Check incompatible features.
@@ -79,11 +79,11 @@ class RiPipeFeature(AbstractFeature):
                 incompatible_features_for_advance.append("no-align-grad-reduce")
             if getattr(args, 'no_overlap_p2p_communication', False):
                 incompatible_features_for_advance.append("no-overlap-p2p-communication")
-            
+
             if incompatible_features_for_advance:
                 incompatible_str = ", ".join(incompatible_features_for_advance)
                 raise AssertionError(f'--recompute-in-advance is not compatible with {incompatible_str}')
-            
+
             # Feature-specific validation.
             if getattr(args, 'recompute_method', None) == "uniform":
                 raise AssertionError('recompute_in_advance does not support uniform recompute_method')
@@ -101,7 +101,7 @@ class RiPipeFeature(AbstractFeature):
                 args.recompute_modules = ['mlp']
             elif 'mlp' not in args.recompute_modules:
                 args.recompute_modules.append('mlp')
-            
+
         if getattr(args, 'recompute_in_bubble', False):
             # Check incompatible features.
             incompatible_features_for_bubble = []
@@ -125,11 +125,11 @@ class RiPipeFeature(AbstractFeature):
                     incompatible_features_for_bubble.append("--moe-adaptive-recompute-activation")
                 if 'experts' in args.recompute_modules or 'moe' in args.recompute_modules:
                     incompatible_features_for_bubble.append("--moe-layer-recompute")
-            
+
             if incompatible_features_for_bubble:
                 incompatible_str = ", ".join(incompatible_features_for_bubble)
                 raise AssertionError(f'--recompute-in-bubble is not compatible with {incompatible_str}')
-            
+
             # Feature-specific validation.
             if getattr(args, 'recompute_num_layers', None):
                 raise AssertionError('recompute_num_layers must be None or 0 when using recompute_in_bubble')

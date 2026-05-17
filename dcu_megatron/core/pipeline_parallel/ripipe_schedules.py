@@ -576,7 +576,7 @@ def forward_backward_ripipe_pipelining(
         backward_step_helper_postprocess(virtual_microbatch_id)
 
         return input_tensor_grad
-                
+
     def forward_backward_helper_wrapper(
         f_virtual_microbatch_id=None,
         b_virtual_microbatch_id=None,
@@ -1097,7 +1097,7 @@ def forward_backward_ripipe_pipelining(
                 input_tensors[next_forward_model_chunk_id].append(input_tensor)
             if recv_next:
                 output_tensor_grads[next_backward_model_chunk_id].append(output_tensor_grad)
-            
+
         # ripipe related, actually do the recomputation.
         # Need to recompute in both p2p comm overlap and non-overlap cases
         if args.recompute_in_advance or args.recompute_in_bubble:
@@ -1107,7 +1107,7 @@ def forward_backward_ripipe_pipelining(
             # TODO: remove chunk_list[0]) > 0
             if len(pipeline_checkpoint_manager.chunk_list[vpp_rank]) > 0:
                 pipeline_checkpoint_manager.recompute_next(vpp_rank)
-                
+
     deallocate_output_tensor(output_tensor, config.deallocate_pipeline_outputs)
     nvtx_range_pop(suffix="steady")
 
@@ -1130,7 +1130,7 @@ def forward_backward_ripipe_pipelining(
             if len(pipeline_checkpoint_manager.chunk_list[0]) > 0:
                 pipeline_checkpoint_manager.recompute_next_force(0)
             parallel_state.set_virtual_pipeline_model_parallel_rank(old_vpp_rank)
-        
+
         if bwd_wait_handles is not None:
             for bwd_wait_handle in bwd_wait_handles.values():
                 bwd_wait_handle.wait()
@@ -1221,7 +1221,7 @@ def forward_backward_ripipe_pipelining(
                 # TODO: remove chunk_list[0]) > 0
                 if len(pipeline_checkpoint_manager.chunk_list[vpp_rank]) > 0:
                     pipeline_checkpoint_manager.recompute_next(vpp_rank)
-                
+
             # ripipe related, use async communication
             if config.overlap_p2p_comm and bwd_wait_handles is not None:
                 if isinstance(bwd_wait_handles, dict):
@@ -1291,7 +1291,7 @@ def forward_backward_ripipe_pipelining(
     if args.recompute_in_bubble or args.recompute_in_advance:
         # Check that all recompute operations are completed at the end of iteration
         pipeline_checkpoint_manager.iter_fin()
-    
+
     return forward_data_store
 
 
