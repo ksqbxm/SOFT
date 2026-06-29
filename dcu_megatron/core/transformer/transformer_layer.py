@@ -328,4 +328,7 @@ class TransformerLayer():
 
     def backward_dw(self):
         self.self_attention.backward_dw()
+        if self.is_moe_layer:
+            self.mlp.backward_dw(routed_experts=True, shared_experts=True)
+            return
         self.mlp.backward_dw()
