@@ -227,7 +227,7 @@ class CoreAdaptation(MegatronAdaptationABC):
     def patch_core_transformers(self):
         from ..core.transformer.transformer_config import transformer_config_post_init_wrapper
         from ..core.transformer.moe.moe_layer import moe_layer_init_wrapper, moe_layer_forward_wrapper
-        from ..core.transformer.attention import attention_init_wrapper, SelfAttention
+        from ..core.transformer.attention import attention_init_wrapper
         from ..core.transformer.moe.experts import te_grouped_mlp_init_wrapper
         from ..core.transformer.transformer_layer import transformer_layer_init_wrapper
         from ..core.transformer.mlp import mlp_init_wrapper
@@ -241,9 +241,6 @@ class CoreAdaptation(MegatronAdaptationABC):
                                     moe_layer_init_wrapper)
         MegatronAdaptation.register('megatron.core.transformer.moe.moe_layer.MoELayer.forward',
                                     moe_layer_forward_wrapper)
-        # use_qk_norm
-        MegatronAdaptation.register('megatron.core.transformer.attention.SelfAttention.get_query_key_value_tensors',
-                                    SelfAttention.get_query_key_value_tensors)
         # fused gelu and mul
         MegatronAdaptation.register('megatron.core.transformer.moe.experts.TEGroupedMLP.forward',
                                     TEGroupedMLP.forward)

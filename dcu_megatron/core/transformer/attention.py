@@ -3,7 +3,6 @@ from typing import Optional, Tuple, Union
 from functools import wraps
 
 import torch
-import transformer_engine as te
 from torch import Tensor
 from megatron.training import get_args
 from megatron.core.inference.contexts import BaseInferenceContext
@@ -13,57 +12,20 @@ from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.utils import (
     deprecate_inference_params,
     is_fa_min_version,
-    is_te_min_version,
     nvtx_range_pop,
     nvtx_range_push,
-    divide,
-    get_pg_size,
 )
 
-from abc import ABC
-from megatron.core.transformer.attention import SelfAttentionSubmodules, CrossAttentionSubmodules
-from megatron.core.transformer.module import MegatronModule
-from megatron.core.transformer.enums import AttnMaskType
-from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from flash_attn.flash_attn_interface import _flash_attn_varlen_forward, _flash_attn_varlen_backward
-from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import (
     _yarn_get_concentration_factor_from_config,
 )
+from megatron.core.transformer.attention import HAVE_FA3
 
 try:
     from einops import rearrange
 except ImportError:
     rearrange = None
-
-try:
-    import transformer_engine  # pylint: disable=unused-import
-
-    HAVE_TE = True
-    from megatron.core.extensions.transformer_engine import (
-        SplitAlongDim,
-        TELinear,
-        set_save_original_input,
-    )
-except ImportError:
-    HAVE_TE = False
-    SplitAlongDim, TELinear, set_save_original_input = None, None, None
-
-try:
-    from flashattn_hopper.flash_attn_interface import _flash_attn_forward
-    from flashattn_hopper.flash_attn_interface import (
-        flash_attn_with_kvcache as flash_attn3_with_kvcache,
-    )
-
-    HAVE_FA3 = True
-except:
-    HAVE_FA3 = False
-
-try:
-    from megatron.core.extensions.transformer_engine import SplitAlongDim
-except ImportError:
-    SplitAlongDim = None
 
 try:
     from transformer_engine.pytorch.attention.rope import apply_fused_qkv_rotary_pos_emb
@@ -1027,67 +989,3 @@ class Attention():
         nvtx_range_pop(suffix="linear_proj")
 
         return output, bias
-
-
-class SelfAttention:
-    def get_query_key_value_tensors(self, hidden_states, key_value_states=None, split_qkv=True):
-        """
-        Derives `query`, `key` and `value` tensors from `hidden_states`. If `split_qkv=False`, then
-        the unsplit mixed_qkv tensor is returned.
-        """
-        # Attention heads [sq, b, h] --> [sq, b, ng * (np/ng + 2) * hn)]
-        mixed_qkv, _ = self.linear_qkv(hidden_states)
-
-        # [sq, b, hp] --> [sq, b, ng, (np/ng + 2) * hn]
-        new_tensor_shape = mixed_qkv.size()[:-1] + (
-            self.num_query_groups_per_partition,
-            (
-                (self.num_attention_heads_per_partition // self.num_query_groups_per_partition + 2)
-                * self.hidden_size_per_attention_head
-            ),
-        )
-        mixed_qkv = mixed_qkv.view(*new_tensor_shape)
-
-        split_arg_list = [
-            (
-                self.num_attention_heads_per_partition
-                // self.num_query_groups_per_partition
-                * self.hidden_size_per_attention_head
-            ),
-            self.hidden_size_per_attention_head,
-            self.hidden_size_per_attention_head,
-        ]
-
-        # Return unsplit mixed_qkv and split_arg_list
-        if not split_qkv:
-            return mixed_qkv, split_arg_list
-
-        if SplitAlongDim is not None:
-
-            # [sq, b, ng, (np/ng + 2) * hn]
-            # --> [sq, b, ng, np/ng * hn], [sq, b, ng, hn], [sq, b, ng, hn]
-            (query, key, value) = SplitAlongDim(mixed_qkv, 3, split_arg_list)
-        else:
-
-            # [sq, b, ng, (np/ng + 2) * hn]
-            # --> [sq, b, ng, np/ng * hn], [sq, b, ng, hn], [sq, b, ng, hn]
-            (query, key, value) = torch.split(mixed_qkv, split_arg_list, dim=3)
-
-        # [sq, b, ng, np/ng * hn] -> [sq, b, np, hn]
-        query = query.reshape(query.size(0), query.size(1), -1, self.hidden_size_per_attention_head)
-
-        if self.q_layernorm is not None:
-            query = self.q_layernorm(query)
-
-        if self.k_layernorm is not None:
-            key = self.k_layernorm(key)
-
-        if self.config.test_mode:
-            self.run_realtime_tests()
-
-        if self.config.use_qk_norm:
-            qk_norm = te.pytorch.RMSNorm(normalized_shape=query.shape[-1]).cuda()
-            query = qk_norm(query).type_as(query)
-            key = qk_norm(key).type_as(key)
-
-        return query, key, value
