@@ -8,6 +8,7 @@ from ..feature import AbstractFeature
 class SyncFreeMoeFeature(AbstractFeature):
     def __init__(self):
         super().__init__('sync-free-moe')
+        self.all_sync_free_moe_params = None
 
     def register_args(self, parser: ArgumentParser):
         group = parser.add_argument_group(title=self.feature_name)
@@ -16,7 +17,7 @@ class SyncFreeMoeFeature(AbstractFeature):
                            dest='sync_free_moe',
                            help='use sync free moe')
         group.add_argument('--turbo-sync-free-moe-stage',
-                           type=int, default=0,
+                           type=int, default=None, choices=[1, 2, 3],
                            help='Sync-Free MoE optimization levels provided by primus')
         group.add_argument('--use-primus-topk-router', action='store_true', default=False,
                            help='Replace TopKRouter with PrimusTopKRouter')
@@ -24,48 +25,88 @@ class SyncFreeMoeFeature(AbstractFeature):
                            help='Patch TE and Megatron MoE with fused permutation implementations')
         group.add_argument('--use-primus-deepep', action='store_true', default=False,
                            help='Replace MoE token dispatcher with PrimusTurbo DeepEP implementation')
-        group.add_argument('--use-primus-grouped-mlp', action='store_true', default=False,
+        group.add_argument('--use-primus-grouped-gemm', action='store_true', default=False,
                            help='use PrimusTurboGroupedMLP')
         group.add_argument('--use-primus-fused-act-with-probs', action='store_true', default=False,
                            help='use fused act with probs provided by primus turbo')
+        group.add_argument('--turbo-deepep-num-cu', type=int, default=32,
+                           help='the number of CUs to use for Primus-Turbo DeepEP')
+        group.add_argument('--turbo-deepep-use-comm-stream', action='store_true', default=False,
+                           help='Primus-Turbo DeepEP will use an internal stream to dispatch/combine when enabled, '
+                                'default used current_stream. Both set`sync_free_moe=True` and '
+                                '`use_primus_deepep=True` first')
 
-    def pre_validate_args(self, args):
-        if args.sync_free_moe and args.use_primus_fused_act_with_probs:
+    def _get_sync_free_moe_options(self, args) -> dict:
+        sync_free_moe_options = {
+            1: {
+                "use_primus_topk_router": True,
+                "use_primus_moe_permute_fusion": True,
+            },
+            2: {
+                "use_primus_topk_router": True,
+                "use_primus_deepep": True,
+                "use_primus_moe_permute_fusion": True,
+                "use_primus_grouped_gemm": True,
+            },
+            3: {
+                "use_primus_topk_router": True,
+                "use_primus_deepep": True,
+                "use_primus_moe_permute_fusion": True,
+                "use_primus_grouped_gemm": True,
+                "use_primus_fused_act_with_probs": True,
+            },
+        }
+        self.all_sync_free_moe_params = list(sync_free_moe_options[3].keys())
+
+        stage = args.turbo_sync_free_moe_stage
+
+        if stage > 3 or stage < 0:
+            raise ValueError("turbo_sync_free_moe_stage only support [0-3]")
+
+        return sync_free_moe_options[stage]
+
+    def validate_args(self, args):
+        if not args.sync_free_moe:
+            if (
+                args.use_primus_topk_router
+                or args.use_primus_moe_permute_fusion
+                or args.use_primus_deepep
+                or args.use_primus_grouped_gemm
+                or args.use_primus_fused_act_with_probs
+                or args.turbo_sync_free_moe_stage
+            ):
+                warnings.warn(f"parameters specific to sync free moe does not take effect when enable-sync-free-moe is not set.")
+
+            return args
+
+        if args.use_primus_fused_act_with_probs:
+            if not args.use_primus_grouped_gemm:
+                warnings.warn(f"use-primus-fused-act-with-probs does not take effect when use_primus_grouped_gemm is not set")
+
+        # prioritize the use of turbo_sync_free_moe_stage
+        if args.turbo_sync_free_moe_stage:
+            options = self._get_sync_free_moe_options(args)
+            for param in self.all_sync_free_moe_params:
+                if param in options:
+                    setattr(args, param, options[param])
+
+                elif getattr(args, param, False):
+                    warnings.warn(f"{param} is set to False when turbo_sync_free_moe_stage is {args.turbo_sync_free_moe_stage}")
+                    setattr(args, param, False)
+
+            return args
+
+        if args.use_primus_fused_act_with_probs:
             args.turbo_sync_free_moe_stage = 3
-        elif args.use_primus_deepep or args.use_primus_grouped_mlp:
+        elif args.use_primus_deepep or args.use_primus_grouped_gemm:
             args.turbo_sync_free_moe_stage = 2
         elif args.use_primus_topk_router or args.use_primus_moe_permute_fusion:
             args.turbo_sync_free_moe_stage = 1
 
         return args
 
-    def validate_args(self, args):
-        if args.sync_free_moe and args.use_primus_deepep:
-            assert args.tensor_model_parallel_size == 1, "tensor_model_parallel_size should be 1 when using primus deepep"
-
-        if not args.sync_free_moe:
-            if args.use_primus_topk_router:
-                warnings.warn(f"use-primus-topk-router does not take effect when enable-sync-free-moe is not set")
-
-            if args.use_primus_moe_permute_fusion:
-                warnings.warn(f"use-primus-moe-permute-fusion does not take effect when enable-sync-free-moe is not set")
-
-            if args.use_primus_deepep:
-                warnings.warn(f"use-primus-deepep does not take effect when enable-sync-free-moe is not set")
-
-            if args.use_primus_grouped_mlp:
-                warnings.warn(f"use-primus-grouped-mlp does not take effect when enable-sync-free-moe is not set")
-
-            if args.use_primus_fused_act_with_probs:
-                warnings.warn(f"use-primus-fused-act-with-probs does not take effect when enable-sync-free-moe is not set")
-
-        if args.use_primus_fused_act_with_probs:
-            if not args.use_primus_grouped_mlp:
-                warnings.warn(f"use-primus-fused-act-with-probs does not take effect when use_primus_grouped_mlp is not set")
-
-        return args
-
     def register_patches(self, patch_manager, args):
+        args = self.validate_args(args)
         if args.sync_free_moe:
             if args.use_primus_topk_router:
                 from hcu_megatron.core.transformer.moe.router import PrimusTopKRouter
@@ -99,7 +140,7 @@ class SyncFreeMoeFeature(AbstractFeature):
                 patch_manager.register_patch("megatron.core.transformer.moe.token_dispatcher.MoEFlexTokenDispatcher",
                                              PrimusTurboDeepEPTokenDispatcher)
 
-            if args.use_primus_grouped_mlp:
+            if args.use_primus_grouped_gemm:
                 from hcu_megatron.core.extensions.transformer_engine_spec_provider import te_spec_provider_grouped_mlp_modules_wrapper
 
                 patch_manager.register_patch("megatron.core.extensions.transformer_engine_spec_provider.TESpecProvider.grouped_mlp_modules",
