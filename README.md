@@ -1,5 +1,5 @@
 # Dcu Megatron
-# 当前仓已迁移到内网，之后此链接不再继续维护，如要使用最新代码，请访问http://112.11.119.99:10068/dcutoolkit/deeplearing/dcu_megatron/-/tree/core_v0.12.0
+# main分支不再更新, 请切换至最新分支
 
 本项目通过替换megatron的函数或类，引入新的特性或者实现更好的性能。替换的函数或类注册在dcu_megatron/adaptor/megatron_adaptor.py。
 
