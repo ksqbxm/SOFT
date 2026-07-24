@@ -12,7 +12,7 @@ tiktoken
 # torch == 2.9.0
 numpy == 1.26.0
 nvidia-modelopt
-flash-linear-attention
+flash-linear-attention == 0.5.1
 
 hydra-core
 omegaconf
