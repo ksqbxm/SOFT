@@ -64,12 +64,13 @@ def parse_args(extra_args_provider=None, ignore_unknown_args=False):
         args = load_yaml(args.yaml_cfg)
 
     # Args from environment
-    # args.rank = int(os.getenv('RANK', '0'))
-    # args.world_size = int(os.getenv("WORLD_SIZE", '1'))
-
-    # set rank that safe_get_rank can use
-    os.environ['RANK'] = str(args.rank)
-    os.environ['WORLD_SIZE'] = str(args.world_size)
+    if os.getenv("LAUNCH_BACKEND", "mpirun") == "torchrun":
+        args.rank = int(os.getenv('RANK', '-1'))
+        args.world_size = int(os.getenv("WORLD_SIZE", '-1'))
+    else:
+        # set rank that safe_get_rank can use
+        os.environ['RANK'] = str(args.rank)
+        os.environ['WORLD_SIZE'] = str(args.world_size)
 
     # Args to disable MSC
     if not args.enable_msc:
