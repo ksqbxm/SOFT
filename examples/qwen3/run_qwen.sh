@@ -28,7 +28,11 @@ fi
 
 HOSTFILE="${hostfile_input}_slots"
 rm -f ${HOSTFILE} 
-cat ${hostfile_input} | sed -n "1,${node_num}p"|sed 's/$/ slots=8/' > ${HOSTFILE}
+if [[ "${LAUNCHER}" == "mpirun" ]]; then
+    cat ${hostfile_input} | sed -n "1,${node_num}p"|sed 's/$/ slots=8/' > ${HOSTFILE}
+else
+    cat ${hostfile_input} | sed -n "1,${node_num}p"|sed 's/$/ slots=1/' > ${HOSTFILE}
+fi
 
 HOST="$(cat ${HOSTFILE} |sed -n "1p"|awk -F ' ' '{print $1}')"
 
