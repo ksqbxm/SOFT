@@ -166,10 +166,10 @@ class TransformerLayerSchedulePlanWithSplitAttn:
             attn_qkv, core_attn, attn_proj, mlp, moe_dispatch and moe_combine, and mtp_post_process.
         """
 
-        from megatron.core.models.gpt.fine_grained_callables import TransformerLayerNode
         from megatron.core.transformer.moe.moe_layer import MoELayer
         from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
 
+        from hcu_megatron.core.models.gpt.fine_grained_callables import TransformerLayerNode
         from hcu_megatron.core.models.gpt.fine_grained_callables import build_layer_callables_with_split_attn
 
         # build the forward and backward callables for the transformer/mtp layer
