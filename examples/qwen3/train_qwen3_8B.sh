@@ -61,8 +61,8 @@ export HSA_FORCE_FINE_GRAIN_PCIE=1
 export OMP_NUM_THREADS=1
 export GPU_MAX_HW_QUEUES=10 #10 # 4 # 20
 # split hyperparameters
-TP=2
-PP=2
+TP=1
+PP=4
 CP=1
 
 # batch hyperparameters

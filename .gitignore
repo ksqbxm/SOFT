@@ -3,3 +3,7 @@ __pycache__
 *.log
 .vscode
 .idea
+# Ignore the data directory
+oscar-en-10k/
+Qwen3-8B/
+examples/qwen3/hostfile_slots

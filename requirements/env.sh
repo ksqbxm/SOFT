@@ -23,14 +23,15 @@ export TRITON_HOME=/tmp
 # These variables should be modified according to the environment of the machine you are using.
 # Please choose one from [wz, 508-shca, 508-mlnx, 811-shca].
 
-# wz
-export GLOO_SOCKET_IFNAME=enp33s0f3u1
-export NCCL_IB_HCA=mlx5_0:1,mlx5_2:1,mlx5_3:1,mlx5_4:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_9:1
-export NCCL_TOPO_FILE=${MEGATRON_PATH}/requirements/topo-wz.xml
+# wz (本机为 BW200 x8, mlx5_0~mlx5_7, 已按实际设备调整)
+export GLOO_SOCKET_IFNAME=enp225s0f0
+export NCCL_IB_HCA=mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:1,mlx5_4:1,mlx5_5:1,mlx5_6:1,mlx5_7:1
+# 本机 GPU(BW200) 与 wz 拓扑文件(gfx936/10网卡)不符, 注释掉由 RCCL 自动探测拓扑
+# export NCCL_TOPO_FILE=${MEGATRON_PATH}/requirements/topo-wz.xml
 export ROCSHMEM_MAX_NUM_CONTEXTS=48
-export ROCSHMEM_ALLOWED_IBV_DEVICES=mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7,mlx5_8,mlx5_9
+export ROCSHMEM_ALLOWED_IBV_DEVICES=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
 export ROCSHMEM_HEAP_SIZE=10737418240
-export ROCSHMEM_TOPO_FILE_FORCE=${MEGATRON_PATH}/requirements/topo-wz.config
+# export ROCSHMEM_TOPO_FILE_FORCE=${MEGATRON_PATH}/requirements/topo-wz.config
 
 # 508-shca
 # module load app/rccl/shca_rdma_plugins/v8 
