@@ -132,6 +132,9 @@ class VocabParallelInput(torch.nn.Module):
                 set_tensor_model_parallel_attributes(
                     tensor=self.weight, is_parallel=True, dim=0, stride=1
                 )
+        # Same canonical-init protocol tag the vanilla VocabParallelEmbedding
+        # carries; consumed by the nonuniform parallel runtime.
+        setattr(self.weight, "_nonuniform_parallel_init_method", init_method)
 
     def forward(self, input_):
         if self.vocab_parallel_world_size > 1:

@@ -1,0 +1,392 @@
+# Copyright (c) 2026, Hygon Information Technology Co., Ltd.
+"""Nonuniform parallel executor feature: arguments, validation, activation.
+
+The whole validation block is ported from soft_v0.2 arguments.py
+(``_validate_nonuniform_parallel_args`` +
+``_validate_nonuniform_parallel_prototype_elastic_args``) without picking and
+choosing, with the porting-mandated deltas only:
+
+* the 17 planner arguments (``--recovery-*``) are gone — the deterministic
+  stub engine replaces the planner, and its startup chain replay replaces the
+  compiled-coverage bounds checks;
+* the CUDA-graph ban is enforced as soon as ``--nonuniform-parallel-layout``
+  is set (upstream only banned it on the elastic path);
+* the elastic-path numeric constraints (pure BF16, no FP8/FP4/MXFP8
+  grad-buffer reuse) are kept with their rationale: the executor's gradient
+  exchange and recovery transfers are unverified under FP8;
+* the ncclCommShrink warmup gate is gone: destroy-and-rebuild is the only
+  elastic recovery path on DCU (RCCL 2.22 lacks ncclCommShrink).
+"""
+
+import os
+
+from ..feature import AbstractFeature
+from megatron.core.nonuniform_parallel import (
+    apply_nonuniform_parallel_topology_to_args,
+    build_uniform_nonuniform_parallel_layout,
+    load_nonuniform_parallel_layout,
+)
+from megatron.core.nonuniform_parallel_recovery_policy import (
+    load_nonuniform_parallel_prototype_elastic_config,
+)
+
+
+class NonuniformParallelFeature(AbstractFeature):
+
+    def __init__(self):
+        super().__init__('nonuniform-parallel-layout')
+
+    def register_args(self, parser):
+        group = parser.add_argument_group('nonuniform parallel')
+        group.add_argument(
+            '--nonuniform-parallel-layout',
+            dest='nonuniform_parallel_layout_path',
+            type=str,
+            default=None,
+            help=(
+                'Path to an explicit dense GPT nonuniform parallel 3D layout YAML. '
+                'When provided, the layout becomes the source of TP/PP/DP world '
+                'topology for the dense GPT path.'
+            ),
+        )
+        group.add_argument(
+            '--tp-layout',
+            dest='tp_layout',
+            type=str,
+            default=None,
+            help='Deprecated alias for --nonuniform-parallel-layout.',
+        )
+        group.add_argument(
+            '--nonuniform-parallel-exchange-window-cap-mb',
+            dest='nonuniform_parallel_exchange_window_cap_mb',
+            type=int,
+            default=512,
+            help=(
+                'Byte cap (MiB) for the gradient exchange schedule: reshard plans '
+                'chunk to this logical size and same-dtype windows pack whole '
+                'plans up to this budget. Pooled exchange memory stays bounded '
+                'by ring-depth * cap * number of gradient dtypes.'
+            ),
+        )
+        group.add_argument(
+            '--nonuniform-parallel-exchange-ring-depth',
+            dest='nonuniform_parallel_exchange_ring_depth',
+            type=int,
+            default=2,
+            help=(
+                'Ring depth K of the gradient exchange slot pool: a window '
+                'reuses a slot only after the previous K-1 same-residue windows '
+                'finished.'
+            ),
+        )
+        group.add_argument(
+            '--nonuniform-parallel-prototype-elastic-config',
+            dest='nonuniform_parallel_prototype_elastic_config',
+            type=str,
+            default=None,
+            help=(
+                'YAML fault table for elastic destroy-and-rebuild recovery: '
+                'faults[].iteration, faults[].kill_ranks, and the optional '
+                'per-fault faults[].recovery_action (reconfigure|retire_replica) '
+                'consumed by the deterministic stub engine.'
+            ),
+        )
+
+    def pre_validate_args(self, args):
+        """Derive the layout-backed sizes and assert all executor constraints.
+
+        This must run BEFORE the base ``validate_args``: the layout derives
+        TP/PP/DP sizes and the global batch size that base validation then
+        checks for consistency (soft ran the same derivation early inside
+        ``validate_args``; the hcu feature hook order achieves it here).
+        """
+        # Base validate_args assigns args.rank later (arguments.py:154); the
+        # layout derivation needs it now, so apply the same default first.
+        # The env fallback itself can hold the parse-default -1 (the mpirun
+        # branch of hcu parse_args writes args.rank back into RANK), so a
+        # negative env value means "no launcher set RANK" and defaults to 0.
+        # Policy (see AGENTS.md): torchrun launches must export
+        # LAUNCH_BACKEND=torchrun so this fallback never sees a poisoned env.
+        if args.rank < 0:
+            env_rank = int(os.environ.get('RANK', '0'))
+            args.rank = env_rank if env_rank >= 0 else 0
+
+        assert (
+            args.nonuniform_parallel_exchange_window_cap_mb >= 1
+        ), '--nonuniform-parallel-exchange-window-cap-mb must be >= 1 MiB'
+        assert (
+            args.nonuniform_parallel_exchange_ring_depth >= 1
+        ), '--nonuniform-parallel-exchange-ring-depth must be >= 1'
+        if (
+            args.nonuniform_parallel_layout_path is None
+            and args.tp_layout is None
+            and args.nonuniform_parallel_prototype_elastic_config is None
+        ):
+            args.nonuniform_parallel_layout = None
+            args.nonuniform_parallel_prototype_elastic = None
+            return args
+
+        # The framework does not call incompatible_check automatically; this
+        # feature carries its constraints as explicit assertions below and is
+        # registered in ADAPTOR_FEATURES so the arg validation always runs.
+        self._validate_nonuniform_parallel_args(args)
+        self._validate_nonuniform_parallel_prototype_elastic_args(args)
+        return args
+
+    def _validate_nonuniform_parallel_args(self, args) -> None:
+        """Validate dense GPT nonuniform parallel arguments and derive layout-backed sizes."""
+
+        layout_path = args.nonuniform_parallel_layout_path
+        if layout_path is None:
+            layout_path = args.tp_layout
+            if layout_path is not None:
+                args.nonuniform_parallel_layout_path = layout_path
+
+        args.nonuniform_parallel_layout = None
+        args.nonuniform_parallel_layout_summary = None
+        args.nonuniform_parallel_topology = None
+        args.nonuniform_parallel_rank = None
+        args.nonuniform_parallel_microbatch_plan = None
+        args.is_nonuniform_parallel_layout = False
+        args.nonuniform_parallel_stage_local_tp_sizes = None
+
+        if layout_path is None:
+            layout = self._derive_uniform_layout_from_args(args)
+        else:
+            layout = load_nonuniform_parallel_layout(layout_path)
+        assert all(
+            rank < args.world_size for rank in layout.active_ranks
+        ), (
+            f'--nonuniform-parallel-layout contains rank {layout.max_rank}, '
+            f'but WORLD_SIZE is {args.world_size}'
+        )
+        rank_layout = layout.stage_rank(args.rank)
+        topology = layout.build_topology(
+            untied_embeddings=args.untie_embeddings_and_output_weights
+        )
+
+        if args.pipeline_model_parallel_size != layout.pp_size:
+            args.pipeline_model_parallel_size = layout.pp_size
+        expected_global_batch_size = args.micro_batch_size * layout.total_num_microbatches
+        if args.global_batch_size is None:
+            args.global_batch_size = expected_global_batch_size
+        assert args.global_batch_size == expected_global_batch_size, (
+            '--nonuniform-parallel-layout requires global_batch_size == micro_batch_size * '
+            'sum(replica.num_microbatches); '
+            f'expected {expected_global_batch_size}, got {args.global_batch_size}'
+        )
+        assert (
+            args.rampup_batch_size is None
+        ), '--nonuniform-parallel-layout does not support rampup_batch_size'
+        assert (
+            args.step_batch_size_schedule is None
+        ), '--nonuniform-parallel-layout does not support step_batch_size_schedule'
+        assert (
+            not args.decrease_batch_size_if_needed
+        ), '--nonuniform-parallel-layout does not support decrease_batch_size_if_needed'
+        args.overlap_grad_reduce = True
+        assert (
+            args.transformer_impl != 'transformer_engine'
+        ), (
+            '--nonuniform-parallel-layout currently supports dense GPT only with '
+            'transformer_impl != transformer_engine'
+        )
+        # hcu-specific schedule/model-structure switches the executor was never
+        # ported for: reject them here rather than silently running unsupported
+        # paths (the MultiModule guard in the schedule wrapper only covers the
+        # vanilla branch).
+        assert (
+            args.schedule_method == 'vanilla'
+        ), '--nonuniform-parallel-layout requires --schedule-method vanilla'
+        assert (
+            not args.enable_vocab_parallel
+        ), '--nonuniform-parallel-layout does not support --enable-vocab-parallel'
+        assert (
+            args.pipe_sp_splits == 1
+        ), '--nonuniform-parallel-layout requires --pipe-sp-splits 1'
+        assert not args.use_bridge, '--nonuniform-parallel-layout does not support --use-bridge'
+        assert (
+            not args.enable_hyper_connections
+        ), '--nonuniform-parallel-layout does not support --enable-hyper-connections'
+        assert (
+            getattr(args, 'kitchen_config_file', None) is None
+            and getattr(args, 'kitchen_recipe_number', None) is None
+        ), '--nonuniform-parallel-layout does not support Kitchen quantization'
+        assert (
+            not args.sequence_parallel
+        ), '--nonuniform-parallel-layout does not support sequence parallel'
+        assert (
+            not args.tp_comm_overlap
+        ), '--nonuniform-parallel-layout does not support tp_comm_overlap'
+        assert (
+            args.context_parallel_size == 1
+        ), '--nonuniform-parallel-layout requires context_parallel_size == 1'
+        assert args.num_experts is None, '--nonuniform-parallel-layout does not support MoE'
+        assert (
+            not args.use_distributed_optimizer
+        ), '--nonuniform-parallel-layout does not support distributed optimizer'
+        assert (
+            not args.use_torch_fsdp2
+        ), '--nonuniform-parallel-layout does not support Torch FSDP2'
+        assert (
+            not args.use_megatron_fsdp
+        ), '--nonuniform-parallel-layout does not support Megatron FSDP'
+        assert (
+            not args.overlap_param_gather
+        ), '--nonuniform-parallel-layout does not support overlap_param_gather'
+        assert (
+            not args.overlap_param_gather_with_optimizer_step
+        ), '--nonuniform-parallel-layout does not support overlap_param_gather_with_optimizer_step'
+        # hcu defaults this to True (soft defaults False); the executor owns
+        # its process groups and never consumes gloo duplicates, so normalize
+        # instead of failing on the environment default.
+        args.use_gloo_process_groups = False
+        assert (
+            not args.delay_wgrad_compute
+        ), '--nonuniform-parallel-layout does not support delay_wgrad_compute'
+        assert (
+            os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS') == '1'
+        ), '--nonuniform-parallel-layout overlap grad sync requires CUDA_DEVICE_MAX_CONNECTIONS=1'
+        assert not (
+            args.dataloader_type == 'cyclic' and args.data_sharding
+        ), '--nonuniform-parallel-layout cyclic dataloader requires --no-data-sharding'
+        # P1/P2: the current P2P implementation requires non-overlapped
+        # pipeline communication. P2.5 removes this normalization together
+        # with the P2P rewrite that enables overlap.
+        args.overlap_p2p_comm = False
+        args.align_param_gather = False
+        assert (
+            args.load is None
+        ), '--nonuniform-parallel-layout does not support load_checkpoint / resume'
+        assert (
+            args.save is None
+        ), '--nonuniform-parallel-layout does not support checkpoint saving'
+        assert (
+            args.pretrained_checkpoint is None
+        ), '--nonuniform-parallel-layout does not support pretrained checkpoints'
+        assert (
+            args.pipeline_model_parallel_layout is None
+        ), '--nonuniform-parallel-layout cannot be combined with --pipeline-model-parallel-layout'
+        assert (
+            not args.account_for_embedding_in_pipeline_split
+        ), '--nonuniform-parallel-layout does not support account_for_embedding_in_pipeline_split'
+        assert (
+            not args.account_for_loss_in_pipeline_split
+        ), '--nonuniform-parallel-layout does not support account_for_loss_in_pipeline_split'
+        assert (
+            args.num_layers_per_virtual_pipeline_stage is None
+        ), '--nonuniform-parallel-layout does not support virtual pipeline parallelism'
+        assert (
+            args.num_virtual_stages_per_pipeline_rank is None
+        ), '--nonuniform-parallel-layout does not support virtual pipeline parallelism'
+        assert (
+            args.untie_embeddings_and_output_weights
+        ), '--nonuniform-parallel-layout currently requires --untie-embeddings-and-output-weights'
+        # Base-path ban (moved from the elastic-only gate): the executor's
+        # bucket DAG and recovery rebuilds are incompatible with CUDA graph
+        # capture/replay.
+        assert (
+            args.cuda_graph_impl == 'none'
+        ), '--nonuniform-parallel-layout does not support CUDA graph training'
+        assert (
+            not args.optimizer_cuda_graph
+        ), '--nonuniform-parallel-layout does not support optimizer CUDA graphs'
+
+        args.tensor_model_parallel_size = rank_layout.local_tp_size
+        assert args.num_layers == layout.num_layers, (
+            f'--nonuniform-parallel-layout layer ranges cover {layout.num_layers} decoder '
+            f'layers, but --num-layers is {args.num_layers}'
+        )
+        apply_nonuniform_parallel_topology_to_args(args, topology, rank=args.rank)
+
+    def _derive_uniform_layout_from_args(self, args):
+        assert (
+            args.context_parallel_size == 1
+        ), (
+            '--nonuniform-parallel-prototype-elastic-config without '
+            '--nonuniform-parallel-layout requires context_parallel_size == 1'
+        )
+        total_model_size = (
+            args.tensor_model_parallel_size
+            * args.pipeline_model_parallel_size
+            * args.context_parallel_size
+        )
+        data_parallel_size = args.world_size // total_model_size
+        assert (
+            args.micro_batch_size is not None and args.micro_batch_size > 0
+        ), '--nonuniform-parallel-prototype-elastic-config requires micro_batch_size > 0'
+        assert (
+            args.decoder_first_pipeline_num_layers is None
+            and args.decoder_last_pipeline_num_layers is None
+        ), (
+            '--nonuniform-parallel-prototype-elastic-config without '
+            '--nonuniform-parallel-layout does not support uneven pipeline layer splits; '
+            'provide an explicit --nonuniform-parallel-layout'
+        )
+        if args.global_batch_size is None:
+            num_microbatches_per_replica = 1
+        else:
+            batch_unit = args.micro_batch_size * data_parallel_size
+            assert args.global_batch_size > 0 and args.global_batch_size % batch_unit == 0, (
+                '--nonuniform-parallel-prototype-elastic-config without '
+                '--nonuniform-parallel-layout requires global_batch_size to be divisible by '
+                'micro_batch_size * data_parallel_size; '
+                f'got global_batch_size={args.global_batch_size}, '
+                f'micro_batch_size={args.micro_batch_size}, '
+                f'data_parallel_size={data_parallel_size}'
+            )
+            num_microbatches_per_replica = args.global_batch_size // batch_unit
+
+        order = (
+            'tp-cp-ep-pp-dp' if args.use_tp_pp_dp_mapping else 'tp-cp-ep-dp-pp'
+        )
+        return build_uniform_nonuniform_parallel_layout(
+            num_layers=args.num_layers,
+            tensor_model_parallel_size=args.tensor_model_parallel_size,
+            pipeline_model_parallel_size=args.pipeline_model_parallel_size,
+            data_parallel_size=data_parallel_size,
+            num_microbatches_per_replica=num_microbatches_per_replica,
+            order=order,
+        )
+
+    def _validate_nonuniform_parallel_prototype_elastic_args(self, args) -> None:
+        config_path = args.nonuniform_parallel_prototype_elastic_config
+        args.nonuniform_parallel_prototype_elastic = None
+        if config_path is None:
+            return
+        assert (
+            args.nonuniform_parallel_layout is not None
+        ), (
+            '--nonuniform-parallel-prototype-elastic-config requires '
+            '--nonuniform-parallel-layout'
+        )
+        config = load_nonuniform_parallel_prototype_elastic_config(
+            config_path, source_layout=args.nonuniform_parallel_layout
+        )
+        assert args.dataloader_type != 'external', (
+            '--nonuniform-parallel-prototype-elastic-config does not support '
+            '--dataloader-type=external'
+        )
+        # Elastic numeric constraints, kept with rationale: the executor's
+        # gradient exchange and recovery state transfers are unverified under
+        # FP8/FP4; MXFP8 grad-buffer reuse aliases bucket memory the bucket
+        # DAG owns.
+        assert getattr(args, 'bf16', False) and not getattr(
+            args, 'fp16', False
+        ), '--nonuniform-parallel-prototype-elastic-config requires pure BF16 training'
+        assert not getattr(
+            args, 'fp8', None
+        ), '--nonuniform-parallel-prototype-elastic-config does not support FP8'
+        assert not getattr(
+            args, 'fp4', None
+        ), '--nonuniform-parallel-prototype-elastic-config does not support FP4'
+        assert not getattr(
+            args, 'fp8_param_gather', False
+        ), '--nonuniform-parallel-prototype-elastic-config does not support FP8 param gather'
+        assert not getattr(
+            args, 'fp4_param_gather', False
+        ), '--nonuniform-parallel-prototype-elastic-config does not support FP4 param gather'
+        assert not getattr(
+            args, 'reuse_grad_buf_for_mxfp8_param_ag', False
+        ), '--nonuniform-parallel-prototype-elastic-config does not support MXFP8 grad-buffer reuse'
+        args.nonuniform_parallel_prototype_elastic = config

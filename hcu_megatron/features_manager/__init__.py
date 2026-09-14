@@ -10,6 +10,7 @@ from .basic.megatron_basic import MegatronBasicFeature
 from .basic.minimum_basic import MinimumBasicFeature
 from .transformer.hyper_connection_feature import HyperConnectionFeature
 from .moe.sync_free_moe_feature import SyncFreeMoeFeature
+from .nonuniform.nonuniform_feature import NonuniformParallelFeature
 
 ADAPTOR_FEATURES = [
     PipelineFeature(),
@@ -24,4 +25,5 @@ ADAPTOR_FEATURES = [
     MinimumBasicFeature(),
     HyperConnectionFeature(),
     SyncFreeMoeFeature(),
+    NonuniformParallelFeature(),
 ]

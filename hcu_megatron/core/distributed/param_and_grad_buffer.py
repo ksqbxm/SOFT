@@ -174,6 +174,22 @@ class _ParamAndGradBucketGroup:
         else:
             communication_group = self.data_parallel_group
 
+        # Nonuniform parallel grad-sync engine: when a presync hook is
+        # registered it fully owns this bucket group's collectives; a returned
+        # handle suppresses the default RS/AR below (same contract as the
+        # vanilla _ParamAndGradBucketGroup.start_grad_sync this patch replaces).
+        hook_handle = None
+        if self.presync_hook is not None:
+            hook_handle = self.presync_hook(
+                self, async_op=async_op, force_all_reduce=force_all_reduce
+            )
+
+        if hook_handle is not None:
+            self.grad_reduce_handle = hook_handle
+            if self.postsync_hook is not None:
+                self.postsync_hook(self, hook_handle)
+            return
+
         # Coalesce communication kernels across buckets in the bucket group.
         if args.enable_dynamic_grad_comp and args.compressor is not None:
             # Coalesce communication kernels across buckets in the bucket group.

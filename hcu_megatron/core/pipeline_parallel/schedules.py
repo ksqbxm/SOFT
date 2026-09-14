@@ -52,7 +52,7 @@ from hcu_megatron.core.parallel_state import get_dualpipe_chunk
 
 def get_forward_backward_func_wrapper(fn):
     @wraps(fn)
-    def wrapper(pp_size=None, vp_size=None):
+    def wrapper(pp_size=None, vp_size=None, schedule_pg_collection=None, **kwargs):
         """Retrieves the appropriate forward_backward function given the
         configuration of parallel_state.
 
@@ -71,7 +71,18 @@ def get_forward_backward_func_wrapper(fn):
                 )
                 return forward_backward_pipelining_with_vocab_parallel
 
-            return fn(pp_size=pp_size, vp_size=vp_size)
+            # ``schedule_pg_collection`` is a soft-0.19 kwarg that only selects
+            # the bridge schedule for MultiModule collections; the dense
+            # nonuniform executor forces the vanilla schedule, and 0.18.2's
+            # selector has no such parameter — consume it here instead of
+            # forwarding. A MultiModule collection must not silently fall
+            # through to the vanilla schedule.
+            if isinstance(schedule_pg_collection, MultiModuleProcessGroupCollection):
+                raise NotImplementedError(
+                    "MultiModule process group collections are not supported by the "
+                    "hcu schedule selector on this Megatron version"
+                )
+            return fn(pp_size=pp_size, vp_size=vp_size, **kwargs)
         elif args.schedule_method == "dualpipev":
             if args.enable_vocab_parallel:
                 from .dualpipev.dualpipev_vocab_schedules import forward_backward_pipelining_with_cutinhalf

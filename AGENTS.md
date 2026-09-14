@@ -43,6 +43,17 @@ skill keyword — infer it from the artifact you read.
   `megatron/core` unless it is one of the compatibility points above. This is
   advisory guidance, not a CI gate.
 
+### Launch Backend for torchrun
+
+- Every torchrun entry point must `export LAUNCH_BACKEND=torchrun`.
+- Without it, hcu `parse_args` (mpirun branch) writes the argparse default
+  back into the env (`RANK=-1`), which hangs `init_process_group` (all ranks
+  stuck in `TCPStore::get`) and collapses `args.rank` to 0 on every rank
+  during validation, handing non-zero ranks `-100` tp groups
+  (`'int' object has no attribute 'rank'`).
+- Fix by setting the env var only — no env-restore patches in library code. 
+  Seeing either symptom above ⇒ check `LAUNCH_BACKEND`first.
+
 ## coding guidelines
 ### 1. Think Before Coding
 

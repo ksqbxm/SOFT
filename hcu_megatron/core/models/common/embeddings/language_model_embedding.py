@@ -90,6 +90,14 @@ class LanguageModelEmbedding():
             # Initialize the position embeddings.
             if self.config.perform_initialization:
                 self.config.embedding_init_method(self.position_embeddings.weight)
+            # Consumed by the nonuniform parallel runtime's canonical
+            # parameter initialization; keep in sync with the vanilla
+            # LanguageModelEmbedding the hcu patch replaces.
+            setattr(
+                self.position_embeddings.weight,
+                "_nonuniform_parallel_init_method",
+                self.config.embedding_init_method,
+            )
 
         if self.num_tokentypes > 0:
             self.tokentype_embeddings = torch.nn.Embedding(
@@ -98,6 +106,11 @@ class LanguageModelEmbedding():
             # Initialize the token-type embeddings.
             if self.config.perform_initialization:
                 self.config.embedding_init_method(self.tokentype_embeddings.weight)
+            setattr(
+                self.tokentype_embeddings.weight,
+                "_nonuniform_parallel_init_method",
+                self.config.embedding_init_method,
+            )
         else:
             self.tokentype_embeddings = None
 
