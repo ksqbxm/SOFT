@@ -1,0 +1,637 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+
+"""Tensor transfer protocol for nonuniform parallel recovery.
+
+This module owns migration contexts, transfer handles, tensor segment packing,
+asynchronous P2P launch/wait ordering, and target coverage validation. It does
+not inspect or rebuild model, optimizer, or DDP objects.
+"""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Collection, Mapping, Sequence
+
+import torch
+import torch.distributed as dist
+
+from megatron.core.nonuniform_parallel import nonuniform_parallel_distributed_rank
+from megatron.core.nonuniform_parallel_layout import NonuniformParallelLayout, ParameterSemanticId
+from megatron.core.nonuniform_parallel_migration import (
+    DONOR,
+    INTRA_REPLICA,
+    SELF,
+    MigrationPlan,
+    OwnershipEntry,
+    ParameterSpec,
+    ShardSegment,
+    SourceClass,
+    build_migration_plan,
+    build_ownership_index,
+    layout_digest,
+    param_schema_digest,
+)
+from megatron.core.nonuniform_parallel_recovery_policy import RecoveryAction, RecoveryDecision
+
+__all__ = [
+    "RECOVERY_CHUNK_NUMEL",
+    "RecoveryContext",
+    "RecoveryReport",
+    "RecoveryStateKey",
+    "RecoveryStateKind",
+    "RecoveryTransferHandle",
+    "TopologyReconfigurationPlan",
+    "build_recovery_transfer_handle",
+    "launch_async_segments",
+    "local_shard_shape",
+    "prepare_topology_reconfiguration_plan",
+    "recover_state_tensors_from_plan",
+    "validate_recovery_context",
+]
+
+
+class RecoveryStateKind(str, Enum):
+    """State tensors migrated by nonuniform parallel recovery."""
+
+    MODEL = "model"
+    MASTER = "master"
+    EXP_AVG = "exp_avg"
+    EXP_AVG_SQ = "exp_avg_sq"
+
+
+RECOVERY_CHUNK_NUMEL = 16 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class RecoveryStateKey:
+    """Unique identity for one recovered optimizer/model state shard."""
+
+    semantic_id: ParameterSemanticId
+    state_kind: RecoveryStateKind | str
+    dtype: torch.dtype
+    state_name: str | None = None
+
+    def _order_key(self) -> tuple[ParameterSemanticId, str, str, str]:
+        state_kind = (
+            self.state_kind.value
+            if isinstance(self.state_kind, RecoveryStateKind)
+            else self.state_kind
+        )
+        return (self.semantic_id, state_kind, self.state_name or "", str(self.dtype))
+
+    def __lt__(self, other: object) -> bool:
+        if not isinstance(other, RecoveryStateKey):
+            return NotImplemented
+        return self._order_key() < other._order_key()
+
+
+@dataclass(frozen=True)
+class RecoveryContext:
+    """Inputs shared by all ranks during migration-plan based recovery."""
+
+    old_layout: NonuniformParallelLayout
+    new_layout: NonuniformParallelLayout
+    plan: MigrationPlan
+    failed_ranks: frozenset[int]
+    epoch: int
+    step: int
+    recovery_group: Any | None = None
+
+    def __post_init__(self) -> None:
+        if self.epoch < 0:
+            raise ValueError(f"epoch must be non-negative, got {self.epoch}")
+        if self.step < 0:
+            raise ValueError(f"step must be non-negative, got {self.step}")
+        object.__setattr__(self, "failed_ranks", frozenset(self.failed_ranks))
+
+
+@dataclass(frozen=True)
+class RecoveryReport:
+    """Summary returned after a recovery attempt completes."""
+
+    bytes_moved: int
+    chunks_moved: int
+    rebuilt_params: int
+    rebuilt_buckets: int
+    rebuilt_optimizer_states: int
+
+
+@dataclass
+class RecoveryTransferHandle:
+    """Rank-local lifetime owner for one asynchronous recovery transfer."""
+
+    context: RecoveryContext
+    param_schema: Mapping[ParameterSemanticId, ParameterSpec]
+    state_keys: tuple[RecoveryStateKey, ...]
+    local_source_tensors: dict[RecoveryStateKey, torch.Tensor]
+    optimizer_state_metadata: dict[ParameterSemanticId, dict[str, Any]]
+    rank: int
+    device: torch.device
+    old_ownership_index: Mapping[tuple[ParameterSemanticId, int], OwnershipEntry]
+    new_ownership_index: Mapping[tuple[ParameterSemanticId, int], OwnershipEntry]
+    local_targets: dict[RecoveryStateKey, torch.Tensor]
+    report: RecoveryReport
+    recovery_stream: Any | None
+    completion_event: Any | None
+    requests: list[Any] = field(default_factory=list)
+    send_buffers: list[torch.Tensor] = field(default_factory=list)
+    received_payloads: list[tuple[RecoveryStateKey, ShardSegment, OwnershipEntry, torch.Tensor]] = (
+        field(default_factory=list)
+    )
+    launched_source_classes: set[SourceClass] = field(default_factory=set)
+    _wait_complete: bool = False
+    _wait_error: BaseException | None = None
+
+    def wait(self) -> None:
+        """Wait for transfer work without synchronizing the CUDA device."""
+
+        _wait_for_recovery_transfer(self)
+
+
+@dataclass(frozen=True)
+class TopologyReconfigurationPlan:
+    """Migration plan used only by the topology-reconfiguration execution path."""
+
+    decision: RecoveryDecision
+    source_manifest: Mapping[ParameterSemanticId, ParameterSpec]
+    migration_plan: MigrationPlan
+
+
+def prepare_topology_reconfiguration_plan(
+    decision: RecoveryDecision, source_manifest: Mapping[ParameterSemanticId, ParameterSpec]
+) -> TopologyReconfigurationPlan:
+    """Build state migration metadata for a previously selected reconfiguration."""
+
+    if decision.action is not RecoveryAction.RECONFIGURE:
+        raise ValueError("replica retirement must not build a migration plan")
+    return TopologyReconfigurationPlan(
+        decision=decision,
+        source_manifest=source_manifest,
+        migration_plan=build_migration_plan(
+            decision.source_layout,
+            decision.target_layout,
+            source_manifest,
+            failed_ranks=decision.failed_ranks,
+        ),
+    )
+
+
+def recover_state_tensors_from_plan(
+    context: RecoveryContext,
+    param_schema: Mapping[ParameterSemanticId, ParameterSpec],
+    source_tensors: Mapping[RecoveryStateKey, Mapping[int, torch.Tensor]],
+) -> tuple[dict[RecoveryStateKey, dict[int, torch.Tensor]], RecoveryReport]:
+    """Apply a migration plan to already-available state shards.
+
+    This is the deterministic placement core used by tests and by future
+    distributed transports: callers provide old-layout shards indexed by
+    ``RecoveryStateKey`` and source rank, and this function writes the new-layout
+    target shards by consuming ``ShardSegment`` reduced-axis coordinates.
+    """
+
+    validate_recovery_context(context, param_schema)
+    old_index = build_ownership_index(context.old_layout, param_schema)
+    new_index = build_ownership_index(context.new_layout, param_schema)
+    state_keys = tuple(sorted(source_tensors.keys()))
+    target_tensors: dict[RecoveryStateKey, dict[int, torch.Tensor]] = {
+        key: {} for key in state_keys
+    }
+    bytes_moved = 0
+    chunks_moved = 0
+
+    for key in state_keys:
+        spec = param_schema[key.semantic_id]
+        for (semantic_id, rank), entry in new_index.items():
+            if semantic_id != key.semantic_id:
+                continue
+            sample = _first_source_tensor(source_tensors[key])
+            shape = local_shard_shape(spec, entry)
+            target_tensors[key][rank] = torch.empty(shape, dtype=key.dtype, device=sample.device)
+
+    for key in state_keys:
+        for segment in context.plan.segments:
+            if segment.semantic_id != key.semantic_id:
+                continue
+            source_entry = old_index[(segment.semantic_id, segment.source_rank)]
+            target_entry = new_index[(segment.semantic_id, segment.target_rank)]
+            source = source_tensors[key][segment.source_rank]
+            target = target_tensors[key][segment.target_rank]
+            moved = _copy_segment_slice(segment, source_entry, target_entry, source, target)
+            if segment.source_rank != segment.target_rank:
+                bytes_moved += moved * source.element_size()
+                chunks_moved += _ceil_div(moved, RECOVERY_CHUNK_NUMEL)
+
+    report = RecoveryReport(
+        bytes_moved=bytes_moved,
+        chunks_moved=chunks_moved,
+        rebuilt_params=sum(1 for key in state_keys if key.state_kind == RecoveryStateKind.MODEL),
+        rebuilt_buckets=0,
+        rebuilt_optimizer_states=sum(
+            1 for key in state_keys if key.state_kind != RecoveryStateKind.MODEL
+        ),
+    )
+    return target_tensors, report
+
+
+def build_recovery_transfer_handle(
+    context: RecoveryContext,
+    param_schema: Mapping[ParameterSemanticId, ParameterSpec],
+    state_keys: tuple[RecoveryStateKey, ...],
+    local_source_tensors: dict[RecoveryStateKey, torch.Tensor],
+    optimizer_state_metadata: dict[ParameterSemanticId, dict[str, Any]],
+    *,
+    rank: int,
+    device: torch.device | None,
+    allocate_local_targets: bool,
+) -> RecoveryTransferHandle:
+    """Allocate target tensors and streams for a prepared recovery context."""
+
+    if device is None:
+        device = _default_device(local_source_tensors)
+    old_index = build_ownership_index(context.old_layout, param_schema)
+    new_index = build_ownership_index(context.new_layout, param_schema)
+    local_targets = (
+        _allocate_local_targets(state_keys, rank, device, param_schema, new_index)
+        if allocate_local_targets and rank in context.new_layout.active_ranks
+        else {}
+    )
+    if local_targets:
+        _validate_target_coverage(context.plan, state_keys, rank, param_schema, new_index)
+
+    if torch.cuda.is_available() and device.type == "cuda":
+        recovery_stream = torch.cuda.Stream(device=device)
+        recovery_stream.wait_stream(torch.cuda.current_stream(device=device))
+        completion_event = torch.cuda.Event()
+    else:
+        recovery_stream = None
+        completion_event = None
+    return RecoveryTransferHandle(
+        context=context,
+        param_schema=param_schema,
+        state_keys=state_keys,
+        local_source_tensors=local_source_tensors,
+        optimizer_state_metadata=optimizer_state_metadata,
+        rank=rank,
+        device=device,
+        old_ownership_index=old_index,
+        new_ownership_index=new_index,
+        local_targets=local_targets,
+        report=_planned_recovery_report(context, state_keys, param_schema),
+        recovery_stream=recovery_stream,
+        completion_event=completion_event,
+    )
+
+
+def launch_async_segments(
+    handle: RecoveryTransferHandle, source_classes: Collection[SourceClass]
+) -> None:
+    """Enqueue one filtered segment class set on the recovery stream."""
+
+    requested = frozenset(source_classes)
+    valid = frozenset((SELF, INTRA_REPLICA, DONOR))
+    unknown = requested - valid
+    if unknown:
+        raise ValueError(f"unknown recovery migration source classes: {sorted(unknown)}")
+    duplicate = requested & handle.launched_source_classes
+    if duplicate:
+        raise RuntimeError(f"recovery source classes already launched: {sorted(duplicate)}")
+    if not requested:
+        return
+    rank = handle.rank
+    stream_context = (
+        torch.cuda.stream(handle.recovery_stream)
+        if handle.recovery_stream is not None
+        else nullcontext()
+    )
+    with stream_context:
+        for key in handle.state_keys:
+            for segment in handle.context.plan.segments:
+                if segment.semantic_id != key.semantic_id or segment.source_class not in requested:
+                    continue
+                if rank != segment.source_rank and rank != segment.target_rank:
+                    continue
+                source_entry = handle.old_ownership_index[
+                    (segment.semantic_id, segment.source_rank)
+                ]
+                target_entry = handle.new_ownership_index[
+                    (segment.semantic_id, segment.target_rank)
+                ]
+                if segment.source_rank == segment.target_rank:
+                    if key not in handle.local_source_tensors or key not in handle.local_targets:
+                        raise ValueError(f"missing local SELF source/target tensor for {key}")
+                    _copy_segment_slice(
+                        segment,
+                        source_entry,
+                        target_entry,
+                        handle.local_source_tensors[key],
+                        handle.local_targets[key],
+                    )
+                    continue
+                if handle.context.recovery_group is None or not dist.is_initialized():
+                    raise RuntimeError(
+                        "distributed recovery P2P requires an initialized recovery group"
+                    )
+                if rank == segment.source_rank:
+                    source = handle.local_source_tensors.get(key)
+                    if source is None:
+                        raise ValueError(f"missing local source tensor for {key}")
+                    payload = _extract_segment_payload(segment, source_entry, source)
+                    handle.send_buffers.append(payload)
+                    for chunk in _tensor_chunks(payload, RECOVERY_CHUNK_NUMEL):
+                        handle.requests.append(
+                            dist.isend(
+                                chunk,
+                                dst=nonuniform_parallel_distributed_rank(segment.target_rank),
+                                group=handle.context.recovery_group,
+                            )
+                        )
+                if rank == segment.target_rank:
+                    if key not in handle.local_targets:
+                        raise ValueError(f"missing local target tensor for {key}")
+                    payload = torch.empty(
+                        _segment_payload_shape(segment), dtype=key.dtype, device=handle.device
+                    )
+                    handle.received_payloads.append((key, segment, target_entry, payload))
+                    for chunk in _tensor_chunks(payload, RECOVERY_CHUNK_NUMEL):
+                        handle.requests.append(
+                            dist.irecv(
+                                chunk,
+                                src=nonuniform_parallel_distributed_rank(segment.source_rank),
+                                group=handle.context.recovery_group,
+                            )
+                        )
+    handle.launched_source_classes.update(requested)
+
+
+def _wait_for_recovery_transfer(handle: RecoveryTransferHandle) -> None:
+    if handle._wait_error is not None:
+        raise handle._wait_error
+    if handle._wait_complete:
+        if handle.completion_event is not None:
+            torch.cuda.current_stream(device=handle.device).wait_event(handle.completion_event)
+        return
+    stream_context = (
+        torch.cuda.stream(handle.recovery_stream)
+        if handle.recovery_stream is not None
+        else nullcontext()
+    )
+    try:
+        with stream_context:
+            for request in handle.requests:
+                request.wait()
+            for key, segment, target_entry, payload in handle.received_payloads:
+                _write_segment_payload(segment, target_entry, payload, handle.local_targets[key])
+            if handle.completion_event is not None:
+                handle.completion_event.record(handle.recovery_stream)
+            for tensor in (*handle.send_buffers, *(item[3] for item in handle.received_payloads)):
+                if tensor.is_cuda and handle.recovery_stream is not None:
+                    tensor.record_stream(handle.recovery_stream)
+        if handle.completion_event is not None:
+            torch.cuda.current_stream(device=handle.device).wait_event(handle.completion_event)
+        handle.requests.clear()
+        handle.send_buffers.clear()
+        handle.received_payloads.clear()
+        handle._wait_complete = True
+    except BaseException as exc:
+        handle._wait_error = exc
+        raise
+
+
+def validate_recovery_context(
+    context: RecoveryContext, param_schema: Mapping[ParameterSemanticId, ParameterSpec]
+) -> None:
+    """Validate plan/layout/schema consistency before state transfer starts."""
+
+    if context.plan.old_layout_digest != layout_digest(context.old_layout):
+        raise ValueError("recovery context old_layout digest does not match MigrationPlan")
+    if context.plan.new_layout_digest != layout_digest(context.new_layout):
+        raise ValueError("recovery context new_layout digest does not match MigrationPlan")
+    if context.plan.param_schema_digest != param_schema_digest(param_schema):
+        raise ValueError("recovery context param_schema digest does not match MigrationPlan")
+    if context.failed_ranks & set(context.new_layout.active_ranks):
+        raise ValueError("failed ranks must not appear in the recovery target layout")
+
+    old_index = build_ownership_index(context.old_layout, param_schema)
+    new_index = build_ownership_index(context.new_layout, param_schema)
+    for segment in context.plan.segments:
+        _validate_segment_endpoint(segment, old_index, source=True)
+        _validate_segment_endpoint(segment, new_index, source=False)
+
+
+def _validate_segment_endpoint(segment: ShardSegment, ownership_index, *, source: bool) -> None:
+    rank = segment.source_rank if source else segment.target_rank
+    entry = ownership_index.get((segment.semantic_id, rank))
+    endpoint = "source" if source else "target"
+    if entry is None:
+        raise ValueError(
+            f"migration segment {endpoint} rank {rank} does not own {segment.semantic_id}"
+        )
+    if entry.partition_dim != segment.partition_dim:
+        raise ValueError(f"migration segment {endpoint} partition_dim mismatch")
+    if entry.partition_stride != segment.partition_stride:
+        raise ValueError(f"migration segment {endpoint} partition_stride mismatch")
+    if entry.logical_shape != segment.logical_shape:
+        raise ValueError(f"migration segment {endpoint} logical_shape mismatch")
+    local_offset = (
+        segment.source_local_offset(entry) if source else segment.target_local_offset(entry)
+    )
+    start, end = entry.reduced_range()
+    if local_offset < 0 or local_offset + segment.reduced_axis_length > end - start:
+        raise ValueError(
+            f"migration segment {endpoint} local offset is outside owned reduced range"
+        )
+
+
+def _validate_target_coverage(
+    plan: MigrationPlan,
+    state_keys: Sequence[RecoveryStateKey],
+    rank: int,
+    param_schema: Mapping[ParameterSemanticId, ParameterSpec],
+    new_index: Mapping[tuple[ParameterSemanticId, int], OwnershipEntry],
+) -> None:
+    """Require every local target coordinate to be covered exactly once."""
+
+    for key in state_keys:
+        entry = new_index.get((key.semantic_id, rank))
+        if entry is None:
+            continue
+        spec = param_schema[key.semantic_id]
+        expected_start, expected_end = entry.reduced_range()
+        segments = sorted(
+            (
+                segment
+                for segment in plan.segments
+                if segment.semantic_id == key.semantic_id and segment.target_rank == rank
+            ),
+            key=lambda segment: segment.reduced_axis_offset,
+        )
+        cursor = expected_start
+        for segment in segments:
+            if segment.reduced_axis_offset != cursor:
+                raise ValueError(
+                    f"recovery target coverage gap or overlap for {key} on rank {rank} at {cursor}"
+                )
+            cursor += segment.reduced_axis_length
+        if cursor != expected_end or (spec.partition_dim is None and len(segments) != 1):
+            raise ValueError(f"incomplete recovery target coverage for {key} on rank {rank}")
+
+
+def _first_source_tensor(tensors_by_rank: Mapping[int, torch.Tensor]) -> torch.Tensor:
+    for tensor in tensors_by_rank.values():
+        return tensor
+    raise ValueError("source_tensors for a RecoveryStateKey cannot be empty")
+
+
+def local_shard_shape(spec: ParameterSpec, entry: OwnershipEntry) -> tuple[int, ...]:
+    """Return the physical tensor shape for one ownership entry."""
+
+    if spec.partition_dim is None:
+        return spec.logical_shape
+    start, end = entry.reduced_range()
+    local_axis = (end - start) * spec.partition_stride
+    return (
+        spec.logical_shape[: spec.partition_dim]
+        + (local_axis,)
+        + spec.logical_shape[spec.partition_dim + 1 :]
+    )
+
+
+def _copy_segment_slice(
+    segment: ShardSegment,
+    source_entry: OwnershipEntry,
+    target_entry: OwnershipEntry,
+    source: torch.Tensor,
+    target: torch.Tensor,
+) -> int:
+    if segment.partition_dim is None:
+        target.copy_(source)
+        return source.numel()
+
+    payload = _extract_segment_payload(segment, source_entry, source)
+    _write_segment_payload(segment, target_entry, payload, target)
+    return payload.numel()
+
+
+def _extract_segment_payload(
+    segment: ShardSegment, source_entry: OwnershipEntry, source: torch.Tensor
+) -> torch.Tensor:
+    if segment.partition_dim is None:
+        return source.contiguous()
+    axis = segment.partition_dim
+    assert axis is not None
+    local_offset = segment.source_local_offset(source_entry)
+    pieces = []
+    for stride_idx in range(segment.partition_stride):
+        start = _physical_axis_start(source_entry, local_offset, stride_idx)
+        pieces.append(source.narrow(axis, start, segment.reduced_axis_length))
+    return torch.cat(pieces, dim=axis).contiguous()
+
+
+def _write_segment_payload(
+    segment: ShardSegment, target_entry: OwnershipEntry, payload: torch.Tensor, target: torch.Tensor
+) -> None:
+    if segment.partition_dim is None:
+        target.copy_(payload)
+        return
+    axis = segment.partition_dim
+    assert axis is not None
+    target_offset = segment.target_local_offset(target_entry)
+    for stride_idx in range(segment.partition_stride):
+        target_start = _physical_axis_start(target_entry, target_offset, stride_idx)
+        payload_start = stride_idx * segment.reduced_axis_length
+        target.narrow(axis, target_start, segment.reduced_axis_length).copy_(
+            payload.narrow(axis, payload_start, segment.reduced_axis_length)
+        )
+
+
+def _segment_payload_shape(segment: ShardSegment) -> tuple[int, ...]:
+    if segment.partition_dim is None:
+        return segment.logical_shape
+    axis = segment.partition_dim
+    assert axis is not None
+    return (
+        segment.logical_shape[:axis]
+        + (segment.reduced_axis_length * segment.partition_stride,)
+        + segment.logical_shape[axis + 1 :]
+    )
+
+
+def _physical_axis_start(entry: OwnershipEntry, reduced_local_offset: int, stride_idx: int) -> int:
+    start, end = entry.reduced_range()
+    local_reduced_axis = end - start
+    return stride_idx * local_reduced_axis + reduced_local_offset
+
+
+def _ceil_div(numerator: int, denominator: int) -> int:
+    return (numerator + denominator - 1) // denominator
+
+
+def _default_device(local_source_tensors: Mapping[RecoveryStateKey, torch.Tensor]) -> torch.device:
+    for tensor in local_source_tensors.values():
+        return tensor.device
+    if torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
+
+
+def _allocate_local_targets(
+    state_keys: tuple[RecoveryStateKey, ...],
+    rank: int,
+    device: torch.device,
+    param_schema: Mapping[ParameterSemanticId, ParameterSpec],
+    new_index: Mapping[tuple[ParameterSemanticId, int], OwnershipEntry],
+) -> dict[RecoveryStateKey, torch.Tensor]:
+    local_targets: dict[RecoveryStateKey, torch.Tensor] = {}
+    for key in state_keys:
+        entry = new_index.get((key.semantic_id, rank))
+        if entry is None:
+            continue
+        local_targets[key] = torch.empty(
+            local_shard_shape(param_schema[key.semantic_id], entry), dtype=key.dtype, device=device
+        )
+    return local_targets
+
+
+def _tensor_chunks(payload: torch.Tensor, max_elements: int) -> tuple[torch.Tensor, ...]:
+    flat = payload.view(-1)
+    return tuple(
+        flat.narrow(0, offset, min(max_elements, flat.numel() - offset))
+        for offset in range(0, flat.numel(), max_elements)
+    )
+
+
+def _planned_recovery_report(
+    context: RecoveryContext,
+    state_keys: tuple[RecoveryStateKey, ...],
+    param_schema: Mapping[ParameterSemanticId, ParameterSpec],
+) -> RecoveryReport:
+    bytes_moved = 0
+    chunks_moved = 0
+    for key in state_keys:
+        spec = param_schema[key.semantic_id]
+        tail_numel = _shape_numel(spec.logical_shape) // spec.reduced_axis_length
+        dtype_size = torch.empty((), dtype=key.dtype).element_size()
+        for segment in context.plan.segments:
+            if segment.semantic_id != key.semantic_id or segment.source_rank == segment.target_rank:
+                continue
+            moved = segment.reduced_axis_length * tail_numel
+            bytes_moved += moved * dtype_size
+            chunks_moved += _ceil_div(moved, RECOVERY_CHUNK_NUMEL)
+    return RecoveryReport(
+        bytes_moved=bytes_moved,
+        chunks_moved=chunks_moved,
+        rebuilt_params=sum(1 for key in state_keys if key.state_kind == RecoveryStateKind.MODEL),
+        rebuilt_buckets=0,
+        rebuilt_optimizer_states=sum(
+            1 for key in state_keys if key.state_kind != RecoveryStateKind.MODEL
+        ),
+    )
+
+
+def _shape_numel(shape: tuple[int, ...]) -> int:
+    numel = 1
+    for dim in shape:
+        numel *= dim
+    return numel
