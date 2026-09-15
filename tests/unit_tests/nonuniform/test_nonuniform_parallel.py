@@ -995,12 +995,13 @@ class TestNonuniformParallelLayout:
             "output",
             "embedding",
         ]
-        observed = []
-        monkeypatch.setattr(
-            runtime,
-            "_dispatch_plan_all_reduce",
-            lambda grad, plan, async_op: observed.append(plan.semantic_id.component) or None,
-        )
+        ar_specs = []
+
+        def fake_ar(tensor, *, group, async_op=False):
+            ar_specs.append(tensor.numel())
+            return None
+
+        monkeypatch.setattr(runtime, "_all_reduce_sync", fake_ar)
         monkeypatch.setattr(
             runtime, "_dispatch_replicated_post_broadcast", lambda grad, async_op: None
         )
@@ -1010,7 +1011,33 @@ class TestNonuniformParallelLayout:
         )
         handle.wait()
 
-        assert observed == ["output", "embedding"]
+        # A2: same-interval partitioned plans fuse into one AR run in
+        # collective order (output before embedding on this layout's single
+        # interval).
+        window_of_plan = {
+            plan: window.window_id
+            for window in runtime._grad_exchange_windows
+            for plan in window.plans
+        }
+        run_members = [
+            (
+                run.interval_idx,
+                run.sync_rank,
+                [
+                    plan.semantic_id.component
+                    for plan in runtime._ordered_sync_plans
+                    if runtime._plan_to_ar_run_id.get(plan) == run_id
+                    and window_of_plan.get(plan) == window.window_id
+                ],
+            )
+            for window in runtime._grad_exchange_windows
+            for run_id, run in enumerate(window.ar_runs)
+        ]
+        non_empty = [components for _, _, components in run_members if components]
+        # Interval-pure windows separate the embedding (first interval) from
+        # the output layer (last interval); each reduces in its own run.
+        assert non_empty == [["output"], ["embedding"]]
+        assert len(ar_specs) == len(run_members)
 
     def test_nonuniform_parallel_bucket_dag_eagerly_enqueues_post_and_uses_dedicated_groups(
         self, monkeypatch
@@ -1156,11 +1183,12 @@ class TestNonuniformParallelLayout:
 
         assert handle is not None
         # Windowed protocol: both same-dtype plans share one window, so the
-        # window's pre/sync/post chunk pipeline runs per stream — collectives
-        # order is [pre a2a] [AR per chunk] [post a2a + replicated broadcast].
+        # window's pre/sync/post pipeline runs per stream. A2 fuses the
+        # partitioned plan and the staged replicated plan — same interval,
+        # sync rank 0 — into ONE family all-reduce: collectives order is
+        # [pre a2a] [fused AR] [post a2a + replicated broadcast].
         assert collectives == [
             ("a2a", "pre", True),
-            ("all_reduce", "sync", True),
             ("all_reduce", "sync", True),
             ("a2a", "post", True),
             ("broadcast", "post", True),
@@ -1237,15 +1265,23 @@ class TestNonuniformParallelLayout:
                 recv_len = sum(piece.length for piece in layout.pieces["pre_recv"])
                 assert send_len == chunk.plan.logical_shape[0] // 2
                 assert recv_len == chunk.plan.logical_shape[0]
-            # Five staged regions per PLAN tile the window slot without gaps:
+            # Window-level layout (A2): payload regions of both plans first,
+            # then both plans' sync operands contiguous in the sync section:
             # owner-0 of sync1 exchanges its whole 4/6 shard against the full
-            # 8/12 logical axis (S=4/6, R=Y=PS=8/12, PR=4/6).
-            assert window.slot_numel == (4 + 8 + 8 + 8 + 4) + (6 + 12 + 12 + 12 + 6)
+            # 8/12 logical axis (S=4/6, R=Y=PS=8/12, PR=4/6, sync=R).
+            assert window.slot_numel == (4 + 8 + 8 + 8) + (6 + 12 + 12 + 12) + (4 + 6)
             expected_offset = 0
             for plan_layout in plan_layouts:
-                for kind in plan_layout.region_numels:
+                for kind in ("pre_send", "pre_recv", "post_send", "post_recv"):
                     assert plan_layout.region_offsets[kind] == expected_offset
                     expected_offset += plan_layout.region_numels[kind]
+            sync_offset = expected_offset
+            for plan_layout in plan_layouts:
+                assert plan_layout.region_offsets["sync"] == sync_offset
+                assert plan_layout.sync_operand_offset == sync_offset
+                assert plan_layout.sync_operand_numel == plan_layout.region_numels["sync"]
+                sync_offset += plan_layout.region_numels["sync"]
+            assert sync_offset == window.slot_numel
         finally:
             NonuniformParallelRuntime._plan_supports_direct_exchange = monkeypatch_target
 
@@ -1321,7 +1357,7 @@ class TestNonuniformParallelLayout:
         runtime.is_pipeline_last_stage = lambda: False
         runtime.prev_stage_leader_rank = lambda: 4
         runtime.next_stage_leader_rank = lambda: 5
-        runtime.broadcast_tensor_in_tp_group = lambda tensor: tensor
+        runtime.broadcast_tensor_in_tp_group_async = lambda tensor: None
 
         config = type(
             "Config",
@@ -1331,31 +1367,69 @@ class TestNonuniformParallelLayout:
                 "mtp_standalone": False,
                 "pipeline_dtype": torch.float32,
                 "virtual_pipeline_model_parallel_size": None,
+                "sequence_parallel": False,
             },
         )()
         communicator = NonuniformPipelineCommunicator(runtime, config)
         send_next = torch.ones(2)
         send_prev = torch.ones(2) * 2
-        recv_tensors = [torch.empty(2), torch.empty(2)]
-        monkeypatch.setattr(communicator, "_empty_tensor", lambda shape: recv_tensors.pop(0))
+        recv_buffers = []
+
+        def fake_empty_tensor(shape):
+            tensor = torch.empty(2)
+            recv_buffers.append(tensor)
+            return tensor
+
+        monkeypatch.setattr(communicator, "_empty_tensor", fake_empty_tensor)
         monkeypatch.setattr(
             torch.cuda, "synchronize", lambda: (_ for _ in ()).throw(AssertionError("sync"))
         )
+        # The replicated (sequence-parallel off) boundary keeps the legacy
+        # leader path: no boundary link is consulted.
+        monkeypatch.setattr(
+            communicator,
+            "_p2p_group",
+            lambda *, outgoing: None,
+        )
 
         wait_count = {"value": 0}
+        op_order = []
 
         class FakeReq:
+            def __init__(self, kind: str):
+                self.kind = kind
+
             def wait(self):
                 wait_count["value"] += 1
+                op_order.append(f"wait:{self.kind}")
 
-        def fake_batch_isend_irecv(ops):
-            assert len(ops) == 4
-            return [FakeReq() for _ in ops]
+        def fake_isend(tensor, peer, group=None, tag=0):
+            op_order.append("isend")
+            return FakeReq("isend")
 
-        monkeypatch.setattr(torch.distributed, "P2POp", lambda op, tensor, peer: (op, tensor, peer))
-        monkeypatch.setattr(torch.distributed, "batch_isend_irecv", fake_batch_isend_irecv)
+        def fake_irecv(tensor, peer, group=None, tag=0):
+            op_order.append("irecv")
+            return FakeReq("irecv")
 
-        communicator._communicate_one(
+        monkeypatch.setattr(torch.distributed, "isend", fake_isend)
+        monkeypatch.setattr(torch.distributed, "irecv", fake_irecv)
+        monkeypatch.setattr(torch.distributed, "P2POp", lambda op, tensor, peer, group=None:
+                            SimpleNamespace(op=op, tensor=tensor, peer=peer, group=group))
+        monkeypatch.setattr(
+            torch.distributed, "batch_isend_irecv",
+            lambda ops: [op.op(op.tensor, op.peer) for op in ops],
+        )
+
+        broadcast_inputs = []
+
+        def fake_broadcast(tensor):
+            broadcast_inputs.append(tensor)
+            op_order.append("broadcast")
+            return None
+
+        runtime.broadcast_tensor_in_tp_group_async = fake_broadcast
+
+        communicator._communicate(
             tensor_send_next=send_next,
             tensor_send_prev=send_prev,
             recv_prev=True,
@@ -1363,7 +1437,82 @@ class TestNonuniformParallelLayout:
             tensor_shape=(2,),
         )
 
-        assert wait_count["value"] == 4
+        # leader sends next + prev, leader recvs prev + next: two enqueue-time
+        # waits (receive-before-broadcast ordering) plus four consumer waits.
+        assert wait_count["value"] >= 4
+        # No wait may prevent submission of the other half of a duplex exchange.
+        assert op_order[:4] == ["isend", "isend", "irecv", "irecv"]
+        # The TP broadcast of a received boundary tensor must be enqueued only
+        # after the leader's p2p receive completed: the collective runs on the
+        # TP-group communicator, unordered against the point-to-point one, so
+        # an earlier enqueue would fan stale buffer content to non-leaders.
+        assert len(broadcast_inputs) == 2
+        assert set(broadcast_inputs) <= set(recv_buffers)
+        first_broadcast = op_order.index("broadcast")
+        assert "wait:irecv" in op_order[:first_broadcast]
+        second_broadcast = op_order.index("broadcast", first_broadcast + 1)
+        assert "wait:irecv" in op_order[:second_broadcast]
+
+    @staticmethod
+    def _communicator_config(*, sequence_parallel: bool) -> SimpleNamespace:
+        return SimpleNamespace(
+            variable_seq_lengths=False,
+            mtp_standalone=False,
+            pipeline_dtype=torch.float32,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=sequence_parallel,
+            overlap_p2p_comm=False,
+        )
+
+    def test_nonuniform_parallel_pure_send_needs_no_boundary_logical_shape(self, monkeypatch):
+        # send_forward/send_backward carry no tensor_shape, and a replicated
+        # boundary needs no logical shape for them: the default constructor
+        # must not try to derive one from None (regression: sends raised
+        # TypeError: 'NoneType' object is not iterable).
+        runtime = _runtime_for_test_rank()
+        runtime.is_tp_leader = lambda: True
+        runtime.next_stage_leader_rank = lambda: 1
+        runtime.prev_stage_leader_rank = lambda: 0
+        communicator = NonuniformPipelineCommunicator(
+            runtime, self._communicator_config(sequence_parallel=False)
+        )
+        monkeypatch.setattr(communicator, "_p2p_group", lambda *, outgoing: None)
+        peers = []
+        monkeypatch.setattr(
+            torch.distributed,
+            "P2POp",
+            lambda op, tensor, peer, group=None: SimpleNamespace(
+                op=op, tensor=tensor, peer=peer, group=group
+            ),
+        )
+        monkeypatch.setattr(
+            torch.distributed,
+            "batch_isend_irecv",
+            lambda ops: [op.op(op.tensor, op.peer, group=op.group) for op in ops],
+        )
+        monkeypatch.setattr(
+            torch.distributed,
+            "isend",
+            lambda tensor, peer, group=None, tag=0: peers.append(peer) or None,
+        )
+
+        communicator.send_forward(torch.ones(2, 1, 1), False)
+        communicator.send_backward(torch.ones(2, 1, 1), False)
+        communicator.finish_sends()
+
+        assert peers == [1, 0]
+
+    def test_nonuniform_parallel_sequence_sharded_send_requires_logical_shape(self):
+        # A local sequence slice does not determine the global partition (an
+        # uneven C5 split is not invertible from the slice numel), so a
+        # sequence-sharded send with no explicit shape has to say so instead of
+        # guessing a total or failing on None.
+        runtime = _runtime_for_test_rank()
+        communicator = NonuniformPipelineCommunicator(
+            runtime, self._communicator_config(sequence_parallel=True)
+        )
+        with pytest.raises(RuntimeError, match="boundary_logical_shape"):
+            communicator.send_forward(torch.ones(2, 1, 1), False)
 
     def test_static_plan_rejects_unmapped_trainable_parameter(self):
         layout = NonuniformParallelLayout.from_dict(_layout_v2_dict())
@@ -1421,7 +1570,7 @@ class TestNonuniformParallelLayout:
 
         assert runtime._bucket_group_to_plans == {}
 
-    def test_activation_boundary_invariant_rejects_sharded_boundary_modes(self):
+    def test_activation_boundary_invariant_allows_sharded_boundary_modes(self):
         args = type(
             "Args",
             (),
@@ -1433,10 +1582,20 @@ class TestNonuniformParallelLayout:
             },
         )()
 
+        # The boundary resharder handles sequence-sharded and context-parallel
+        # sliced boundaries; only the model-level constraints remain.
+        NonuniformParallelRuntime.validate_activation_boundary_invariant(args)
+        args.sequence_parallel = True
+        NonuniformParallelRuntime.validate_activation_boundary_invariant(args)
+        args.context_parallel_size = 2
         NonuniformParallelRuntime.validate_activation_boundary_invariant(args)
 
-        args.sequence_parallel = True
-        with pytest.raises(AssertionError, match="replicated layer-boundary"):
+        args.transformer_impl = "transformer_engine"
+        with pytest.raises(AssertionError, match="local Transformer"):
+            NonuniformParallelRuntime.validate_activation_boundary_invariant(args)
+        args.transformer_impl = "local"
+        args.num_experts = 8
+        with pytest.raises(AssertionError, match="MoE"):
             NonuniformParallelRuntime.validate_activation_boundary_invariant(args)
 
     def test_stage_local_divisibility_validation(self):
@@ -2118,13 +2277,23 @@ replicas:
         with pytest.raises(AssertionError, match="global_batch_size"):
             validate_args(args)
 
-    def test_nonuniform_parallel_layout_rejects_disabled_features(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("rank", [0, 4])
+    def test_nonuniform_parallel_layout_allows_sequence_parallel(self, monkeypatch, tmp_path, rank):
         args = _make_minimal_args(monkeypatch)
+        args.rank = rank
         args.world_size = 10
         args.sequence_parallel = True
         args.nonuniform_parallel_layout_path = _write_layout(tmp_path, _layout_v2_yaml())
 
-        with pytest.raises(AssertionError, match="does not support sequence parallel"):
+        # P2.5: the boundary resharder supports sequence-sharded activations,
+        # so sequence parallel validates cleanly.
+        validate_args(args)
+        assert args.sequence_parallel
+        assert args.overlap_p2p_comm
+        assert args.tensor_model_parallel_size == (1 if rank == 4 else 2)
+
+        args.tp_comm_overlap = True
+        with pytest.raises(AssertionError, match="tp_comm_overlap"):
             validate_args(args)
 
     def test_nonuniform_parallel_layout_forces_overlap_grad_reduce(self, monkeypatch, tmp_path):

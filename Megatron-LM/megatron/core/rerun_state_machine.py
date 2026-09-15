@@ -238,7 +238,17 @@ class RerunStateMachine:
 
         self.saved_results: dict[Call, Any] = {}
         self.stats: dict[Caller, QuickStats] = defaultdict(lambda: QuickStats())
+        # Process group used to aggregate per-rank rerun decisions. None means
+        # the default world group (stock 0.18.2 behavior); nonuniform parallel
+        # recovery sets it to the shrunken active-ranks group so validation
+        # all-reduces do not wait on the failed rank.
+        self.reduction_group: Optional[torch.distributed.ProcessGroup] = None
         log_single_rank(logger, logging.WARNING, f"RerunStateMachine initialized in mode {mode}")
+
+    def set_reduction_group(self, group: Optional[torch.distributed.ProcessGroup]) -> None:
+        """Set the process group used to aggregate per-rank rerun decisions."""
+
+        self.reduction_group = group
 
     def set_mode(self, mode: RerunMode) -> None:
         """Method to set the operating mode"""
@@ -262,11 +272,11 @@ class RerunStateMachine:
         """
         if isinstance(value, list):
             val_tensor: torch.Tensor = torch.tensor(value, dtype=torch.int32, device='cuda')
-            torch.distributed.all_reduce(val_tensor)
+            torch.distributed.all_reduce(val_tensor, group=self.reduction_group)
             return tuple([x > 0 for x in val_tensor.tolist()])
         else:
             val_tensor: torch.Tensor = torch.tensor([value], dtype=torch.int32, device='cuda')
-            torch.distributed.all_reduce(val_tensor)
+            torch.distributed.all_reduce(val_tensor, group=self.reduction_group)
             return val_tensor.item() > 0
 
     def should_run_forward_backward(self, data_iterator: DataIteratorArgType) -> bool:

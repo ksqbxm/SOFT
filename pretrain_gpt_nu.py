@@ -65,6 +65,7 @@ from megatron.core.nonuniform_parallel import (
     NonuniformParallelRuntime,
     get_active_nonuniform_parallel_runtime,
     initialize_nonuniform_distributed,
+    nonuniform_parallel_boundary_logical_shape,
     set_active_nonuniform_parallel_runtime,
 )
 from megatron.training.argument_utils import pretrain_cfg_container_from_args
@@ -513,7 +514,10 @@ if __name__ == "__main__":
             model_provider=partial(model_provider, gpt_builder),
             pg_collection=runtime.pg_collection,
             p2p_communicator=runtime.build_p2p_communicator(
-                core_transformer_config_from_args(args)
+                core_transformer_config_from_args(args),
+                boundary_logical_shape=nonuniform_parallel_boundary_logical_shape(
+                    args, None
+                ),
             ),
             skip_model_parallel_init=True,
         )

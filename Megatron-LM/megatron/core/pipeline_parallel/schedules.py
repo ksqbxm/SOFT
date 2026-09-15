@@ -2088,7 +2088,9 @@ def forward_backward_pipelining_without_interleaving(
         data_iterator = data_iterator[0]
 
     config = get_model_config(model)
-    if config.overlap_p2p_comm:
+    if config.overlap_p2p_comm and not getattr(
+        p2p_communicator, 'supports_noninterleaved_overlap', False
+    ):
         raise ValueError(
             "Non-interleaved pipeline parallelism does not support overlapping p2p communication"
         )
@@ -2396,6 +2398,9 @@ def forward_backward_pipelining_without_interleaving(
             enable_grad_sync()
             if config.grad_sync_func is not None:
                 config.grad_sync_func(model.parameters())
+
+    if config.overlap_p2p_comm:
+        p2p_communicator.finish_sends()
 
     if config.finalize_model_grads_func is not None and not forward_only:
 

@@ -92,7 +92,17 @@ def _validate_survivor_grad_ready_baseline(
 ) -> None:
     """Symmetrically reject an incomplete source-DDP ready baseline."""
 
-    local_invalid = step == 0 or previous_iteration_skipped
+    # Reject without touching the source DDPs when no completed training step
+    # backs the baseline (fresh start, or the previous iteration was skipped):
+    # the grad-ready golden map cannot exist yet, so the transfer would
+    # silently rebuild from an undefined source state.
+    if step == 0 or previous_iteration_skipped:
+        raise RuntimeError(
+            "nonuniform parallel recovery requires every survivor source DDP to have "
+            "a complete grad-ready count baseline of exactly one"
+        )
+
+    local_invalid = False
     for model_chunk in model:
         source_ddp = model_chunk
         while not hasattr(source_ddp, "has_valid_grad_ready_count_baseline") and hasattr(

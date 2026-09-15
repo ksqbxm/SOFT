@@ -12,11 +12,11 @@ from unittest import mock
 
 import pytest
 import torch
+from hcu_megatron.features_manager.nonuniform.nonuniform_feature import NonuniformParallelFeature
 
 import megatron.core.nonuniform_parallel as nonuniform_parallel
 import megatron.core.nonuniform_parallel_recovery_landing as recovery_landing
 import megatron.core.nonuniform_parallel_recovery_transfer as recovery_transfer
-from hcu_megatron.features_manager.nonuniform.nonuniform_feature import NonuniformParallelFeature
 from megatron.core.nonuniform_parallel import (
     NonuniformParallelLayout,
     NonuniformParallelRankMapping,
@@ -890,7 +890,28 @@ def _install_reinitialize_mocks(monkeypatch, *, active, logical_rank):
         inits.append(kwargs)
 
     monkeypatch.setattr(nonuniform_parallel.dist, "init_process_group", fake_init_process_group)
-    return destroyed_groups, destroyed_default, inits, prefix_stores, cache
+
+    # E3 contract: cached groups are DETACHED (registered for background
+    # abort), never destroyed inline.
+    detached = []
+
+    def fake_detach():
+        groups = [group for group in cache.values() if group is not None]
+        detached.extend(groups)
+        return list(detached)
+
+    monkeypatch.setattr(
+        nonuniform_parallel, "_detach_all_process_groups_from_registry", fake_detach
+    )
+    abort_calls = []
+
+    def fake_abort_async():
+        abort_calls.append(tuple(detached))
+
+    monkeypatch.setattr(
+        nonuniform_parallel, "_abort_retired_process_groups_async", fake_abort_async
+    )
+    return destroyed_groups, destroyed_default, inits, prefix_stores, cache, detached, abort_calls
 
 
 def test_reinitialize_excluded_rank_is_teardown_only(monkeypatch):
@@ -902,6 +923,8 @@ def test_reinitialize_excluded_rank_is_teardown_only(monkeypatch):
         inits,
         _prefix_stores,
         cache,
+        detached,
+        abort_calls,
     ) = _install_reinitialize_mocks(monkeypatch, active=(0, 1, 2, 3), logical_rank=7)
 
     mapping = reinitialize_nonuniform_distributed_world(
@@ -909,9 +932,12 @@ def test_reinitialize_excluded_rank_is_teardown_only(monkeypatch):
     )
 
     assert mapping.logical_ranks == (0, 1, 2, 3)
-    # Every cached subgroup handle is destroyed best-effort, then the default
-    # group, and no replacement world is joined.
-    assert len(destroyed_groups) == 2
+    # E3: cached groups are detached (never destroyed inline); a leaving rank
+    # schedules their background abort, destroys the default group, and never
+    # joins a replacement world.
+    assert not destroyed_groups
+    assert len(detached) == 2
+    assert len(abort_calls) == 1
     assert destroyed_default == [None]
     assert inits == []
     assert not cache
@@ -924,6 +950,8 @@ def test_reinitialize_survivor_rebuilds_on_prefix_store_of_captured_store(monkey
         inits,
         prefix_stores,
         cache,
+        detached,
+        abort_calls,
     ) = _install_reinitialize_mocks(monkeypatch, active=(0, 1, 2, 3), logical_rank=2)
 
     # local_rank deliberately differs from logical_rank: the rebuild must bind
@@ -932,8 +960,12 @@ def test_reinitialize_survivor_rebuilds_on_prefix_store_of_captured_store(monkey
         (0, 1, 2, 3), rendezvous_id="epoch-1", logical_rank=2, local_rank=5
     )
 
-    # Old cached groups are invalidated before the new world is built.
-    assert len(destroyed_groups) == 2
+    # E3: old cached groups are detached (aborted later, after the new world's
+    # subgroups exist) — reinitialize itself only destroys the default group
+    # and never fires the abort pass.
+    assert not destroyed_groups
+    assert len(detached) == 2
+    assert abort_calls == []
     assert destroyed_default == [None]
     assert not cache
     # The rebuild rendezvous is a PrefixStore over the previously captured
@@ -942,7 +974,10 @@ def test_reinitialize_survivor_rebuilds_on_prefix_store_of_captured_store(monkey
     prefix, store = prefix_stores[0]
     assert prefix == "nonuniform-parallel-recovery/epoch-1"
     assert isinstance(store, _FakeStore)
-    # The survivor joins the replacement world at its new contiguous rank.
+    # The survivor joins the replacement world at its new contiguous rank, and
+    # the replacement default world carries its identity rank mapping so that a
+    # later dist.split_group can still build subgroups: torch's groupRanks()
+    # only synthesises that mapping for the process's first process group.
     assert inits == [
         {
             "backend": "nccl",
@@ -950,13 +985,36 @@ def test_reinitialize_survivor_rebuilds_on_prefix_store_of_captured_store(monkey
             "rank": mapping.distributed_rank(2),
             "world_size": 4,
             "device_id": torch.device("cuda:5"),
+            "pg_options": inits[0]["pg_options"],
         }
     ]
+    assert inits[0]["pg_options"].global_ranks_in_group == [0, 1, 2, 3]
     # The store handed to init_process_group is the recovery PrefixStore (the
     # one built over the captured rendezvous store), not a bare store.
     assert inits[0]["store"].prefix == "nonuniform-parallel-recovery/epoch-1"
     assert inits[0]["store"].store is store
     assert mapping.distributed_rank(2) == 2
+
+
+def test_replacement_default_world_seeds_identity_group_ranks():
+    """The rebuilt world must carry the rank mapping torch's split() reads.
+
+    ``ProcessGroupNCCL::groupRanks()`` returns the iota rank mapping only for
+    the process's first process group; a default world rebuilt after a
+    destroy falls through to ``options_->global_ranks_in_group``, which is
+    empty unless ``split()`` itself filled it. ``split()`` then indexes that
+    empty vector and dies with a null dereference, which is why every survivor
+    used to SIGSEGV the moment recovery rebuilt its subgroups through
+    ``dist.split_group``.
+    """
+
+    pg_options = nonuniform_parallel._replacement_default_world_pg_options(7)
+
+    assert pg_options is not None
+    assert pg_options.global_ranks_in_group == [0, 1, 2, 3, 4, 5, 6]
+    # A fresh object each call: the options are handed to init_process_group,
+    # which keeps them for the lifetime of the replacement world.
+    assert pg_options is not nonuniform_parallel._replacement_default_world_pg_options(7)
 
 
 def test_reinitialize_unchanged_world_still_rebuilds(monkeypatch):
@@ -974,6 +1032,8 @@ def test_reinitialize_unchanged_world_still_rebuilds(monkeypatch):
         inits,
         _prefix_stores,
         _cache,
+        _detached,
+        _abort_calls,
     ) = _install_reinitialize_mocks(monkeypatch, active=(0, 1, 2, 3), logical_rank=1)
 
     reinitialize_nonuniform_distributed_world(
@@ -984,13 +1044,25 @@ def test_reinitialize_unchanged_world_still_rebuilds(monkeypatch):
     assert len(inits) == 1
 
 
-def test_reinitialize_destroys_cached_groups_before_default_group(monkeypatch):
+def test_reinitialize_detaches_cached_groups_and_destroys_only_default(monkeypatch):
     order = []
-    cache = {("nonuniform-parallel-runtime", (0, 1)): object()}
+    cached_group = object()
+    cache = {("nonuniform-parallel-runtime", (0, 1)): cached_group}
     monkeypatch.setattr(nonuniform_parallel, "_NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE", cache)
     monkeypatch.setattr(nonuniform_parallel, "_NONUNIFORM_PARALLEL_RENDEZVOUS_STORE", _FakeStore())
     monkeypatch.setattr(nonuniform_parallel.dist, "is_initialized", lambda: True)
     monkeypatch.setattr(nonuniform_parallel, "get_nonuniform_parallel_logical_rank", lambda: 0)
+    monkeypatch.setattr(
+        nonuniform_parallel,
+        "_detach_all_process_groups_from_registry",
+        lambda: [cached_group],
+    )
+    abort_calls = []
+    monkeypatch.setattr(
+        nonuniform_parallel,
+        "_abort_retired_process_groups_async",
+        lambda: abort_calls.append(1),
+    )
 
     def fake_destroy(group=None):
         order.append("default" if group is None else "cached")
@@ -999,14 +1071,25 @@ def test_reinitialize_destroys_cached_groups_before_default_group(monkeypatch):
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     monkeypatch.setattr(nonuniform_parallel.dist, "PrefixStore", lambda prefix, store: None)
     monkeypatch.setattr(nonuniform_parallel.dist, "init_process_group", lambda **kwargs: None)
+    # isolate the module-level retirement list from other tests in this file
+    monkeypatch.setattr(
+        nonuniform_parallel, "_NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS", []
+    )
 
     reinitialize_nonuniform_distributed_world(
         (0,), rendezvous_id="epoch-3", logical_rank=0, local_rank=0
     )
 
-    # Subgroup teardown is best-effort and happens before the authoritative
-    # default-world teardown.
-    assert order == ["cached", "default"]
+    # E3 ordering: old-generation subgroups are detached WITHOUT abort, the
+    # default world is destroyed synchronously, and the retired abort pass is
+    # NOT fired here (the post-rebuild reconfigure fires it once every new
+    # subgroup exists).
+    assert order == ["default"]
+    assert nonuniform_parallel._NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS == [
+        cached_group
+    ]
+    assert abort_calls == []
+    assert not cache
 
 
 def test_recovery_dataset_materialization_sees_source_dataloader():
@@ -1019,6 +1102,7 @@ def test_recovery_dataset_materialization_sees_source_dataloader():
     """
 
     from hcu_megatron.training.training_nu import _materialized_recovery_dataset
+
     from megatron.training.training import build_rerun_data_iterator
 
     class _Dataset(torch.utils.data.Dataset):
@@ -1032,3 +1116,50 @@ def test_recovery_dataset_materialization_sees_source_dataloader():
     iterator = build_rerun_data_iterator("single", dataloader)
     assert iterator._megatron_source_dataloader is dataloader
     assert _materialized_recovery_dataset(iterator) is dataloader.dataset
+
+
+@pytest.mark.parametrize("partition_dim", [None, 0, 1])
+def test_remote_recovery_receives_directly_only_for_contiguous_target(monkeypatch, partition_dim):
+    from megatron.core.nonuniform_parallel_migration import OwnershipEntry, ShardSegment
+
+    monkeypatch.setattr(nonuniform_parallel, "_NONUNIFORM_PARALLEL_RANK_MAPPING", None)
+    monkeypatch.setattr(recovery_transfer, "nonuniform_parallel_distributed_rank", lambda rank: rank)
+
+    semantic = _decoder_semantic()
+    key = RecoveryStateKey(semantic, RecoveryStateKind.MODEL, torch.float32)
+    shape = (4, 4)
+    segment = ShardSegment(semantic, 1, 0, recovery_transfer.DONOR, shape,
+                           partition_dim, 1, 0, 1 if partition_dim is None else 2)
+    source_entry = OwnershipEntry(semantic, 1, 0, 1, 0, partition_dim, 1, shape)
+    target_entry = OwnershipEntry(semantic, 0, 0, 1, 0, partition_dim, 1, shape)
+    handle = _fake_transfer_handle()
+    handle.state_keys = (key,)
+    handle.context = SimpleNamespace(plan=SimpleNamespace(segments=(segment,)),
+                                     recovery_group=object())
+    handle.old_ownership_index = {(semantic, 1): source_entry}
+    handle.new_ownership_index = {(semantic, 0): target_entry}
+    target = torch.zeros(shape)
+    handle.local_targets = {key: target}
+    monkeypatch.setattr(recovery_transfer.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(recovery_transfer.dist, "P2POp", lambda op, tensor, peer, group:
+                        SimpleNamespace(tensor=tensor))
+    buffers = []
+    def batch(ops):
+        for op in ops:
+            buffers.append(op.tensor)
+            op.tensor.fill_(7)
+        return [SimpleNamespace(wait=lambda: None)]
+    monkeypatch.setattr(recovery_transfer.dist, "batch_isend_irecv", batch)
+    write = mock.Mock(wraps=recovery_transfer._write_segment_payload)
+    monkeypatch.setattr(recovery_transfer, "_write_segment_payload", write)
+    recovery_transfer.launch_async_segments(handle, {recovery_transfer.DONOR})
+    handle.wait()
+    direct = partition_dim != 1
+    assert write.call_count == (0 if direct else 1)
+    assert (buffers[0].untyped_storage().data_ptr() == target.untyped_storage().data_ptr()) == direct
+    expected = torch.zeros_like(target)
+    if partition_dim is None:
+        expected.fill_(7)
+    else:
+        expected.narrow(partition_dim, 0, 2).fill_(7)
+    torch.testing.assert_close(target, expected)

@@ -1013,3 +1013,19 @@ def test_real_rccl_reconfigure_force_recreate_batches_through_split_group():
             flush=True,
         )
     set_active_nonuniform_parallel_runtime(None)
+
+
+def test_real_rccl_sequence_parallel_grads_include_all_replicas():
+    _initialize_distributed()
+    runtime = _runtime_for_rank()  # TP2 + TP6 replicas.
+    params = {}
+    for index, path in enumerate(("input_layernorm.weight", "input_layernorm.bias")):
+        param = torch.nn.Parameter(torch.zeros(12, device="cuda"))
+        param.sequence_parallel = True
+        param.main_grad = torch.full_like(param, float((dist.get_rank() + 1) * (index + 1)))
+        params["decoder.layers.0." + path] = param
+    model = _FakeModel(params)
+    _sync_model_with_nonuniform_parallel_bucket_hook(runtime, model)
+    for index, param in enumerate(params.values()):
+        torch.testing.assert_close(param.main_grad, torch.full_like(param, 36.0 * (index + 1)))
+    dist.barrier()

@@ -80,6 +80,7 @@ from megatron.core.nonuniform_parallel import (
     get_active_nonuniform_parallel_runtime,
     get_nonuniform_parallel_logical_rank,
     get_or_create_nonuniform_parallel_group,
+    nonuniform_parallel_boundary_logical_shape,
     nonuniform_parallel_distributed_rank,
     reconfigure_nonuniform_parallel_process_groups,
     reinitialize_nonuniform_distributed_world,
@@ -1130,6 +1131,7 @@ def setup_model_and_optimizer(
     cfg_container: PretrainConfigContainer | None = None,
     pg_collection: ProcessGroupCollection | MultiModuleProcessGroupCollection | None = None,
     initialize_nonuniform_parallel_runtime: bool = True,
+    optimizer_param_group_sync_group=None,
 ):
     """Setup model and optimizer."""
     args = get_args()
@@ -1232,7 +1234,11 @@ def setup_model_and_optimizer(
             use_gloo_process_groups=args.use_gloo_process_groups,
             pg_collection=pg_collection,
             dump_param_to_param_group_map=args.dump_param_to_param_group_map,
-            # 0.19's param_group_sync_group kwarg has no 0.18.2 counterpart.
+            # Nonuniform parallel recovery rebuilds this optimizer while a
+            # failed rank is absent from the default world group; the param
+            # group alignment all-gather must then run on the repaired
+            # replica's model-parallel group or it waits on the dead rank.
+            param_group_sync_group=optimizer_param_group_sync_group,
         )
         opt_param_scheduler = get_optimizer_param_scheduler(optimizer)
 
@@ -1973,7 +1979,29 @@ def force_param_sync(model_chunks: list[DDP], optimizer=None) -> None:
         model_chunk.start_param_sync(force_sync=True)
 
 
+def _assert_align_grad_reduce_locked_off(args) -> None:
+    """Reject aligned grad-reduce on the nonuniform executor path.
+
+    Locked off in nonuniform_feature.py (P4, 2026-09-15): with
+    config.grad_sync_func wired, the non-interleaved schedule defers
+    enable_grad_sync() on every non-first PP stage to the pipeline bubble,
+    so DDP per-param grad-ready counts never fill on the last stage, the
+    golden baseline never forms, and recovery landing validation fails.
+    This guard fires if anything re-enables the flag after feature
+    normalization. See nonuniform_feature.py for the full rationale.
+    """
+
+    if get_active_nonuniform_parallel_runtime() is not None:
+        assert not getattr(args, 'align_grad_reduce', False), (
+            '--nonuniform-parallel-layout requires align_grad_reduce=False '
+            '(normalized by nonuniform_feature.py): aligned grad-reduce defers '
+            'the last PP stage grad sync past every backward hook, leaving the '
+            'DDP grad-ready baseline empty and failing recovery validation'
+        )
+
+
 def _refresh_train_step_model_hooks(args, config, model) -> None:
+    _assert_align_grad_reduce_locked_off(args)
     if isinstance(model[0], (megatron_FSDP, DDP)) and args.overlap_grad_reduce:
         config.no_sync_func = [model_chunk.no_sync for model_chunk in model]
         if len(model) == 1:
@@ -2361,6 +2389,13 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
                         cfg_container=cfg_container,
                         pg_collection=target_runtime.pg_collection,
                         initialize_nonuniform_parallel_runtime=False,
+                        # Only the damaged replica rebuilds here, and its ranks
+                        # are exactly the repaired model-parallel group. The
+                        # optimizer's param-group alignment all-gather runs on
+                        # that group instead of the default world group, which
+                        # the failed rank has left (soft_v0.2 uses the same
+                        # kwarg at its recovery rebuild site).
+                        optimizer_param_group_sync_group=target_runtime.process_groups.mp,
                     )
                 finally:
                     transfer_handle.wait()
@@ -2398,7 +2433,10 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
     _refresh_train_step_model_hooks(args, config, model)
     pg_collection = target_runtime.pg_collection
     model_pg_collection = target_runtime.pg_collection
-    p2p_communicator = target_runtime.build_p2p_communicator(config)
+    p2p_communicator = target_runtime.build_p2p_communicator(
+        config,
+        boundary_logical_shape=nonuniform_parallel_boundary_logical_shape(args, config),
+    )
     forward_backward_func = _rebuild_forward_backward_func_after_nonuniform_parallel_recovery(
         args, pg_collection
     )
@@ -2792,6 +2830,7 @@ def train(
     # Setup some training config params.
     config.grad_scale_func = optimizer.scale_loss if optimizer is not None else None
     config.timers = timers
+    _assert_align_grad_reduce_locked_off(args)
     if isinstance(model[0], (megatron_FSDP, DDP)) and args.overlap_grad_reduce:
         assert config.no_sync_func is None, (
             'When overlap_grad_reduce is True, config.no_sync_func must be None; '
@@ -3230,7 +3269,9 @@ def train(
                 and should_setup_fault_injection_at_iteration(fault_injector_config, iteration)
             ):
                 setup_fault_injection(fault_injector_config)
-        if should_checkpoint:
+        if should_checkpoint and args.save is not None:
+            # The executor bans checkpoint saving; a rerun-state-machine save
+            # request without --save must not reach the saver.
             save_checkpoint_and_time(
                 iteration,
                 model,

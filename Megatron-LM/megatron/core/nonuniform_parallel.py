@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
@@ -51,8 +53,21 @@ _RUNTIME_PROCESS_GROUP_NAMESPACE = "nonuniform-parallel-runtime"
 _RESHARD_PRE_PROCESS_GROUP_NAMESPACE = "nonuniform-parallel-reshard-pre"
 _RESHARD_POST_PROCESS_GROUP_NAMESPACE = "nonuniform-parallel-reshard-post"
 _ACTIVE_PROCESS_GROUP_NAMESPACE = "nonuniform-parallel-active"
+_BOUNDARY_PROCESS_GROUP_NAMESPACE = "nonuniform-parallel-boundary"
 _NONUNIFORM_PARALLEL_RANK_MAPPING: "NonuniformParallelRankMapping | None" = None
 _NONUNIFORM_PARALLEL_RENDEZVOUS_STORE: Any | None = None
+
+
+def shard_range(length: int, *, tp_size: int, tp_rank: int) -> tuple[int, int]:
+    """Local TP-shard slice ``[lo, hi)`` of a logical axis (C6 name split)."""
+
+    return NonuniformParallelRuntime._rank_logical_range(length, tp_size, tp_rank)
+
+
+def owner_range(length: int, *, sync_degree: int, sync_rank: int) -> tuple[int, int]:
+    """Family-sync owned slice ``[lo, hi)`` of a logical axis (C6 name split)."""
+
+    return NonuniformParallelRuntime._rank_logical_range(length, sync_degree, sync_rank)
 
 
 def _env_flag(name: str) -> bool:
@@ -191,6 +206,112 @@ def _destroy_cached_process_groups(
         _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE.pop(key, None)
 
 
+# E3 (ported from soft_v0.2's double-fault SIGSEGV lesson): old-generation
+# process groups are DETACHED from torch's registry and aborted only AFTER
+# the replacement world and all its subgroups exist — a concurrent abort of
+# the previous generation while new communicators are being built corrupts
+# RCCL/NCCL internal state and detonates later (NULL deref inside split).
+# Aborts run on a daemon thread; the NEXT recovery generation joins it with a
+# bounded wait (abort can block indefinitely on a dead communicator).
+_NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS: list = []
+_NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS: set = set()
+_NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK = threading.Lock()
+_RETIRED_ABORT_JOIN_TIMEOUT_SECONDS = 30.0
+
+
+def _detach_all_process_groups_from_registry() -> list:
+    """Pop every registered PG except WORLD from torch's registry, no shutdown.
+
+    Mirrors ``destroy_process_group``'s registry cleanup minus the backend
+    shutdown: the comms stay alive (leaked) until the retired-abort pass runs.
+    """
+
+    from torch.distributed import distributed_c10d as c10d
+
+    world = c10d._world
+    detached = [
+        pg
+        for pg in list(world.pg_names)
+        if pg is not None and pg is not c10d.GroupMember.WORLD
+    ]
+    for pg in detached:
+        world.pg_map.pop(pg, None)
+        world.pg_names.pop(pg, None)
+        world.pg_group_ranks.pop(pg, None)
+        world.pg_backend_config.pop(pg, None)
+        world.pg_to_tag.pop(pg, None)
+        world.pg_coalesce_state.pop(pg, None)
+    for tag in [tag for tag, pg in world.tags_to_pg.items() if pg in detached]:
+        world.tags_to_pg.pop(tag, None)
+    return detached
+
+
+def _abort_retired_process_groups_async() -> None:
+    """Abort old-generation groups after replacement communicators are ready."""
+
+    with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
+        if not _NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS:
+            return
+        retired = tuple(_NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS)
+        _NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS.clear()
+
+    def _abort_groups() -> None:
+        abort_started = time.perf_counter()
+        try:
+            for group in retired:
+                try:
+                    group.abort()
+                except Exception:
+                    # A dead peer can make the abort itself report an error;
+                    # teardown here is best-effort by design.
+                    pass
+        finally:
+            print(
+                "nonuniform parallel retired process-group aborts finished in "
+                f"{(time.perf_counter() - abort_started) * 1e3:.1f} ms "
+                f"({len(retired)} group(s))",
+                flush=True,
+            )
+            with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
+                _NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS.discard(threading.current_thread())
+
+    thread = threading.Thread(
+        target=_abort_groups, name="nonuniform-parallel-retired-pg-abort", daemon=True
+    )
+    with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
+        _NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS.add(thread)
+    thread.start()
+
+
+def wait_for_retired_process_group_aborts(
+    *, timeout_seconds: float = _RETIRED_ABORT_JOIN_TIMEOUT_SECONDS
+) -> None:
+    """Bounded wait for a previous recovery generation's in-flight aborts.
+
+    ``group.abort()`` can block indefinitely on a dead NCCL communicator, so
+    on expiry this logs and returns instead of hanging teardown; the abort
+    thread keeps running in the background.
+    """
+
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
+            alive = tuple(
+                thread for thread in _NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS if thread.is_alive()
+            )
+        if not alive:
+            return
+        if time.monotonic() >= deadline:
+            print(
+                "nonuniform parallel retired process-group abort join timed out after "
+                f"{timeout_seconds:.1f}s ({len(alive)} abort thread(s) still running); "
+                "leaking them in the background",
+                flush=True,
+            )
+            return
+        time.sleep(0.05)
+
+
 def reconfigure_nonuniform_parallel_process_groups(
     old_topology: "NonuniformParallelTopology",
     new_topology: "NonuniformParallelTopology",
@@ -235,6 +356,11 @@ def reconfigure_nonuniform_parallel_process_groups(
         )
     if not force_recreate:
         dist.barrier(group=active_group)
+    else:
+        # E3 (soft's ordering, restored for the destroy-rebuild path): every
+        # replacement subgroup now exists — retire the previous generation's
+        # comms in the background instead of racing them against this build.
+        _abort_retired_process_groups_async()
 
 
 def apply_nonuniform_parallel_topology_to_args(
@@ -301,6 +427,7 @@ class NonuniformParallelProcessGroups:
     nonuniform_parallel_reshard_post: Any = None
     sync_interval_leaders: tuple[Any, ...] = ()
     sync_interval_groups: tuple[tuple[Any, ...], ...] = ()
+    boundary_groups: dict[tuple[int, ...], Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, order=True)
@@ -401,6 +528,11 @@ class IntervalShardPlan:
     bucket_id: int | None = None
     pack_offset: int | None = None
     unpack_offset: int | None = None
+    # Sequence-parallel (activation-sharded) parameters are replicated across
+    # the TP group but each rank's gradient is a partial sum over its sequence
+    # slice. Sum the aux region within TP before the family reduction and
+    # broadcast that synchronize the replicated parameter across all replicas.
+    activation_sharded: bool = False
 
 
 @dataclass
@@ -505,10 +637,11 @@ class _StagedChunkLayout:
     contiguous sync region); this chunk carves a prefix slice
     (``region_prefixes``) out of each plan region. ``buffer_offset`` inside
     pieces stays chunk-region-local and is resolved against the absolute
-    region offset at dispatch time.
+    region offset at dispatch time. Region order keeps ``sync`` LAST so a
+    plan's AR operand abuts the next plan's inside one fused AR run (A2).
     """
 
-    region_kinds = ("pre_send", "pre_recv", "sync", "post_send", "post_recv")
+    region_kinds = ("pre_send", "pre_recv", "post_send", "post_recv", "sync")
 
     region_numels: dict[str, int]
     splits: dict[str, tuple[int, ...]]
@@ -532,6 +665,11 @@ class _PlanExchangeLayout:
     chunk_layouts: dict[GradExchangeChunk, Any] = field(default_factory=dict)
     region_numels: dict[str, int] = field(default_factory=dict)
     region_offsets: dict[str, int] = field(default_factory=dict)
+    # Position/length of the plan's AR operand inside the window's contiguous
+    # sync section (DIRECT: its recv region; STAGED/NO_EXCHANGE: its sync
+    # region; unpartitioned plans carry none).
+    sync_operand_offset: int = -1
+    sync_operand_numel: int = 0
 
     @property
     def slot_numel(self) -> int:
@@ -539,12 +677,32 @@ class _PlanExchangeLayout:
 
 
 @dataclass
+class _FusedARRun:
+    """One fused all-reduce over consecutive same-group partitioned plans (A2).
+
+    Every member plan's AR operand is slot-resident and the plans are laid out
+    consecutively with their AR region last, so the run reduces one contiguous
+    slot range on one family sync group. Run identity derives only from
+    logical facts (interval, sync rank, window boundaries), so every member
+    of the group computes identical runs and enters identical AR counts.
+    """
+
+    interval_idx: int
+    sync_rank: int
+    slot_offset: int
+    numel: int
+    plan_count: int
+
+
+@dataclass
 class GradExchangeWindow:
     """One rank-local dispatch batch over a same-dtype run of whole plans.
 
     Windows exist only to drive slot assignment and dispatch batching; chunk
-    a2as stay per chunk inside each TP group, the AR stays per plan on the
-    family sync groups, and window composition never crosses rank visibility.
+    a2as stay per chunk inside each TP group, fused ARs run once per run on
+    the family sync groups, and window composition never crosses rank
+    visibility. The aux tail stages activation-sharded (sequence-parallel
+    partial-sum) gradients for one fused TP-group all-reduce per window.
     """
 
     window_id: int
@@ -553,6 +711,10 @@ class GradExchangeWindow:
     plans: tuple[IntervalShardPlan, ...] = ()
     slot_numel: int = 0
     plan_layouts: dict[IntervalShardPlan, Any] = field(default_factory=dict)
+    ar_runs: tuple[_FusedARRun, ...] = ()
+    aux_offset: int = 0
+    aux_numel: int = 0
+    aux_plans: tuple[IntervalShardPlan, ...] = ()
 
 
 class _GradExchangeSlotPool:
@@ -637,6 +799,27 @@ class _NonuniformParallelBucketWorkHandle:
                 current_stream.wait_event(event)
         self._finalize()
         self._done = True
+
+
+def nonuniform_parallel_boundary_logical_shape(args: Any, config: Any) -> tuple[int, ...]:
+    """Replicated logical pipeline-boundary shape ``[seq/cp, mb, hidden]``.
+
+    The boundary resharder owns per-side slicing (sequence-parallel widths
+    differ across heterogeneous stages), so callers hand it the one logical
+    shape rather than the schedule's uniform-division tensor shape.
+    """
+
+    cp = int(getattr(args, "context_parallel_size", 1) or 1)
+    seq_length = int(getattr(args, "seq_length", 0) or 0)
+    micro_batch_size = int(
+        getattr(args, "micro_batch_size", getattr(config, "micro_batch_size", 1)) or 1
+    )
+    hidden_size = int(getattr(args, "hidden_size", getattr(config, "hidden_size", 0)) or 0)
+    if seq_length <= 0 or hidden_size <= 0:
+        raise ValueError(
+            "nonuniform parallel boundary shape requires seq_length and hidden_size"
+        )
+    return (seq_length // cp, micro_batch_size, hidden_size)
 
 
 def initialize_nonuniform_distributed(
@@ -730,18 +913,34 @@ def reinitialize_nonuniform_distributed_world(
         )
     _NONUNIFORM_PARALLEL_RENDEZVOUS_STORE = rendezvous_store
 
-    # A failed NCCL peer can make subgroup destruction report an error. The
-    # default-world teardown below is authoritative, so subgroup cleanup is
-    # best-effort and every cached handle is invalidated unconditionally.
-    _destroy_cached_process_groups(
-        tuple(_NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE), ignore_errors=True
-    )
-    if dist.is_initialized():
-        dist.destroy_process_group()
+    # E3: a previous recovery generation's aborts may still be in flight; they
+    # must not overlap this generation's world replacement (SIGSEGV class).
+    wait_for_retired_process_group_aborts()
+
+    # E3 ordering: detach old-generation groups from torch's registry WITHOUT
+    # aborting them. Only the default world is destroyed here; the detached
+    # subgroups are aborted after the replacement world and every new subgroup
+    # exist (end of force_recreate reconfigure). Aborting in-flight comms of
+    # the failed generation while new communicators are being built corrupts
+    # RCCL state and crashes the rebuild (NULL deref inside split_group).
+    retired = _detach_all_process_groups_from_registry()
+    with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
+        _NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS.extend(retired)
+    _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE.clear()
 
     _NONUNIFORM_PARALLEL_RANK_MAPPING = mapping
     if logical_rank not in mapping.logical_ranks:
+        # Teardown-only exit: nothing new is built on this rank, so abort the
+        # retired set right away (bounded, background) and destroy the default.
+        _abort_retired_process_groups_async()
+        if dist.is_initialized():
+            dist.destroy_process_group()
         return mapping
+
+    if dist.is_initialized():
+        # Aborts the default world's comm only; every other old comm is now
+        # unregistered and handled by the post-rebuild retired-abort pass.
+        dist.destroy_process_group()
 
     torch.cuda.set_device(local_rank)
     recovery_store = dist.PrefixStore(
@@ -753,8 +952,49 @@ def reinitialize_nonuniform_distributed_world(
         rank=mapping.distributed_rank(logical_rank),
         world_size=mapping.world_size,
         device_id=torch.device(f"cuda:{local_rank}"),
+        pg_options=_replacement_default_world_pg_options(mapping.world_size),
     )
     return mapping
+
+
+def _replacement_default_world_pg_options(world_size: int):
+    """Seed the replacement default world's ``global_ranks_in_group``.
+
+    torch's ``ProcessGroupNCCL::groupRanks()`` only synthesises the identity
+    rank mapping for the process's FIRST process group (``local_id_ == 0``,
+    from the process-wide ``process_group_id`` counter); every later default
+    world falls through to ``options_->global_ranks_in_group``, which
+    ``init_process_group`` leaves empty — only ``ProcessGroupNCCL::split()``
+    ever fills it. ``split()`` then walks ``globalRanksInGroup.emplace_back(
+    groupRanks()[rank])`` over that empty vector, i.e. dereferences
+    ``nullptr + rank * 8``: the SIGSEGV that made every survivor die the
+    moment recovery rebuilt its subgroups through ``dist.split_group``.
+
+    ``global_ranks_in_group`` is a plain pybind attribute of
+    ``ProcessGroupNCCL::Options``, so seeding the identity mapping here keeps
+    the batched split path usable across a destroy-and-rebuild. For a default
+    world the parent group ranks *are* the global ranks, which is exactly the
+    vector the ``local_id_ == 0`` fallback would have produced.
+    """
+
+    options_cls = getattr(dist, "ProcessGroupNCCL", None)
+    if options_cls is None:  # pragma: no cover - nccl builds always expose it
+        raise RuntimeError(
+            "nonuniform parallel recovery requires ProcessGroupNCCL.Options "
+            "to keep dist.split_group usable after rebuilding the default world"
+        )
+    pg_options = options_cls.Options(is_high_priority_stream=False)
+    seeded_ranks = list(range(world_size))
+    pg_options.global_ranks_in_group = seeded_ranks
+    if list(pg_options.global_ranks_in_group) != seeded_ranks:
+        # A future torch that drops the setter would send us back to the empty
+        # vector above; fail here instead of detonating inside split().
+        raise RuntimeError(
+            "ProcessGroupNCCL.Options.global_ranks_in_group did not retain the "
+            "seeded rank mapping; recovery would SIGSEGV in split_group — "
+            f"set NU_DISABLE_SPLIT_GROUP=1 and report this. world_size={world_size}"
+        )
+    return pg_options
 
 
 def _dedupe_rank_groups(rank_groups: tuple[tuple[int, ...], ...]) -> tuple[tuple[int, ...], ...]:
@@ -837,6 +1077,10 @@ def _create_ordered_groups(
         can_split = bool(
             default_pg is not None and getattr(default_pg, "bound_device_id", None)
         )
+        # Experiment B: RCCL 2.22 crashed inside ProcessGroupNCCL::split when
+        # rebuilding after a peer loss; new_group serial creation is the
+        # pre-split (7a97-era) path proven on this stack.
+        can_split = can_split and not _env_flag("NU_DISABLE_SPLIT_GROUP")
     if batch_disjoint_groups and can_split:
         pending = [
             ranks
@@ -984,6 +1228,7 @@ class NonuniformParallelRuntime:
         self._grad_exchange_windows: tuple[GradExchangeWindow, ...] = ()
         self._grad_exchange_slot_pool: _GradExchangeSlotPool | None = None
         self._plan_dispatch: dict[IntervalShardPlan, _PlanDispatchState] = {}
+        self._plan_to_ar_run_id: dict[IntervalShardPlan, int] = {}
         self._bucket_ready_seq_counter = 0
         self._next_grad_exchange_window_idx = 0
         self._dispatched_sync_plan_count = 0
@@ -1097,6 +1342,11 @@ class NonuniformParallelRuntime:
             namespace=_RESHARD_POST_PROCESS_GROUP_NAMESPACE,
             batch_disjoint_groups=True,
         )
+        boundary_groups = _create_ordered_groups(
+            cls._boundary_group_specs(topology),
+            namespace=_BOUNDARY_PROCESS_GROUP_NAMESPACE,
+            batch_disjoint_groups=True,
+        )
         singleton_ranks = (rank,)
         stage_interval_idx = topology.layout.interval_index_for_stage(
             metadata.stage_rank.replica_id, metadata.stage_rank.stage_id
@@ -1117,6 +1367,7 @@ class NonuniformParallelRuntime:
             pipeline_leaders=groups.get(tuple(metadata.stage_leader_ranks)),
             singleton=groups.get(singleton_ranks),
             active=active_process_group,
+            boundary_groups=boundary_groups,
             nonuniform_parallel_reshard_pre=nonuniform_parallel_reshard_pre_groups.get(
                 metadata.tp_group
             ),
@@ -1151,27 +1402,20 @@ class NonuniformParallelRuntime:
 
     @staticmethod
     def validate_activation_boundary_invariant(args) -> None:
-        """Assert the dense GPT hidden-state invariant used by nonuniform parallel pipeline P2P.
+        """Assert the dense GPT invariant used by the boundary tensor resharder.
 
-        nonuniform parallel sends activations only from each stage's TP leader and broadcasts the
-        received tensor inside the next stage's TP group. This is valid for the
-        supported dense GPT + local Transformer path because TP regions are closed
-        inside each decoder layer and the layer-boundary hidden state is replicated.
-        Keep this guard in sync with validation so unsupported modes cannot silently
-        reuse the leader-send path with sharded boundary activations.
+        Pipeline boundaries move activations as a C5 reshard between the two
+        adjacent stages' rank partitions: replicated boundaries keep the
+        leader single-send + TP broadcast, sequence-sharded boundaries
+        (``--sequence-parallel``, and context-parallel slices by extension)
+        exchange sequence slices pairwise. What the resharder still requires
+        of the model itself: the local dense Transformer (no TE), no MoE, and
+        fixed boundary shapes (no variable sequence lengths).
         """
 
         assert getattr(args, "transformer_impl", None) == "local", (
             "--nonuniform-parallel-layout P2P assumes dense GPT local Transformer "
-            "replicated layer-boundary activations"
-        )
-        assert not getattr(args, "sequence_parallel", False), (
-            "--nonuniform-parallel-layout P2P assumes replicated layer-boundary "
-            "activations; sequence_parallel is unsupported"
-        )
-        assert getattr(args, "context_parallel_size", 1) == 1, (
-            "--nonuniform-parallel-layout P2P assumes replicated layer-boundary "
-            "activations; context parallel is unsupported"
+            "layer-boundary activations"
         )
         assert getattr(args, "num_experts", None) is None, (
             "--nonuniform-parallel-layout P2P assumes dense GPT layer-boundary "
@@ -1206,6 +1450,19 @@ class NonuniformParallelRuntime:
         return _dedupe_rank_groups(tuple(groups))
 
     @staticmethod
+    def _boundary_group_specs(topology: NonuniformParallelTopology) -> tuple[tuple[int, ...], ...]:
+        """Separate communicators for each boundary, in replicated and SP modes."""
+
+        return tuple(sorted({
+            tuple(sorted(ranks))
+            for link in topology.stage_boundary_links
+            for ranks in (
+                (link.sender_rank, link.receiver_rank),
+                (*link.sender_tp_group, *link.receiver_tp_group),
+            )
+        }))
+
+    @staticmethod
     def _process_group_specs_by_namespace(
         topology: NonuniformParallelTopology,
     ) -> dict[str, tuple[tuple[int, ...], ...]]:
@@ -1217,6 +1474,7 @@ class NonuniformParallelRuntime:
             ),
             _RESHARD_PRE_PROCESS_GROUP_NAMESPACE: topology.tp_groups,
             _RESHARD_POST_PROCESS_GROUP_NAMESPACE: topology.tp_groups,
+            _BOUNDARY_PROCESS_GROUP_NAMESPACE: NonuniformParallelRuntime._boundary_group_specs(topology),
             _ACTIVE_PROCESS_GROUP_NAMESPACE: (tuple(topology.layout.active_ranks),),
         }
 
@@ -1470,16 +1728,40 @@ class NonuniformParallelRuntime:
         )
 
     def broadcast_tensor_in_tp_group(self, tensor: torch.Tensor) -> torch.Tensor:
-        """Broadcast a tensor from this stage's TP leader."""
+        """Broadcast a tensor from this stage's TP leader (blocking)."""
 
-        if self.tp_group is not None and self.metadata.stage_rank.local_tp_size > 1:
-            dist.broadcast(tensor, src=self.tp_broadcast_src_rank(), group=self.tp_group)
+        work = self.broadcast_tensor_in_tp_group_async(tensor)
+        if work is not None:
+            work.wait()
         return tensor
 
-    def build_p2p_communicator(self, config: Any) -> NonuniformPipelineCommunicator:
-        """Build the nonuniform parallel leader-only pipeline communicator."""
+    def broadcast_tensor_in_tp_group_async(self, tensor: torch.Tensor) -> Any:
+        """Broadcast a tensor from this stage's TP leader, returning the async work."""
 
-        return NonuniformPipelineCommunicator(self, config)
+        if self.tp_group is not None and self.metadata.stage_rank.local_tp_size > 1:
+            return dist.broadcast(
+                tensor,
+                src=self.tp_broadcast_src_rank(),
+                group=self.tp_group,
+                async_op=True,
+            )
+        return None
+
+    def build_p2p_communicator(
+        self, config: Any, *, boundary_logical_shape: tuple[int, ...] | None = None
+    ) -> NonuniformPipelineCommunicator:
+        """Build the boundary-resharding pipeline communicator.
+
+        ``boundary_logical_shape`` is the REPLICATED logical boundary shape
+        ``[seq / context_parallel_size, micro_batch_size, hidden_size]``; the
+        communicator derives each side's sequence slice from the per-stage TP
+        widths, so heterogeneous boundaries reshard instead of assuming one
+        global shape.
+        """
+
+        return NonuniformPipelineCommunicator(
+            self, config, boundary_logical_shape=boundary_logical_shape
+        )
 
     def canonicalize_model_parameters_after_build(
         self, model: list[torch.nn.Module], *, base_seed: int
@@ -1523,6 +1805,7 @@ class NonuniformParallelRuntime:
         self._grad_exchange_windows = ()
         self._grad_exchange_slot_pool = None
         self._plan_dispatch = {}
+        self._plan_to_ar_run_id: dict[IntervalShardPlan, int] = {}
         self._bucket_ready_seq_counter = 0
         self._next_grad_exchange_window_idx = 0
         self._dispatched_sync_plan_count = 0
@@ -1569,6 +1852,7 @@ class NonuniformParallelRuntime:
                     comp_tp_size=self.metadata.stage_rank.local_tp_size,
                     sync_degree=sync_degree,
                     sync_rank=sync_rank,
+                    activation_sharded=bool(getattr(param, "sequence_parallel", False)),
                 )
                 self._param_to_shard_plan[param] = plan
                 self._param_to_name[param] = name
@@ -1600,6 +1884,7 @@ class NonuniformParallelRuntime:
                             bucket_id=bucket_id,
                             pack_offset=bucket.offset,
                             unpack_offset=param_start - bucket.offset,
+                            activation_sharded=original_plan.activation_sharded,
                         )
                         self._param_to_shard_plan[param] = plan
                         self._plan_to_param[plan] = param
@@ -1647,44 +1932,53 @@ class NonuniformParallelRuntime:
         The chunk grid cuts each plan's logical axis at rank-invariant
         floor-division boundaries; every TP-group member computes the same grid
         for its copy of the plan, so the per-chunk a2a sequence is uniform
-        inside each TP group. The all-reduce, however, runs once per plan: AR
-        groups span heterogeneous-TP family members where a min-TP rank owns
-        its whole shard (one logical chunk) while a wider-TP sibling reshards
-        into many chunks — per-chunk AR counts would differ across the members
-        of one group, the exact F1 deadlock class. Keeping the AR per plan
-        preserves today's per-plan AR geometry exactly, and a plan's chunks
-        never split across windows so the plan's contiguous AR input stays
-        ring-safe.
+        inside each TP group.
 
-        Windows are rank-local same-dtype runs of whole plans bounded by the
-        slot byte cap; they drive only slot assignment and dispatch batching.
+        Windows are (dtype, interval)-pure and budget-bounded WITHIN one
+        (dtype, interval) group: family sync-group members hold different full
+        plan lists (heterogeneous stage boundaries), so a budget cut over the
+        whole rank-local list could land between two interval plans on one
+        member but not another — their fused AR counts would diverge (the F1
+        deadlock class). Every member's view of one interval's plan sequence
+        is semantically identical, so cutting inside the group keeps runs
+        family-uniform by construction.
+
+        Window slot layout (A2): [payload regions of every STAGED plan in plan
+        order][sync operands of every staging plan in plan order][aux region].
+        Keeping every AR operand in one contiguous sync section is what makes
+        fused AR runs possible: a run is one narrow() over consecutive plans'
+        operands on one family sync group. Staging plans are DIRECT (recv
+        region), STAGED (sync region), NO_EXCHANGE (whole local shard), and
+        REPLICATED (whole local grad). Activation-sharded plans first stage
+        into the aux tail for a fused TP sum, then copy into the sync section
+        and participate in the same family reduction as replicated plans.
         """
 
         cap = self._exchange_window_cap_bytes
         plan_layouts: dict[IntervalShardPlan, _PlanExchangeLayout] = {}
         for plan in self._ordered_sync_plans:
             plan_layouts[plan] = self._build_plan_exchange_layout(plan, cap)
-        # Window composition must be bit-identical on every rank: the per-plan
-        # broadcast/a2a phase position inside a window depends on which plans
-        # share it, and rank-local budgets (owner vs non-owner slot footprints)
-        # would reorder group-wide collectives between members — the F1
-        # deadlock class. The LOGICAL byte budget is rank-invariant (logical
-        # shapes are identical everywhere), so packing with it keeps every
+        # Packing uses the LOGICAL byte budget: rank-invariant (logical shapes
+        # are identical everywhere), so window composition keeps every
         # TP-group collective sequence uniform across members.
         window_plans: list[list[IntervalShardPlan]] = []
         current: list[IntervalShardPlan] = []
         current_dtype: torch.dtype | None = None
+        current_interval: int | None = None
         current_logical_bytes = 0
         for plan in self._ordered_sync_plans:
             plan_logical_bytes = self._shape_numel(plan.logical_shape) * plan.dtype.itemsize
             if current and (
-                plan.dtype != current_dtype or current_logical_bytes + plan_logical_bytes > cap
+                plan.dtype != current_dtype
+                or plan.interval_idx != current_interval
+                or current_logical_bytes + plan_logical_bytes > cap
             ):
                 window_plans.append(current)
                 current = []
                 current_logical_bytes = 0
             current.append(plan)
             current_dtype = plan.dtype
+            current_interval = plan.interval_idx
             current_logical_bytes += plan_logical_bytes
         if current:
             window_plans.append(current)
@@ -1712,12 +2006,83 @@ class NonuniformParallelRuntime:
                 ),
                 plans=tuple(plans_in_window),
             )
-            slot_offset = 0
+            payload_offset = 0
             for plan in plans_in_window:
                 layout = plan_layouts[plan]
-                slot_offset = self._assign_plan_slot_offsets(layout, slot_offset)
                 window.plan_layouts[plan] = layout
-            window.slot_numel = slot_offset
+                if layout.mode is GradExchangeMode.STAGED:
+                    for kind in ("pre_send", "pre_recv", "post_send", "post_recv"):
+                        layout.region_offsets[kind] = payload_offset
+                        for chunk_layout in layout.chunk_layouts.values():
+                            chunk_layout.region_offsets[kind] = (
+                                payload_offset + chunk_layout.region_prefixes[kind]
+                            )
+                        payload_offset += layout.region_numels[kind]
+            sync_offset = payload_offset
+            ar_runs: list[_FusedARRun] = []
+            run_members: list[list[IntervalShardPlan]] = []
+            current_run: _FusedARRun | None = None
+            for plan in plans_in_window:
+                layout = plan_layouts[plan]
+                if layout.mode is GradExchangeMode.DIRECT:
+                    sync_numel = layout.region_numels["recv"]
+                    layout.region_offsets["recv"] = sync_offset
+                    for chunk_layout in layout.chunk_layouts.values():
+                        chunk_layout.recv_slot_offset = (
+                            sync_offset + chunk_layout.recv_region_prefix
+                        )
+                else:
+                    sync_numel = layout.region_numels.get("sync", 0)
+                    layout.region_offsets["sync"] = sync_offset
+                    if layout.mode is GradExchangeMode.STAGED:
+                        for chunk_layout in layout.chunk_layouts.values():
+                            chunk_layout.plan_sync_offset = sync_offset
+                            chunk_layout.region_offsets["sync"] = sync_offset
+                layout.sync_operand_offset = sync_offset
+                layout.sync_operand_numel = sync_numel
+                sync_offset += sync_numel
+                if plan.partition_dim is not None:
+                    run_selector = plan.sync_rank
+                else:
+                    run_selector = 0 if plan.sync_rank == 0 else None
+                if run_selector is None:
+                    current_run = None
+                    continue
+                if (
+                    current_run is not None
+                    and current_run.interval_idx == plan.interval_idx
+                    and current_run.sync_rank == run_selector
+                ):
+                    current_run.numel += sync_numel
+                    current_run.plan_count += 1
+                    run_members[-1].append(plan)
+                else:
+                    current_run = _FusedARRun(
+                        interval_idx=plan.interval_idx,
+                        sync_rank=run_selector,
+                        slot_offset=layout.sync_operand_offset,
+                        numel=sync_numel,
+                        plan_count=1,
+                    )
+                    ar_runs.append(current_run)
+                    run_members.append([plan])
+            aux_offset = sync_offset
+            aux_plans = []
+            for plan in plans_in_window:
+                layout = plan_layouts[plan]
+                if not plan.activation_sharded:
+                    continue
+                layout.region_offsets["aux"] = aux_offset
+                aux_offset += layout.region_numels.get("aux", 0)
+                aux_plans.append(plan)
+            window.ar_runs = tuple(ar_runs)
+            window.aux_offset = sync_offset
+            window.aux_numel = aux_offset - sync_offset
+            window.aux_plans = tuple(aux_plans)
+            window.slot_numel = aux_offset
+            for run_id, members in enumerate(run_members):
+                for plan in members:
+                    self._plan_to_ar_run_id[plan] = run_id
             pool.register_window(window.dtype, window.window_id % pool.depth, window.slot_numel)
             grad_windows.append(window)
         self._grad_exchange_windows = tuple(grad_windows)
@@ -1729,12 +2094,47 @@ class NonuniformParallelRuntime:
         """Cut one plan into chunks and lay out its pooled slot regions."""
 
         if plan.partition_dim is None:
+            # Unpartitioned plans never enter the a2a. Plain replicated plans
+            # stage into the sync section and join fused AR runs on the
+            # interval's sync-0 group (their family partial-sum, A2); the TP
+            # broadcast afterwards stays. Activation-sharded (sequence-
+            # parallel partial-sum) plans first sum the window aux region on TP,
+            # then join the family reduction and TP broadcast.
             chunk = GradExchangeChunk(plan, 0, 0, 0, GradExchangeMode.REPLICATED)
-            return _PlanExchangeLayout(plan=plan, mode=GradExchangeMode.REPLICATED, chunks=(chunk,))
+            param = self._plan_to_param.get(plan)
+            grad_numel = (
+                self._shape_numel(tuple(param.data.shape)) if param is not None else 0
+            )
+            if plan.activation_sharded:
+                layout = _PlanExchangeLayout(
+                    plan=plan, mode=GradExchangeMode.REPLICATED, chunks=(chunk,),
+                    region_numels={"sync": grad_numel},
+                )
+                layout.region_numels["aux"] = grad_numel
+                return layout
+            if grad_numel == 0:
+                return _PlanExchangeLayout(
+                    plan=plan, mode=GradExchangeMode.REPLICATED, chunks=(chunk,)
+                )
+            return _PlanExchangeLayout(
+                plan=plan,
+                mode=GradExchangeMode.REPLICATED,
+                chunks=(chunk,),
+                region_numels={"sync": grad_numel},
+            )
         logical_axis = plan.logical_shape[plan.partition_dim]
         if not self._plan_requires_reshard(plan):
+            # NO_EXCHANGE members still join fused AR runs: stage the whole
+            # local shard into a slot "sync" region (the plan's only region,
+            # so consecutive plans' operands abut inside a run).
             chunk = GradExchangeChunk(plan, 0, 0, logical_axis, GradExchangeMode.NO_EXCHANGE)
-            return _PlanExchangeLayout(plan=plan, mode=GradExchangeMode.NO_EXCHANGE, chunks=(chunk,))
+            grad_numel = self._shape_numel(tuple(self._param_for_plan(plan).data.shape))
+            return _PlanExchangeLayout(
+                plan=plan,
+                mode=GradExchangeMode.NO_EXCHANGE,
+                chunks=(chunk,),
+                region_numels={"sync": grad_numel},
+            )
         mode = (
             GradExchangeMode.DIRECT
             if self._plan_supports_direct_exchange(plan)
@@ -1786,6 +2186,8 @@ class NonuniformParallelRuntime:
         region_numels["sync"] = 0
         owned_total = self._plan_owned_axis_length(plan)
         for layout in chunk_layouts:
+            # sync accumulates LAST so the plan's AR operand abuts the next
+            # plan's inside one fused AR run (A2).
             for kind in ("pre_send", "pre_recv", "post_send", "post_recv"):
                 layout.region_prefixes[kind] = region_numels[kind]
                 region_numels[kind] += layout.region_numels[kind]
@@ -1811,35 +2213,15 @@ class NonuniformParallelRuntime:
         if plan.sync_rank is None:
             return 0
         if plan.partition_stride == 1:
-            owned_start, owned_end = self._rank_logical_range(
-                logical_axis, plan.sync_degree, plan.sync_rank
+            owned_start, owned_end = owner_range(
+                logical_axis, sync_degree=plan.sync_degree, sync_rank=plan.sync_rank
             )
             return owned_end - owned_start
         piece_axis = logical_axis // plan.partition_stride
-        owned_piece = self._rank_logical_range(piece_axis, plan.sync_degree, plan.sync_rank)
+        owned_piece = owner_range(
+            piece_axis, sync_degree=plan.sync_degree, sync_rank=plan.sync_rank
+        )
         return plan.partition_stride * (owned_piece[1] - owned_piece[0])
-
-    def _assign_plan_slot_offsets(
-        self, layout: "_PlanExchangeLayout", slot_offset: int
-    ) -> int:
-        if layout.mode is GradExchangeMode.DIRECT:
-            layout.region_offsets["recv"] = slot_offset
-            for chunk_layout in layout.chunk_layouts.values():
-                chunk_layout.recv_slot_offset = (
-                    slot_offset + chunk_layout.recv_region_prefix
-                )
-            return slot_offset + layout.region_numels["recv"]
-        if layout.mode is GradExchangeMode.STAGED:
-            for kind in _StagedChunkLayout.region_kinds:
-                layout.region_offsets[kind] = slot_offset
-                for chunk_layout in layout.chunk_layouts.values():
-                    chunk_layout.region_offsets[kind] = (
-                        slot_offset + chunk_layout.region_prefixes[kind]
-                    )
-                    if kind == "sync":
-                        chunk_layout.plan_sync_offset = slot_offset
-                slot_offset += layout.region_numels[kind]
-        return slot_offset
 
     def _plan_supports_direct_exchange(self, plan: IntervalShardPlan) -> bool:
         """Return whether a reshard plan supports zero-copy a2a on main_grad.
@@ -1962,14 +2344,14 @@ class NonuniformParallelRuntime:
 
         if plan.partition_stride == 1:
             logical_axis = plan.logical_shape[plan.partition_dim]
-            shard = self._rank_logical_range(logical_axis, tp_size, tp_rank)
+            shard = shard_range(logical_axis, tp_size=tp_size, tp_rank=tp_rank)
             owned = (
-                self._rank_logical_range(logical_axis, sync_degree, plan.sync_rank)
+                owner_range(logical_axis, sync_degree=sync_degree, sync_rank=plan.sync_rank)
                 if plan.sync_rank is not None
                 else None
             )
             for peer_rank in range(sync_degree):
-                peer = self._rank_logical_range(logical_axis, sync_degree, peer_rank)
+                peer = owner_range(logical_axis, sync_degree=sync_degree, sync_rank=peer_rank)
                 for piece in self._clipped_exchange_pieces(
                     chunk.axis_start, chunk.axis_end, src=shard, dst=peer
                 ):
@@ -1985,7 +2367,7 @@ class NonuniformParallelRuntime:
                     )
             if owned is not None:
                 for peer_rank in range(tp_size):
-                    peer = self._rank_logical_range(logical_axis, tp_size, peer_rank)
+                    peer = shard_range(logical_axis, tp_size=tp_size, tp_rank=peer_rank)
                     for piece in self._clipped_exchange_pieces(
                         chunk.axis_start, chunk.axis_end, src=peer, dst=owned
                     ):
@@ -2003,15 +2385,17 @@ class NonuniformParallelRuntime:
             stride = plan.partition_stride
             logical_axis = plan.logical_shape[plan.partition_dim]
             piece_axis = logical_axis // stride
-            shard_piece = self._rank_logical_range(piece_axis, tp_size, tp_rank)
+            shard_piece = shard_range(piece_axis, tp_size=tp_size, tp_rank=tp_rank)
             owned_piece = (
-                self._rank_logical_range(piece_axis, sync_degree, plan.sync_rank)
+                owner_range(piece_axis, sync_degree=sync_degree, sync_rank=plan.sync_rank)
                 if plan.sync_rank is not None
                 else None
             )
             groups = range(chunk.axis_start, chunk.axis_end)
             for peer_rank in range(sync_degree):
-                peer_piece = self._rank_logical_range(piece_axis, sync_degree, peer_rank)
+                peer_piece = owner_range(
+                    piece_axis, sync_degree=sync_degree, sync_rank=peer_rank
+                )
                 for piece in self._strided_group_pieces(
                     groups, src=shard_piece, dst=peer_piece
                 ):
@@ -2027,7 +2411,7 @@ class NonuniformParallelRuntime:
                     )
             if owned_piece is not None:
                 for peer_rank in range(tp_size):
-                    peer_piece = self._rank_logical_range(piece_axis, tp_size, peer_rank)
+                    peer_piece = shard_range(piece_axis, tp_size=tp_size, tp_rank=peer_rank)
                     for piece in self._strided_group_pieces(
                         groups, src=peer_piece, dst=owned_piece
                     ):
@@ -2368,12 +2752,33 @@ class NonuniformParallelRuntime:
         are no-ops for intervals they do not own, but all ranks that enter a concrete
         TP group or interval-leader group must enter collectives in the same sequence.
         This hash check catches accidental local parameter-order drift before a mismatched
-        all-gather/all-reduce can deadlock.
+        all-gather/all-reduce can deadlock. Tokens carry the fused-AR run id (A2), so
+        members of one sync group also prove they computed identical run boundaries.
         """
+
+        def _plain_token(plan: IntervalShardPlan) -> str:
+            # Semantic (rank-invariant) identity: heterogeneous family
+            # members hold different plan lists, so nothing rank-local (the
+            # plan's position in this rank's collective order, its bucket
+            # offsets) may enter a cross-rank hash.
+            return (
+                f"{plan.interval_idx}:"
+                f"{plan.semantic_id.component}:"
+                f"{plan.semantic_id.layer_id}:"
+                f"{plan.semantic_id.parameter_path}"
+            )
+
+        # Run ids are uniform per family sync group but NOT per TP group
+        # (members beyond the sync degree solo their plans), so only the
+        # interval-leader check carries the fused-run suffix (A2).
+        def _run_token(plan: IntervalShardPlan) -> str:
+            run_id = self._plan_to_ar_run_id.get(plan)
+            suffix = f"|run={run_id}" if run_id is not None else "|solo"
+            return f"{_plain_token(plan)}{suffix}"
 
         self._verify_sequence_hash(
             "local TP gradient sync",
-            (self._sync_sequence_token(plan.semantic_id, plan.interval_idx) for plan in plans),
+            (_plain_token(plan) for plan in plans),
             group=self.tp_group,
         )
         if not self.is_tp_leader():
@@ -2383,11 +2788,7 @@ class NonuniformParallelRuntime:
             group = self.process_groups.sync_interval_leaders[interval_idx]
             self._verify_sequence_hash(
                 f"interval {interval_idx} leader gradient sync",
-                (
-                    self._sync_sequence_token(plan.semantic_id, plan.interval_idx)
-                    for plan in plans
-                    if plan.interval_idx == interval_idx
-                ),
+                (_run_token(plan) for plan in plans if plan.interval_idx == interval_idx),
                 group=group,
             )
 
@@ -2395,7 +2796,9 @@ class NonuniformParallelRuntime:
         checksum = self._sequence_hash_tensor(tuple(tokens))
         checksum_min = checksum.clone()
         checksum_max = checksum.clone()
-        if group is not None and group.size() > 1:
+        # Sentinel group handles (e.g. -100 for ranks outside a split group)
+        # mean this rank has no partners on that group: nothing to agree on.
+        if group is not None and hasattr(group, "size") and group.size() > 1:
             dist.all_reduce(checksum_min, op=dist.ReduceOp.MIN, group=group)
             dist.all_reduce(checksum_max, op=dist.ReduceOp.MAX, group=group)
         if not torch.equal(checksum_min, checksum_max):
@@ -2403,15 +2806,6 @@ class NonuniformParallelRuntime:
                 f"nonuniform parallel {label} sequence hash mismatch: "
                 f"min={checksum_min.item()} max={checksum_max.item()}"
             )
-
-    @staticmethod
-    def _sync_sequence_token(semantic_id: ParameterSemanticId, interval_idx: int) -> str:
-        return (
-            f"{interval_idx}:"
-            f"{semantic_id.component}:"
-            f"{semantic_id.layer_id}:"
-            f"{semantic_id.parameter_path}"
-        )
 
     def _sequence_hash_tensor(self, tokens: tuple[str, ...]) -> torch.Tensor:
         digest = sha256("\n".join(tokens).encode("utf-8")).digest()
@@ -2557,14 +2951,21 @@ class NonuniformParallelRuntime:
     ) -> tuple[Any, list[Any]]:
         """Run one window's pre/sync/post pipeline on the dedicated streams.
 
-        Pre/post run per chunk (TP-group-uniform grid); the AR runs once per
-        plan over its contiguous pooled region — today's per-plan AR geometry,
-        so family members with different TP widths enter identical group
-        sequences. Slot safety: the pre stream waits the residue ring event
-        recorded by the previous window on this (dtype, window_id %% depth)
-        slot before any a2a writes into it, and the post stream records one
-        event per window that both plan completion and the next ring user
-        chain from.
+        Pre/post a2as run per chunk (TP-group-uniform grid). The family-sync
+        AR runs once per FUSED RUN over the contiguous sync section (A2):
+        consecutive staging plans on one sync group reduce in a single
+        collective, so family members with different TP widths still enter
+        identical group sequences (run identity is logical). Staging plans
+        (DIRECT recv region, STAGED sync region, NO_EXCHANGE and plain
+        REPLICATED whole-grad staging) write their operands on the pre stream;
+        the post stream unstages them after the run ARs. Activation-sharded
+        (sequence-parallel partial-sum) plans stage into the aux tail and
+        reduce once per window on TP before staging into the family operands.
+        All REPLICATED plans broadcast the family result after unstaging. Slot safety: the pre stream waits
+        the residue ring event recorded by the previous window on this (dtype,
+        window_id %% depth) slot before any a2a writes into it, and the post
+        stream records one event per window that both plan completion and the
+        next ring user chain from.
         """
 
         works: list[Any] = []
@@ -2602,6 +3003,18 @@ class NonuniformParallelRuntime:
         sync_stream = self._nonuniform_parallel_grad_sync_stream
         post_stream = self._nonuniform_parallel_post_reshard_stream
 
+        def _stage_whole_grad(plan: IntervalShardPlan, plan_layout: "_PlanExchangeLayout") -> None:
+            grad = self._param_grad_tensor(self._param_for_plan(plan))
+            if grad is None:
+                raise RuntimeError(
+                    "nonuniform parallel grad exchange requires a materialized "
+                    f"gradient for {plan.semantic_id}"
+                )
+            staged = slot_flat.narrow(
+                0, plan_layout.sync_operand_offset, plan_layout.sync_operand_numel
+            )
+            staged.copy_(grad.view(-1))
+
         with self._stream_context(pre_stream):
             self._wait_event_on_stream(pre_stream, gating_event)
             if window.slot_numel:
@@ -2610,10 +3023,12 @@ class NonuniformParallelRuntime:
                 )
             for plan in window.plans:
                 plan_layout = window.plan_layouts[plan]
-                if plan_layout.mode in (
-                    GradExchangeMode.NO_EXCHANGE,
-                    GradExchangeMode.REPLICATED,
-                ):
+                if plan_layout.mode is GradExchangeMode.REPLICATED:
+                    if not plan.activation_sharded and plan_layout.region_numels.get("sync"):
+                        _stage_whole_grad(plan, plan_layout)
+                    continue
+                if plan_layout.mode is GradExchangeMode.NO_EXCHANGE:
+                    _stage_whole_grad(plan, plan_layout)
                     continue
                 for chunk in plan_layout.chunks:
                     if _dbg:
@@ -2621,9 +3036,7 @@ class NonuniformParallelRuntime:
                         if isinstance(layout, _StagedChunkLayout):
                             detail = f"regions={layout.region_numels}"
                         else:
-                            detail = (
-                                f"grad={layout.main_grad_numel} recv={layout.recv_numel}"
-                            )
+                            detail = f"grad={layout.main_grad_numel} recv={layout.recv_numel}"
                         print(
                             f"[nu-xchg] rank={self.metadata.stage_rank.global_rank} "
                             f"PRE window={window.window_id} plan={plan.semantic_id} "
@@ -2636,25 +3049,60 @@ class NonuniformParallelRuntime:
                     )
                     if work is not None:
                         works.append(work)
+            for plan in window.aux_plans:
+                plan_layout = window.plan_layouts[plan]
+                grad = self._param_grad_tensor(self._param_for_plan(plan))
+                if grad is None:
+                    raise RuntimeError(
+                        "nonuniform parallel grad exchange requires a materialized "
+                        f"gradient for {plan.semantic_id}"
+                    )
+                staged = slot_flat.narrow(
+                    0,
+                    plan_layout.region_offsets["aux"],
+                    plan_layout.region_numels["aux"],
+                )
+                staged.copy_(grad.view(-1))
             pre_done_event = self._record_stream_event(pre_stream)
             _paranoid_sync("pre")
 
         with self._stream_context(sync_stream):
             self._wait_event_on_stream(sync_stream, pre_done_event)
-            for plan in window.plans:
-                plan_layout = window.plan_layouts[plan]
-                reduced_tensor = self._plan_all_reduce_tensor(plan_layout, slot_flat)
+            # Sequence slices contribute partial gradients. Close the TP sum
+            # before the leader contributes this replica's sum to the family.
+            if window.aux_numel:
+                operand = slot_flat.narrow(0, window.aux_offset, window.aux_numel)
+                # Keep gradient collectives off the compute TP communicator:
+                # sequence-parallel backward can still be using that group.
+                work = self._all_reduce_sync(
+                    operand, group=self.process_groups.nonuniform_parallel_reshard_pre,
+                    async_op=async_op,
+                )
+                self._synchronize_work_on_current_stream(work)
+                if work is not None:
+                    works.append(work)
+                for plan in window.aux_plans:
+                    layout = window.plan_layouts[plan]
+                    slot_flat.narrow(0, layout.sync_operand_offset, layout.sync_operand_numel).copy_(
+                        slot_flat.narrow(0, layout.region_offsets["aux"], layout.region_numels["aux"])
+                    )
+            for run in window.ar_runs:
+                if run.numel == 0:
+                    continue
+                operand = slot_flat.narrow(0, run.slot_offset, run.numel)
+                group = self.process_groups.sync_interval_groups[run.interval_idx][
+                    run.sync_rank
+                ]
                 if _dbg:
                     print(
                         f"[nu-xchg] rank={self.metadata.stage_rank.global_rank} "
-                        f"AR window={window.window_id} plan={plan.semantic_id} "
-                        f"mode={plan_layout.mode.name} "
-                        f"numel={0 if reduced_tensor is None else reduced_tensor.numel()}",
+                        f"AR window={window.window_id} interval={run.interval_idx} "
+                        f"sync_rank={run.sync_rank} plans={run.plan_count} "
+                        f"numel={run.numel}",
                         flush=True,
                     )
-                work = self._dispatch_plan_all_reduce(
-                    reduced_tensor, plan, async_op=async_op
-                )
+                work = self._all_reduce_sync(operand, group=group, async_op=async_op)
+                self._synchronize_work_on_current_stream(work)
                 if work is not None:
                     works.append(work)
             sync_done_event = self._record_stream_event(sync_stream)
@@ -2665,6 +3113,14 @@ class NonuniformParallelRuntime:
             for plan in window.plans:
                 plan_layout = window.plan_layouts[plan]
                 if plan_layout.mode is GradExchangeMode.REPLICATED:
+                    if plan_layout.region_numels.get("sync"):
+                        grad = self._param_grad_tensor(self._param_for_plan(plan))
+                        staged = slot_flat.narrow(
+                            0,
+                            plan_layout.sync_operand_offset,
+                            plan_layout.sync_operand_numel,
+                        )
+                        grad.view(-1).copy_(staged)
                     grad = self._param_grad_tensor(self._param_for_plan(plan))
                     if grad is not None:
                         if _dbg:
@@ -2681,6 +3137,11 @@ class NonuniformParallelRuntime:
                             works.append(work)
                     continue
                 if plan_layout.mode is GradExchangeMode.NO_EXCHANGE:
+                    grad = self._param_grad_tensor(self._param_for_plan(plan))
+                    staged = slot_flat.narrow(
+                        0, plan_layout.sync_operand_offset, plan_layout.sync_operand_numel
+                    )
+                    grad.view(-1).copy_(staged)
                     continue
                 for chunk in plan_layout.chunks:
                     if _dbg:
@@ -2688,9 +3149,7 @@ class NonuniformParallelRuntime:
                         if isinstance(layout, _StagedChunkLayout):
                             detail = f"regions={layout.region_numels}"
                         else:
-                            detail = (
-                                f"grad={layout.main_grad_numel} recv={layout.recv_numel}"
-                            )
+                            detail = f"grad={layout.main_grad_numel} recv={layout.recv_numel}"
                         print(
                             f"[nu-xchg] rank={self.metadata.stage_rank.global_rank} "
                             f"POST window={window.window_id} plan={plan.semantic_id} "
@@ -2734,52 +3193,6 @@ class NonuniformParallelRuntime:
         if stream is None:
             return nullcontext()
         return torch.cuda.stream(stream)
-
-    def _dispatch_plan_all_reduce(
-        self, reduced_tensor: torch.Tensor | None, plan: IntervalShardPlan, *, async_op: bool
-    ) -> Any:
-        """All-reduce one chunk's reduced tensor on its family sync group."""
-
-        if reduced_tensor is None or reduced_tensor.numel() == 0:
-            # Non-owners skip entirely; owners of a chunk fully outside their
-            # sync range skip too, and every group member computes the same
-            # emptiness from identical logical shapes, so geometry stays flat.
-            return None
-        if plan.partition_dim is None:
-            if plan.sync_rank != 0:
-                return None
-            group = self.process_groups.sync_interval_groups[plan.interval_idx][0]
-        else:
-            if plan.sync_rank is None:
-                return None
-            group = self.process_groups.sync_interval_groups[plan.interval_idx][plan.sync_rank]
-        work = self._all_reduce_sync(reduced_tensor, group=group, async_op=async_op)
-        self._synchronize_work_on_current_stream(work)
-        return work
-
-    def _plan_all_reduce_tensor(
-        self, plan_layout: "_PlanExchangeLayout", slot_flat: torch.Tensor | None
-    ) -> torch.Tensor | None:
-        """Return the tensor a plan's all-reduce runs on.
-
-        DIRECT/STAGED plans reduce their contiguous pooled sync region (the
-        ascending-logical concatenation of every chunk's recv content);
-        NO_EXCHANGE plans reduce main_grad directly; REPLICATED plans reduce
-        main_grad on the sync-0 leader.
-        """
-
-        if plan_layout.mode is GradExchangeMode.DIRECT:
-            return slot_flat.narrow(
-                0, plan_layout.region_offsets["recv"], plan_layout.region_numels["recv"]
-            )
-        if plan_layout.mode is GradExchangeMode.STAGED:
-            first_chunk_layout = next(iter(plan_layout.chunk_layouts.values()))
-            return slot_flat.narrow(
-                0,
-                first_chunk_layout.plan_sync_offset,
-                first_chunk_layout.plan_sync_numel,
-            )
-        return self._param_grad_tensor(self._param_for_plan(plan_layout.plan))
 
     def _chunk_grad_flat(self, chunk: GradExchangeChunk) -> torch.Tensor:
         """Return the chunk plan's flattened gradient (main_grad preferred)."""

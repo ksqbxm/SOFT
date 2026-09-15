@@ -212,15 +212,20 @@ class NonuniformParallelFeature(AbstractFeature):
             getattr(args, 'kitchen_config_file', None) is None
             and getattr(args, 'kitchen_recipe_number', None) is None
         ), '--nonuniform-parallel-layout does not support Kitchen quantization'
-        assert (
-            not args.sequence_parallel
-        ), '--nonuniform-parallel-layout does not support sequence parallel'
+        # P2.5: sequence parallel is unlocked. The P2P layer reshardes
+        # sequence-sharded boundary activations between adjacent stages (C5
+        # boundary exchange), and the grad engine reduces activation-sharded
+        # (partial-sum) parameters through the fused window aux region.
         assert (
             not args.tp_comm_overlap
         ), '--nonuniform-parallel-layout does not support tp_comm_overlap'
         assert (
             args.context_parallel_size == 1
-        ), '--nonuniform-parallel-layout requires context_parallel_size == 1'
+        ), (
+            '--nonuniform-parallel-layout requires context_parallel_size == 1 until '
+            'layouts model a per-stage context-parallel degree (the boundary '
+            'resharder itself already handles sequence-sliced boundaries)'
+        )
         assert args.num_experts is None, '--nonuniform-parallel-layout does not support MoE'
         assert (
             not args.use_distributed_optimizer
@@ -250,11 +255,27 @@ class NonuniformParallelFeature(AbstractFeature):
         assert not (
             args.dataloader_type == 'cyclic' and args.data_sharding
         ), '--nonuniform-parallel-layout cyclic dataloader requires --no-data-sharding'
-        # P1/P2: the current P2P implementation requires non-overlapped
-        # pipeline communication. P2.5 removes this normalization together
-        # with the P2P rewrite that enables overlap.
-        args.overlap_p2p_comm = False
+        # P2.5 (A1): the boundary-resharding P2P communicator overlaps every
+        # exchange on per-microbatch streams, so overlapped pipeline
+        # communication is the only path — force it on, never normalize off.
+        args.overlap_p2p_comm = True
         args.align_param_gather = False
+        # P4 lock-off (2026-09-15): aligned grad-reduce must stay OFF on the
+        # executor path. With it on, training_nu wires config.grad_sync_func
+        # and the non-interleaved schedule then defers enable_grad_sync() on
+        # every non-first PP stage until after ALL backwards (the
+        # "pipeline-bubble" dispatch branch). DDP per-param grad-ready counts
+        # are only filled while is_last_microbatch is True, so the last
+        # stage's counts stay empty forever, its golden baseline is never
+        # recorded, and recovery landing rejects every run with
+        # "complete grad-ready count baseline of exactly one". Align off
+        # restores standard in-backward counting/dispatch on all stages —
+        # this is exactly how soft's recovery scripts run (they all pass
+        # --no-align-grad-reduce); numerics are unchanged, only dispatch
+        # timing. Do NOT re-enable without first re-solving the recovery
+        # baseline contract (see
+        # nonuniform_parallel_recovery_landing._validate_survivor_grad_ready_baseline).
+        args.align_grad_reduce = False
         assert (
             args.load is None
         ), '--nonuniform-parallel-layout does not support load_checkpoint / resume'

@@ -237,6 +237,17 @@ class Timers:
         self._log_levels = {}
         self._dummy_timer = DummyTimer()
         self._max_log_level = 2
+        # Process group used by timer-level barriers. None means the global
+        # process group; nonuniform parallel recovery points it at the
+        # repaired active-ranks group so timing barriers skip the failed rank.
+        self._barrier_group = None
+
+    def set_barrier_group(self, barrier_group):
+        """Set the process group used by timer-level barriers."""
+
+        self._barrier_group = barrier_group
+        for timer in self._timers.values():
+            timer.set_barrier_group(barrier_group)
 
     def __call__(self, name, log_level=None):
         """Call timer with name and log level."""
@@ -264,6 +275,7 @@ class Timers:
             return self._dummy_timer
         # Otherwise, initalize the timer and set the level.
         self._timers[name] = Timer(name)
+        self._timers[name].set_barrier_group(self._barrier_group)
         self._log_levels[name] = log_level
         return self._timers[name]
 

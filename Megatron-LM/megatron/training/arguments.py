@@ -1012,11 +1012,13 @@ def validate_args(args, defaults={}):
                 'pipeline-model-parallel size should be greater than 2 to avoid having multiple '\
                 'p2p sends and recvs between same 2 ranks per communication batch'
     else:
-        # Overlap P2P communication is disabled if not using the interleaved schedule.
-        args.overlap_p2p_comm = False
+        # The nonuniform communicator owns asynchronous send lifetimes for
+        # non-interleaved schedules; the stock communicator does not.
+        if not getattr(args, 'is_nonuniform_parallel_layout', False):
+            args.overlap_p2p_comm = False
         args.align_param_gather = False
         # Only print warning if PP size > 1.
-        if args.rank == 0 and args.pipeline_model_parallel_size > 1:
+        if args.rank == 0 and args.pipeline_model_parallel_size > 1 and not args.overlap_p2p_comm:
             print('WARNING: Setting args.overlap_p2p_comm and args.align_param_gather to False '
                 'since non-interleaved schedule does not support overlapping p2p communication '
                 'and aligned param AG')
@@ -1397,10 +1399,10 @@ def validate_args(args, defaults={}):
             'recompute method is not yet supported for ' \
             'selective recomputing granularity'
 
-    # disable sequence parallelism when tp=1
-    # to avoid change in numerics when
-    # sequence_parallelism is enabled.
-    if args.tensor_model_parallel_size == 1:
+    # Keep the requested SP semantics across heterogeneous nonuniform stages,
+    # including TP1: boundary protocols and norm parameter attributes must agree.
+    # Uniform TP1 keeps the historical numerics without sequence parallelism.
+    if args.tensor_model_parallel_size == 1 and not getattr(args, 'is_nonuniform_parallel_layout', False):
         if args.sequence_parallel:
             warn_rank_0(
                 "Disabling sequence parallelism because tensor model parallelism is disabled",

@@ -77,6 +77,17 @@ def transformer_config_post_init_wrapper(post_init_func):
             # set recompute_granularity to avoid AssertionError (Using recompute_granularity: full so recompute_method must be "block" or "uniform")
             self.recompute_granularity = None
 
+        # Heterogeneous nonuniform stages keep the requested sequence-parallel
+        # semantics on TP1 stages so boundary protocols and norm parameter
+        # attributes agree with TP>1 stages (C5 resharding + fused aux grad
+        # reduction). A singleton TP group makes every SP region a no-op.
+        if (
+            getattr(args, 'is_nonuniform_parallel_layout', False)
+            and self.tensor_model_parallel_size <= 1
+            and self.sequence_parallel
+        ):
+            self._nonuniform_tp1_sequence_parallel = True
+
         post_init_func(self)
         if recompute_experts:
             self.recompute_modules.append("experts")

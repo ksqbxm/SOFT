@@ -421,7 +421,10 @@ class ModelParallelConfig:
         details.
         """
         if self.sequence_parallel:
-            if self.tensor_model_parallel_size <= 1:
+            if (
+                self.tensor_model_parallel_size <= 1
+                and not getattr(self, '_nonuniform_tp1_sequence_parallel', False)
+            ):
                 raise ValueError("Cannot use sequence parallelism without tensor parallelism")
 
         if self.expert_tensor_parallel_size is None:

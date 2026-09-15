@@ -47,8 +47,6 @@ class WrappedTorchNorm:
 
         assert not config.persist_layer_norm, f"persist_layer_norm not supported by torch LayerNorm"
 
-        assert not config.sequence_parallel, f"sequence parallel not supported by torch LayerNorm"
-
         assert (
             not config.memory_efficient_layer_norm
         ), f"memory_efficient_layer_norm not supported by torch LayerNorm"
@@ -66,7 +64,17 @@ class WrappedTorchNorm:
         else:
             raise Exception("Only LayerNorm, RMSNorm and L2Norm are currently supported")
 
-        return norm_cls(normalized_shape=hidden_size, eps=eps)
+        norm = norm_cls(normalized_shape=hidden_size, eps=eps)
+        # Layer-family norms are position-wise, so sequence-parallel training
+        # changes nothing in the forward pass; only the gradient bookkeeping
+        # matters (each rank's weight/bias gradient is a partial sum over its
+        # sequence slice). Mirror FusedLayerNorm's parameter attribution so
+        # every grad reducer — stock finalize_model_grads and the nonuniform
+        # executor's fused aux region — reduces the partials correctly.
+        if config.sequence_parallel:
+            for parameter in norm.parameters():
+                setattr(parameter, "sequence_parallel", True)
+        return norm
 
 
 class L2Norm(torch.nn.Module, LayerNormInterface):

@@ -137,10 +137,16 @@ class RecoveryTransferHandle:
     completion_event: Any | None
     requests: list[Any] = field(default_factory=list)
     send_buffers: list[torch.Tensor] = field(default_factory=list)
+    # Only staged receives need a wait-time copy; direct receives own their
+    # storage through local_targets.
     received_payloads: list[tuple[RecoveryStateKey, ShardSegment, OwnershipEntry, torch.Tensor]] = (
         field(default_factory=list)
     )
     launched_source_classes: set[SourceClass] = field(default_factory=set)
+    # B3: segments pre-indexed by (semantic_id, source_class) once per handle.
+    _segment_index: dict[tuple[ParameterSemanticId, SourceClass], tuple[ShardSegment, ...]] | None = (
+        field(default_factory=lambda: None, repr=False, compare=False)
+    )
     _wait_complete: bool = False
     _wait_error: BaseException | None = None
 
@@ -305,11 +311,22 @@ def launch_async_segments(
         if handle.recovery_stream is not None
         else nullcontext()
     )
+    if handle._segment_index is None:
+        indexed: dict[tuple[ParameterSemanticId, SourceClass], list[ShardSegment]] = {}
+        for segment in handle.context.plan.segments:
+            indexed.setdefault((segment.semantic_id, segment.source_class), []).append(segment)
+        handle._segment_index = {key_: tuple(value) for key_, value in indexed.items()}
     with stream_context:
+        # B3: one batched submission for every P2P op of the requested
+        # classes instead of per-chunk blocking isend/irecv calls.
+        p2p_ops: list[Any] = []
         for key in handle.state_keys:
-            for segment in handle.context.plan.segments:
-                if segment.semantic_id != key.semantic_id or segment.source_class not in requested:
-                    continue
+            segments_here: list[ShardSegment] = []
+            for source_class in sorted(requested):
+                segments_here.extend(
+                    handle._segment_index.get((key.semantic_id, source_class), ())
+                )
+            for segment in segments_here:
                 if rank != segment.source_rank and rank != segment.target_rank:
                     continue
                 source_entry = handle.old_ownership_index[
@@ -340,29 +357,59 @@ def launch_async_segments(
                     payload = _extract_segment_payload(segment, source_entry, source)
                     handle.send_buffers.append(payload)
                     for chunk in _tensor_chunks(payload, RECOVERY_CHUNK_NUMEL):
-                        handle.requests.append(
-                            dist.isend(
+                        p2p_ops.append(
+                            dist.P2POp(
+                                dist.isend,
                                 chunk,
-                                dst=nonuniform_parallel_distributed_rank(segment.target_rank),
-                                group=handle.context.recovery_group,
+                                nonuniform_parallel_distributed_rank(segment.target_rank),
+                                handle.context.recovery_group,
                             )
                         )
                 if rank == segment.target_rank:
                     if key not in handle.local_targets:
                         raise ValueError(f"missing local target tensor for {key}")
-                    payload = torch.empty(
-                        _segment_payload_shape(segment), dtype=key.dtype, device=handle.device
-                    )
-                    handle.received_payloads.append((key, segment, target_entry, payload))
+                    target = handle.local_targets[key]
+                    payload = _direct_target_view(segment, target_entry, target)
+                    if payload is None:
+                        payload = torch.empty(
+                            _segment_payload_shape(segment), dtype=key.dtype, device=handle.device
+                        )
+                        handle.received_payloads.append((key, segment, target_entry, payload))
+                    elif payload.is_cuda and handle.recovery_stream is not None:
+                        payload.record_stream(handle.recovery_stream)
                     for chunk in _tensor_chunks(payload, RECOVERY_CHUNK_NUMEL):
-                        handle.requests.append(
-                            dist.irecv(
+                        p2p_ops.append(
+                            dist.P2POp(
+                                dist.irecv,
                                 chunk,
-                                src=nonuniform_parallel_distributed_rank(segment.source_rank),
-                                group=handle.context.recovery_group,
+                                nonuniform_parallel_distributed_rank(segment.source_rank),
+                                handle.context.recovery_group,
                             )
                         )
+        if p2p_ops:
+            handle.requests.extend(dist.batch_isend_irecv(p2p_ops))
     handle.launched_source_classes.update(requested)
+
+
+def _direct_target_view(
+    segment: ShardSegment, target_entry: OwnershipEntry, target: torch.Tensor
+) -> torch.Tensor | None:
+    """Contiguous in-place receive view for an aligned segment (B3).
+
+    A stride-1 segment whose target slice narrows to a contiguous view is
+    received directly into the destination tensor — no staging payload and
+    no wait-time copy. Strided or non-contiguous slices keep the staged path.
+    """
+
+    if segment.partition_dim is None:
+        return target if target.is_contiguous() else None
+    if segment.partition_stride != 1:
+        return None
+    axis = segment.partition_dim
+    assert axis is not None
+    target_offset = segment.target_local_offset(target_entry)
+    view = target.narrow(axis, target_offset, segment.reduced_axis_length)
+    return view if view.is_contiguous() else None
 
 
 def _wait_for_recovery_transfer(handle: RecoveryTransferHandle) -> None:

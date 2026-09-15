@@ -77,6 +77,12 @@ def _build_runtime_for_layout(layout: NonuniformParallelLayout, rank: int):
             pipeline_leaders=None,
             singleton=None,
             sync_interval_leaders=tuple(),
+            # Placeholder groups indexed [interval][sync_rank]; collectives
+            # are stubbed in these single-process protocol tests.
+            sync_interval_groups=tuple(
+                (None,) * len(interval_groups)
+                for interval_groups in topology.sync_interval_rank_groups
+            ),
         ),
         pg_collection=None,
     )
@@ -243,20 +249,32 @@ class TestGradExchangeProtocolNails:
         runtime._ordered_sync_plans = (plan0, plan1)
         runtime._build_grad_exchange_schedule()
 
-        groups = []
+        run_specs = [
+            (run.interval_idx, run.sync_rank)
+            for window in runtime._grad_exchange_windows
+            for run in window.ar_runs
+        ]
+        assert run_specs == [(0, 0), (1, 1)]
 
-        def spy(tensor, plan, *, async_op):
-            groups.append((plan.interval_idx, plan.sync_rank))
+        ar_count = {"n": 0}
+
+        def spy(tensor, *, group, async_op=False):
+            ar_count["n"] += 1
             return None
 
-        runtime._dispatch_plan_all_reduce = spy
+        # plan1 fabricates interval_idx=1 beyond this layout's single family;
+        # collectives are stubbed, so placeholder groups keep indexing valid.
+        object.__setattr__(
+            runtime.process_groups, "sync_interval_groups", ((None, None), (None, None))
+        )
+        runtime._all_reduce_sync = spy
         bucket_group = SimpleNamespace()
         runtime._bucket_group_to_plans[id(bucket_group)] = (plan0, plan1)
         runtime._nonuniform_parallel_presync_bucket_group(
             bucket_group, async_op=True, force_all_reduce=False
         ).wait()
 
-        assert groups == [(0, 0), (1, 1)]
+        assert ar_count["n"] == 2
 
     def test_no_exchange_and_replicated_plans_stay_in_dispatch_order(self):
         """F3 nail: sync_degree==tp plans (AR directly on main_grad) and
@@ -298,11 +316,17 @@ class TestGradExchangeProtocolNails:
         window = runtime._grad_exchange_windows[0]
         modes = [chunk.mode for chunk in window.chunks]
         assert modes == [GradExchangeMode.NO_EXCHANGE, GradExchangeMode.REPLICATED]
-        assert window.slot_numel == 0
+        # Both plans stage their whole gradients into the sync section.
+        assert window.slot_numel == 4 + 4
+        runs = window.ar_runs
+        assert len(runs) == 1
+        assert (runs[0].interval_idx, runs[0].sync_rank) == (0, 0)
+        assert runs[0].plan_count == 2
+        assert runs[0].numel == 4 + 4
 
-        observed = []
-        runtime._dispatch_plan_all_reduce = (
-            lambda tensor, plan, async_op: observed.append(plan.semantic_id.parameter_path) or None
+        ar_numels = []
+        runtime._all_reduce_sync = (
+            lambda tensor, *, group, async_op=False: ar_numels.append(tensor.numel()) or None
         )
         broadcasts = []
         runtime._dispatch_replicated_post_broadcast = (
@@ -313,7 +337,8 @@ class TestGradExchangeProtocolNails:
         runtime._nonuniform_parallel_presync_bucket_group(
             bucket_group, async_op=True, force_all_reduce=False
         ).wait()
-        assert observed == ["mlp.linear_fc1.weight", "input_layernorm.weight"]
+        # One fused AR over both staged operands, then the replicated bcast.
+        assert ar_numels == [4 + 4]
         assert broadcasts == [True]
 
     def test_stride_chunks_cover_stride_groups_exactly_once(self):
@@ -503,7 +528,7 @@ class TestGradExchangeProtocolNails:
         runtime._dispatch_chunk_pre_reshard = (
             lambda chunk, layout, slot, async_op: None
         )
-        runtime._dispatch_plan_all_reduce = lambda tensor, plan, async_op: None
+        runtime._all_reduce_sync = lambda tensor, *, group, async_op=False: None
         runtime._dispatch_chunk_post_reshard = lambda chunk, layout, slot, async_op: None
 
         bucket_group = SimpleNamespace()
@@ -581,7 +606,7 @@ class TestGradExchangeProtocolNails:
         runtime._record_stream_event = fake_record
         runtime._record_current_stream_event = lambda: _FakeEvent("ready")
         runtime._dispatch_chunk_pre_reshard = lambda chunk, layout, slot, async_op: None
-        runtime._dispatch_plan_all_reduce = lambda tensor, plan, async_op: None
+        runtime._all_reduce_sync = lambda tensor, *, group, async_op=False: None
         runtime._dispatch_chunk_post_reshard = lambda chunk, layout, slot, async_op: None
 
         bucket_group = SimpleNamespace()
@@ -659,6 +684,8 @@ def _patch_a2a_for_gloo():
 
 
 def _init_gloo(rank, world_size, port):
+    # Spawned oracle workers form their own world, independent of torchrun.
+    os.environ["TORCHELASTIC_USE_AGENT_STORE"] = "False"
     os.environ.update(
         MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE=str(world_size)
     )

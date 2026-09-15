@@ -300,6 +300,7 @@ def _get_param_groups(
     model_chunks: List[MegatronModule],
     config: OptimizerConfig,
     config_overrides: Optional[Dict[ParamKey, ParamGroupOverride]],
+    param_group_sync_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> List[Dict]:
     """Create parameter groups for optimizer.
 
@@ -318,6 +319,10 @@ def _get_param_groups(
             specified on a per-layer basis. NOTE: if you want to skip applying weight decay on bias
             and length 1 parameters, and also do not want to do any other overrides, set this to an
             empty dictionary rather than the default value of None.
+        param_group_sync_group (Optional[torch.distributed.ProcessGroup]): process group used to
+            align the param groups across ranks. None means the default world group. Nonuniform
+            parallel recovery passes the repaired replica's model-parallel group so the rebuilt
+            optimizer does not wait on a failed rank that left the world group.
     Returns:
         List of parameter groups.
     """
@@ -360,8 +365,12 @@ def _get_param_groups(
     # so we need to align the param groups across ranks, otherwise we may have
     # runtime error when loading the checkpoint or numerical error when resuming training.
     params_key = list(params_map.keys())
-    gathered_params_key = [None for _ in range(torch.distributed.get_world_size())]
-    torch.distributed.all_gather_object(gathered_params_key, params_key)
+    gathered_params_key = [
+        None for _ in range(torch.distributed.get_world_size(group=param_group_sync_group))
+    ]
+    torch.distributed.all_gather_object(
+        gathered_params_key, params_key, group=param_group_sync_group
+    )
     for keys in gathered_params_key:
         for key in keys:
             if key not in params_key:
@@ -419,6 +428,7 @@ def _get_param_groups_and_buffers(
     config_overrides: Optional[Dict[ParamKey, ParamGroupOverride]],
     filter_fn: Callable,
     buffer_name: str,
+    param_group_sync_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> Tuple[List[Dict], Dict[int, List[_ParamAndGradBuffer]]]:
     """Returns parameter groups and buffer for optimizer.
 
@@ -437,7 +447,9 @@ def _get_param_groups_and_buffers(
     Returns:
         List of parameter groups and dictionary of model chunk IDs to buffers.
     """
-    param_groups = _get_param_groups(model_chunks, config, config_overrides)
+    param_groups = _get_param_groups(
+        model_chunks, config, config_overrides, param_group_sync_group=param_group_sync_group
+    )
     param_groups = list(filter(filter_fn, param_groups))
     buffers = {}
     for model_chunk_idx, model_chunk in enumerate(model_chunks):
@@ -966,6 +978,7 @@ def get_megatron_optimizer(
     use_gloo_process_groups: bool = True,
     pg_collection: Optional[ProcessGroupCollection] = None,
     dump_param_to_param_group_map: Optional[str] = None,
+    param_group_sync_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> MegatronOptimizer:
     """Retrieve the Megatron optimizer for model chunks.
 
@@ -1059,6 +1072,7 @@ def get_megatron_optimizer(
                 config_overrides=config_overrides,
                 filter_fn=lambda g: True,
                 buffer_name='buffers',
+                param_group_sync_group=param_group_sync_group,
             )
 
             optimizer_part = _get_megatron_optimizer_based_on_param_groups(
@@ -1109,6 +1123,7 @@ def get_megatron_optimizer(
             config_overrides=config_overrides,
             filter_fn=lambda g: not g['is_expert_parallel'],
             buffer_name='buffers',
+            param_group_sync_group=param_group_sync_group,
         )
         for model_chunk in dense_model_chunks:
             model_chunk.overlap_param_gather_with_optimizer_step = (
@@ -1146,6 +1161,7 @@ def get_megatron_optimizer(
         config_overrides=config_overrides,
         filter_fn=lambda g: g['is_expert_parallel'],
         buffer_name='expert_parallel_buffers',
+        param_group_sync_group=param_group_sync_group,
     )
     if dump_param_to_param_group_map is not None:
         for param_group in moe_param_groups:
