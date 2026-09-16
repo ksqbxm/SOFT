@@ -23,15 +23,34 @@ export TRITON_HOME=/tmp
 # These variables should be modified according to the environment of the machine you are using.
 # Please choose one from [wz, 508-shca, 508-mlnx, 811-shca].
 
-# wz (本机为 BW200 x8, mlx5_0~mlx5_7, 已按实际设备调整)
-export GLOO_SOCKET_IFNAME=enp225s0f0
-export NCCL_IB_HCA=mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:1,mlx5_4:1,mlx5_5:1,mlx5_6:1,mlx5_7:1
+# ===== 4 节点集群(192.168.50.80~83, ssh 端口 2270) =====
+# env.sh 经 NFS 共享、各节点 source 同一份文件, 因此按节点自动探测, 不能写死:
+#   - 50 网段业务口: dcu0=ibs75, dcu1/dcu2/dcu3=ibs82 (各节点命名不一致)
+#   - 各节点 ACTIVE 的 HCA 集合不同 (dcu0: mlx5_1/2/3/6, dcu1: mlx5_0/3/4/7,
+#     dcu2: mlx5_0/2/4/6, dcu3: 全部), 固定编号会踩到 DOWN 口
+BUS_IFNAME=$(ifconfig -a 2>/dev/null | awk '/^[a-zA-Z0-9]+:/{i=$1; sub(/:$/, "", i)} /inet 192\.168\.50\./{print i; exit}')
+ACTIVE_HCAS=$(ibdev2netdev 2>/dev/null | awk '$NF=="(Up)"{printf "%s,",$1}' | sed 's/,$//')
+if [[ -z "${BUS_IFNAME}" ]]; then
+    echo "[env.sh] WARN: no iface with 192.168.50.x found, fallback to ibs75" >&2
+    BUS_IFNAME=ibs75
+fi
+if [[ -z "${ACTIVE_HCAS}" ]]; then
+    echo "[env.sh] WARN: ibdev2netdev found no ACTIVE HCA, fallback to full list" >&2
+    ACTIVE_HCAS=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
+fi
+export GLOO_SOCKET_IFNAME=${BUS_IFNAME}
+export NCCL_SOCKET_IFNAME=${BUS_IFNAME}
+export NCCL_IB_HCA=${ACTIVE_HCAS}
+export ROCSHMEM_MAX_NUM_CONTEXTS=48
+export ROCSHMEM_ALLOWED_IBV_DEVICES=${ACTIVE_HCAS}
+export ROCSHMEM_HEAP_SIZE=10737418240
 # 本机 GPU(BW200) 与 wz 拓扑文件(gfx936/10网卡)不符, 注释掉由 RCCL 自动探测拓扑
 # export NCCL_TOPO_FILE=${MEGATRON_PATH}/requirements/topo-wz.xml
-export ROCSHMEM_MAX_NUM_CONTEXTS=48
-export ROCSHMEM_ALLOWED_IBV_DEVICES=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
-export ROCSHMEM_HEAP_SIZE=10737418240
 # export ROCSHMEM_TOPO_FILE_FORCE=${MEGATRON_PATH}/requirements/topo-wz.config
+
+# 测试期打开, 用于在日志中确认 RCCL 实际使用的网卡/HCA; 验证通过后可注释掉
+# export NCCL_DEBUG=INFO
+# export NCCL_DEBUG_SUBSYS=INIT,NET
 
 # 508-shca
 # module load app/rccl/shca_rdma_plugins/v8 

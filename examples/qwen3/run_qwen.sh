@@ -69,7 +69,7 @@ CMD="mpirun -np ${MPIRUN_NP} --hostfile ${HOSTFILE} \
     --allow-run-as-root \
     --bind-to none \
     --mca plm_rsh_no_tree_spawn 1 \
-    --mca plm_rsh_args '-p 11451' \
+    --mca plm_rsh_args '-p 2270' \
     ${torchrun_args} \
     bash -c '
     source ${DTK_ENV} && \
