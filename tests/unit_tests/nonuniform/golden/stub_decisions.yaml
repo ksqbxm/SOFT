@@ -35,13 +35,13 @@ cases:
       action: retire_replica
       active_ranks: [0, 1]
       replica_count: 1
-      total_microbatches: 4
+      total_microbatches: 12
       retired: [1, 2]
       target:
         version: 2
         replicas:
           - replica_id: 0
-            num_microbatches: 4
+            num_microbatches: 12
             stages: [{layers: [0, 2], tp_size: 2, ranks: [0, 1]}]
 
   - name: pp2x2_kill_one_shrinks_stage_keeps_both_replicas
@@ -84,15 +84,15 @@ cases:
         directive: retire_replica
     expect:
       final_active_ranks: [0, 1, 3]
-      final_total_microbatches: 8
+      final_total_microbatches: 12
       final_target:
         version: 2
         replicas:
           - replica_id: 0
-            num_microbatches: 4
+            num_microbatches: 6
             stages: [{layers: [0, 2], tp_size: 2, ranks: [0, 1]}]
           - replica_id: 1
-            num_microbatches: 4
+            num_microbatches: 6
             stages: [{layers: [0, 2], tp_size: 1, ranks: [3]}]
 
 layouts:

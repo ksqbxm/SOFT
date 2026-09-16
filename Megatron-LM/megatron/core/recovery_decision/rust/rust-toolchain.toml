@@ -1,0 +1,6 @@
+[toolchain]
+# Pinned to the apt rustc of this box (no rustup installed locally); rustup-
+# equipped machines (CI) resolve the same version. pyo3 stays at 0.22.6 while
+# this pin holds (pyo3 0.29 requires rustc >= 1.83; upgrading means re-passing
+# the differential gate and the ISA matrix, per measurements.md).
+channel = "1.75.0"

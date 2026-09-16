@@ -16,8 +16,8 @@ may carry ``recovery_action: retire|reconfigure`` (default ``reconfigure``).
 Its real job is not a lookup table but the construction of a *legal* target
 layout for the directive:
 
-- ``retire``: drop every replica that contains a failed rank (the global
-  microbatch total shrinks with it);
+- ``retire``: drop every replica that contains a failed rank and redistribute
+  its microbatches over survivors, preserving the global training batch;
 - ``reconfigure``: shrink the stages of damaged replicas down to their
   surviving ranks (``tp_size = len(survivors)``), drop replicas in which any
   stage lost all ranks, and redistribute the dropped replicas' microbatches
@@ -189,7 +189,9 @@ class StubRecoveryEngine:
                 _NO_SURVIVING_REPLICA,
                 {"source": source_layout, "failed_ranks": sorted(failed)},
             )
-        target = NonuniformParallelLayout(replicas=survivors)
+        target = NonuniformParallelLayout(
+            replicas=_redistribute_microbatches(survivors, source_layout.total_num_microbatches)
+        )
         reason = (
             f"stub retire directive: dropped damaged replicas {damaged_ids} "
             f"({len(failed)} failed rank(s))"

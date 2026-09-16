@@ -7,3 +7,4 @@ __pycache__
 oscar-en-10k/
 Qwen3-8B/
 examples/qwen3/hostfile_slots
+exp/

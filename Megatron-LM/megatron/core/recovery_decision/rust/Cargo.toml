@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["walk_core", "walk_core_py"]
+
+# One `cargo build --release` here produces BOTH artifacts: the measurement
+# CLI (walk_core) and the Python extension cdylib (libwalk_core_py.so). There
+# are no feature flags and no second command — the packaging single path is
+# scripts/recovery/build_walk_core.sh at the outer repository root, which wraps exactly this command.
+
+[profile.release]
+debug = false

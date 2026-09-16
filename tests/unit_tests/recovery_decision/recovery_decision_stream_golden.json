@@ -1,0 +1,186 @@
+{
+ "core": {
+  "n4l2m2all|cut0.5": {
+   "rows": 6,
+   "sha256": "f4e8d57803f47357122021e217273cb394f3310119c94383bbbe55425e61869e",
+   "stopped": "exhausted"
+  },
+  "n4l2m2all|cut1.0": {
+   "rows": 6,
+   "sha256": "f4e8d57803f47357122021e217273cb394f3310119c94383bbbe55425e61869e",
+   "stopped": "exhausted"
+  },
+  "n5l3m6d1x2|cut0.5": {
+   "rows": 35,
+   "sha256": "275f55ef2edd2bacebe2fd30642b085a8f5f35e858a29ef64310cafa3f132b30",
+   "stopped": "exhausted"
+  },
+  "n5l3m6d1x2|cut1.0": {
+   "rows": 35,
+   "sha256": "275f55ef2edd2bacebe2fd30642b085a8f5f35e858a29ef64310cafa3f132b30",
+   "stopped": "exhausted"
+  },
+  "n6l2m3all|cut0.5": {
+   "rows": 33,
+   "sha256": "edf96247f7950c2b753e8df24e7dadf1cebe90633b4c5bdab058625663c59ba5",
+   "stopped": "exhausted"
+  },
+  "n6l2m3all|cut1.0": {
+   "rows": 33,
+   "sha256": "edf96247f7950c2b753e8df24e7dadf1cebe90633b4c5bdab058625663c59ba5",
+   "stopped": "exhausted"
+  },
+  "n6l4m4d1x2x4|cut0.5": {
+   "rows": 209,
+   "sha256": "14f135a04e94541de0a387092afe20afeff71157dcc390e3ff48e08cd5c67736",
+   "stopped": "exhausted"
+  },
+  "n6l4m4d1x2x4|cut1.0": {
+   "rows": 209,
+   "sha256": "14f135a04e94541de0a387092afe20afeff71157dcc390e3ff48e08cd5c67736",
+   "stopped": "exhausted"
+  },
+  "n7l16m4all|cut0.5": {
+   "rows": 50000,
+   "sha256": "628d2ef334c5c41d0d19c7c2c267ecdbdc1786ce4e878760b7bd15623ce7c71b",
+   "stopped": "cap"
+  },
+  "n7l16m4all|cut1.0": {
+   "rows": 50000,
+   "sha256": "628d2ef334c5c41d0d19c7c2c267ecdbdc1786ce4e878760b7bd15623ce7c71b",
+   "stopped": "cap"
+  },
+  "n8l16m8d1x2x4|cut0.5": {
+   "rows": 50000,
+   "sha256": "157ee558e65865922d521ee16ceb556b7f7f4a0ae9396899ceb8361294a68a8e",
+   "stopped": "cap"
+  },
+  "n8l16m8d1x2x4|cut1.0": {
+   "rows": 50000,
+   "sha256": "157ee558e65865922d521ee16ceb556b7f7f4a0ae9396899ceb8361294a68a8e",
+   "stopped": "cap"
+  },
+  "n8l8m3all|cut0.5": {
+   "rows": 44592,
+   "sha256": "3722bfda7ebcef33edeae3cda3d607efcd234ec971a006b3d75f258b6d3d9abe",
+   "stopped": "exhausted"
+  },
+  "n8l8m3all|cut1.0": {
+   "rows": 44592,
+   "sha256": "3722bfda7ebcef33edeae3cda3d607efcd234ec971a006b3d75f258b6d3d9abe",
+   "stopped": "exhausted"
+  }
+ },
+ "extended": {
+  "n4l2m2all|cut0.1": {
+   "rows": 6,
+   "sha256": "f4e8d57803f47357122021e217273cb394f3310119c94383bbbe55425e61869e",
+   "stopped": "exhausted"
+  },
+  "n4l2m2all|cut0.5": {
+   "rows": 6,
+   "sha256": "f4e8d57803f47357122021e217273cb394f3310119c94383bbbe55425e61869e",
+   "stopped": "exhausted"
+  },
+  "n4l2m2all|cut1.0": {
+   "rows": 6,
+   "sha256": "f4e8d57803f47357122021e217273cb394f3310119c94383bbbe55425e61869e",
+   "stopped": "exhausted"
+  },
+  "n5l3m6d1x2|cut0.1": {
+   "rows": 35,
+   "sha256": "275f55ef2edd2bacebe2fd30642b085a8f5f35e858a29ef64310cafa3f132b30",
+   "stopped": "exhausted"
+  },
+  "n5l3m6d1x2|cut0.5": {
+   "rows": 35,
+   "sha256": "275f55ef2edd2bacebe2fd30642b085a8f5f35e858a29ef64310cafa3f132b30",
+   "stopped": "exhausted"
+  },
+  "n5l3m6d1x2|cut1.0": {
+   "rows": 35,
+   "sha256": "275f55ef2edd2bacebe2fd30642b085a8f5f35e858a29ef64310cafa3f132b30",
+   "stopped": "exhausted"
+  },
+  "n6l2m3all|cut0.1": {
+   "rows": 33,
+   "sha256": "edf96247f7950c2b753e8df24e7dadf1cebe90633b4c5bdab058625663c59ba5",
+   "stopped": "exhausted"
+  },
+  "n6l2m3all|cut0.5": {
+   "rows": 33,
+   "sha256": "edf96247f7950c2b753e8df24e7dadf1cebe90633b4c5bdab058625663c59ba5",
+   "stopped": "exhausted"
+  },
+  "n6l2m3all|cut1.0": {
+   "rows": 33,
+   "sha256": "edf96247f7950c2b753e8df24e7dadf1cebe90633b4c5bdab058625663c59ba5",
+   "stopped": "exhausted"
+  },
+  "n6l4m4d1x2x4|cut0.1": {
+   "rows": 209,
+   "sha256": "14f135a04e94541de0a387092afe20afeff71157dcc390e3ff48e08cd5c67736",
+   "stopped": "exhausted"
+  },
+  "n6l4m4d1x2x4|cut0.5": {
+   "rows": 209,
+   "sha256": "14f135a04e94541de0a387092afe20afeff71157dcc390e3ff48e08cd5c67736",
+   "stopped": "exhausted"
+  },
+  "n6l4m4d1x2x4|cut1.0": {
+   "rows": 209,
+   "sha256": "14f135a04e94541de0a387092afe20afeff71157dcc390e3ff48e08cd5c67736",
+   "stopped": "exhausted"
+  },
+  "n7l16m4all|cut0.1": {
+   "rows": 237048,
+   "sha256": "98a86c78e8f37b875ea4d8326b8841253151e304352e53106de94be1b2035662",
+   "stopped": "exhausted"
+  },
+  "n7l16m4all|cut0.5": {
+   "rows": 237048,
+   "sha256": "98a86c78e8f37b875ea4d8326b8841253151e304352e53106de94be1b2035662",
+   "stopped": "exhausted"
+  },
+  "n7l16m4all|cut1.0": {
+   "rows": 237048,
+   "sha256": "98a86c78e8f37b875ea4d8326b8841253151e304352e53106de94be1b2035662",
+   "stopped": "exhausted"
+  },
+  "n8l16m8d1x2x4|cut0.1": {
+   "rows": 300000,
+   "sha256": "c930b3946757f7aaf1721fefc2151b2a5c65a55a3bfc668ec4d47628cece55d4",
+   "stopped": "cap"
+  },
+  "n8l16m8d1x2x4|cut0.5": {
+   "rows": 300000,
+   "sha256": "c930b3946757f7aaf1721fefc2151b2a5c65a55a3bfc668ec4d47628cece55d4",
+   "stopped": "cap"
+  },
+  "n8l16m8d1x2x4|cut1.0": {
+   "rows": 300000,
+   "sha256": "c930b3946757f7aaf1721fefc2151b2a5c65a55a3bfc668ec4d47628cece55d4",
+   "stopped": "cap"
+  },
+  "n8l8m3all|cut0.1": {
+   "rows": 44592,
+   "sha256": "3722bfda7ebcef33edeae3cda3d607efcd234ec971a006b3d75f258b6d3d9abe",
+   "stopped": "exhausted"
+  },
+  "n8l8m3all|cut0.5": {
+   "rows": 44592,
+   "sha256": "3722bfda7ebcef33edeae3cda3d607efcd234ec971a006b3d75f258b6d3d9abe",
+   "stopped": "exhausted"
+  },
+  "n8l8m3all|cut1.0": {
+   "rows": 44592,
+   "sha256": "3722bfda7ebcef33edeae3cda3d607efcd234ec971a006b3d75f258b6d3d9abe",
+   "stopped": "exhausted"
+  }
+ },
+ "provenance": {
+  "command": "uv run python -m tests.unit_tests.test_recovery_decision_stream_golden --generate",
+  "commit": "ca0fcbbe3bb96bb0208d8948337da55a31830b9c",
+  "note": "cross-version bit anchor for the interval ledger (B1, 2026-09-06): the emitted member stream's row face (bound bit pattern, canonical key, profiles) hashed per grid x theta-cut, generated against the pre-ledger eager kernel; re-pinned 2026-09-06 as a called-out spec change (real-model-search phase 2 pool: dp >= 2): all 35 entries moved with row counts strictly DECREASING (the dp = 1 members left every emission face) and no stop-state changes; do not regenerate to pass"
+ }
+}

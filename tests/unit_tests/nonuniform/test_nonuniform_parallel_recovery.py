@@ -243,7 +243,7 @@ def test_recovery_microbatch_plans_cover_full_window_on_healthy_replicas():
 
 def test_recovery_microbatch_plans_empty_when_every_replica_rebuilds():
     # Both replicas change ownership (replica 0 drops a rank; replica 1 is layer
-    # re-balanced), so there is no donor: plans must be empty (zero-gradient step).
+    # re-balanced), so there is no donor: plans must be empty (synchronous rebuild, then normal training).
     source = NonuniformParallelLayout.from_dict(
         {
             "version": 2,
@@ -812,8 +812,8 @@ def test_decision_two_failures_retires_every_affected_replica():
     assert decision.retired_replica_ids == (1, 2)
     assert decision.target_layout.replica_ids == (0,)
     assert decision.target_layout.get_replica(0).stages == layout.get_replica(0).stages
-    # Retire drops damaged replicas without redistributing microbatches.
-    assert decision.target_layout.get_replica(0).num_microbatches == 4
+    # Retiring hardware must not change the optimizer's global batch size.
+    assert decision.target_layout.get_replica(0).num_microbatches == 12
     assert set(decision.failed_ranks).isdisjoint(decision.target_layout.active_ranks)
 
 

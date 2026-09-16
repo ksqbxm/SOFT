@@ -57,6 +57,9 @@ logging.basicConfig(handlers=[CustomHandler()], level=logging.INFO)
 # measurement (kept for backwards compatibility).
 _LEGACY_TRAIN_START_TIME = time.time()  # NOTE(asolergi-nv): Legacy timestamp
 
+from hcu_megatron.features_manager.nonuniform.nonuniform_calibration_job import WindowSampler
+from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import decide_recovery
+
 # First-party.
 from megatron.core import mpu, nccl_allocator, tensor_parallel
 from megatron.core.datasets.data_schedule import HybridCPDataLoaderWrapper
@@ -70,12 +73,12 @@ from megatron.core.fp8_utils import correct_amax_history_if_needed
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper
 from megatron.core.inference.unified_memory import create_unified_mempool
 from megatron.core.nonuniform_parallel import (
+    _ACTIVE_PROCESS_GROUP_NAMESPACE,
     MembershipEpoch,
     NonuniformParallelRuntime,
     RecoveryStepRole,
     RecoveryStepState,
     ReplicaMicrobatchPlan,
-    _ACTIVE_PROCESS_GROUP_NAMESPACE,
     apply_nonuniform_parallel_topology_to_args,
     get_active_nonuniform_parallel_runtime,
     get_nonuniform_parallel_logical_rank,
@@ -108,10 +111,7 @@ from megatron.core.num_microbatches_calculator import (
     reconfigure_num_microbatches_calculator,
     update_num_microbatches,
 )
-from megatron.core.optimizer import (
-    get_megatron_optimizer,
-    get_mup_config_overrides,
-)
+from megatron.core.optimizer import get_megatron_optimizer, get_mup_config_overrides
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.optimizer_cuda_graph import OptimizerCudaGraphWrapper
 from megatron.core.optimizer.qk_clip import clip_qk
@@ -134,18 +134,14 @@ from megatron.core.process_groups_config import (
     MultiModuleProcessGroupCollection,
     ProcessGroupCollection,
 )
-from megatron.core.nonuniform_parallel_recovery_stub import decide_recovery
-from megatron.core.rerun_state_machine import (
-    RerunMode,
-    RerunState,
-    get_rerun_state_machine,
-)
+from megatron.core.rerun_state_machine import RerunMode, RerunState, get_rerun_state_machine
 from megatron.core.resharding.refit import swap_model_weights
 from megatron.core.transformer.cuda_graphs import TECudaGraphHelper
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.moe import upcycling_utils
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
 from megatron.core.transformer.moe.paged_stash import PagedStashRunner
+
 try:
     from megatron.core.transformer.moe.router_trace import (
         get_moe_router_tracer,
@@ -167,6 +163,18 @@ from megatron.core.utils import (
     get_pg_size,
     unwrap_model,
 )
+
+# Local.
+from megatron.training import ft_integration, one_logger_utils
+from megatron.training.activation_logging import (
+    disable_activation_logging,
+    disable_tokens_per_expert_logging,
+    enable_activation_logging,
+    enable_tokens_per_expert_logging,
+    save_activations,
+    save_tokens_per_expert,
+)
+from megatron.training.async_utils import maybe_finalize_async_save
 from megatron.training.checkpointing import (
     checkpoint_exists,
     load_checkpoint,
@@ -179,22 +187,6 @@ from megatron.training.datasets.data_samplers import (
     build_nonuniform_pretraining_batch_sampler,
     build_pretraining_data_loader,
 )
-from megatron.training.initialize import (
-    initialize_megatron,
-    set_jit_fusion_options,
-    write_args_to_tensorboard,
-)
-# Local.
-from megatron.training import ft_integration, one_logger_utils
-from megatron.training.activation_logging import (
-    disable_activation_logging,
-    disable_tokens_per_expert_logging,
-    enable_activation_logging,
-    enable_tokens_per_expert_logging,
-    save_activations,
-    save_tokens_per_expert,
-)
-from megatron.training.async_utils import maybe_finalize_async_save
 from megatron.training.dgrad_logging import disable_dgrad_logging, enable_dgrad_logging, save_dgrads
 from megatron.training.global_vars import (
     get_args,
@@ -203,6 +195,11 @@ from megatron.training.global_vars import (
     get_tensorboard_writer,
     get_timers,
     get_wandb_writer,
+)
+from megatron.training.initialize import (
+    initialize_megatron,
+    set_jit_fusion_options,
+    write_args_to_tensorboard,
 )
 from megatron.training.utils import (
     append_to_progress_log,
@@ -220,10 +217,7 @@ from megatron.training.utils import (
 # dependency is unavailable; the ``has_*``/``HAVE_*`` flags gate later usage.
 try:
     from megatron.rl import rl_utils
-    from megatron.rl.rl_profiling import (
-        initialize_rl_profiler,
-        shutdown_rl_profiler,
-    )
+    from megatron.rl.rl_profiling import initialize_rl_profiler, shutdown_rl_profiler
 
     has_rl_utils = True
 except ImportError:
@@ -1628,6 +1622,10 @@ def _train_step_impl(
         recovery_step_state is not None
         and recovery_step_state.role is RecoveryStepRole.ZERO_GRADIENT_PARTICIPANT
     ):
+        if recovery_step_state.rebuild_target_replica_ids == frozenset(
+            nonuniform_parallel_runtime.topology.layout.replica_ids
+        ):
+            raise RuntimeError("all-replica recovery must train normally after migration")
         if data_iterator is not None:
             raise RuntimeError("zero-gradient recovery participant cannot receive a data iterator")
         rerun_data_iterator = None
@@ -2111,19 +2109,34 @@ def _set_nonuniform_parallel_microbatch_plan(args, plan: ReplicaMicrobatchPlan) 
 
 
 def _refresh_nonuniform_parallel_model_config_after_recovery(cfg_container, target_runtime) -> None:
-    """Update builder config fields that are derived from the repaired local topology."""
-    if cfg_container is None or getattr(cfg_container, "model", None) is None:
-        return
+    """Refresh and validate the config actually used by either model builder."""
+    from megatron.training.arguments import core_transformer_config_from_args
 
-    transformer_config = cfg_container.model.transformer
     rank_layout = target_runtime.metadata.stage_rank
     layout = target_runtime.topology.layout
-    transformer_config.tensor_model_parallel_size = rank_layout.local_tp_size
-    transformer_config.pipeline_model_parallel_size = rank_layout.local_pp_size
-    transformer_config.pipeline_model_parallel_layout = PipelineParallelLayerLayout(
+    expected_layout = PipelineParallelLayerLayout(
         layout=layout.pipeline_model_parallel_layout(rank_layout.replica_id),
         pipeline_model_parallel_size=rank_layout.local_pp_size,
     )
+    if cfg_container is not None and getattr(cfg_container, "model", None) is not None:
+        transformer_config = dataclasses.replace(
+            cfg_container.model.transformer,
+            tensor_model_parallel_size=rank_layout.local_tp_size,
+            pipeline_model_parallel_size=rank_layout.local_pp_size,
+            pipeline_model_parallel_layout=expected_layout,
+        )
+        cfg_container.model.transformer = transformer_config
+    else:
+        # The model-provider entry uses the hcu cached args conversion. Its cache
+        # is scoped to the immutable layout, so this cannot reuse donor config.
+        transformer_config = core_transformer_config_from_args(get_args())
+    if (
+        transformer_config.tensor_model_parallel_size != rank_layout.local_tp_size
+        or transformer_config.pipeline_model_parallel_size != rank_layout.local_pp_size
+        or getattr(transformer_config.pipeline_model_parallel_layout, "layout", None)
+        != expected_layout.layout
+    ):
+        raise RuntimeError("recovery model config does not match the target TP/PP layer layout")
 
 
 def _rebind_nonuniform_parallel_model_process_groups(model, target_runtime) -> None:
@@ -2151,6 +2164,289 @@ def _rebind_nonuniform_parallel_optimizer_process_groups(optimizer, target_runti
             current.grad_stats_parallel_group = pg_collection.mp
         if hasattr(current, "tp_group"):
             current.tp_group = pg_collection.tp
+
+
+def _finish_calibration_measurement(
+    *,
+    job,
+    windows,
+    injection_wait_seconds,
+    executor_recovery_seconds,
+    low_fidelity_throughput,
+    args,
+):
+    """Freeze one calibration job's windows into its record and write it.
+
+    ``windows`` holds one independent ``(throughput, progress)`` window per
+    repeat, each frozen at its last training observation, so the measured
+    face carries real repeats and nothing else leaks into its denominator.
+    The analytical baseline was captured from the startup compile (a
+    calibration job compiles without the frozen table), so the record
+    carries the measured value and the model value side by side — which is
+    exactly what the bound needs to raise its ceiling over every measured
+    value. The memory peak is the MAX over the active ranks, taken over the
+    still-healthy active group after the last window: on a heterogeneous
+    layout the tightest rank is not necessarily rank 0, and only rank 0
+    writes the record.
+    """
+
+    import torch.distributed as dist
+    from hcu_megatron.features_manager.nonuniform.nonuniform_calibration_job import (
+        finish_measurement,
+        write_record,
+    )
+
+    from megatron.core.recovery_decision.physical_topology import PhysicalTopology
+
+    peak_memory_bytes = 0
+    if torch.cuda.is_available():
+        peak_memory_bytes = int(torch.cuda.max_memory_allocated())
+    group = getattr(
+        getattr(get_active_nonuniform_parallel_runtime(), "process_groups", None),
+        "active",
+        None,
+    )
+    if group is not None and dist.is_initialized():
+        holder = torch.tensor([peak_memory_bytes], dtype=torch.int64)
+        if torch.cuda.is_available():
+            holder = holder.to(torch.device("cuda", torch.cuda.current_device()))
+        dist.all_reduce(holder, op=dist.ReduceOp.MAX, group=group)
+        peak_memory_bytes = int(holder.item())
+    record = finish_measurement(
+        job=job,
+        windows=windows,
+        injection_wait_seconds=injection_wait_seconds,
+        executor_recovery_seconds=executor_recovery_seconds,
+        low_fidelity_throughput=low_fidelity_throughput,
+        topology=PhysicalTopology.from_args(args),
+        peak_memory_bytes=peak_memory_bytes,
+    )
+    if dist.is_initialized() and dist.get_rank() != 0:
+        return
+    write_record(job.output_path, record)
+    print(
+        json.dumps(
+            {
+                "event": "recovery_calibration_record",
+                "item": job.item.label,
+                "outcome": record.outcome.value,
+                "measured_throughput": record.measured_throughput,
+                "injection_wait_seconds": record.injection_wait_seconds,
+                "executor_recovery_seconds": record.executor_recovery_seconds,
+                "progress_samples": record.progress_samples,
+                "peak_memory_bytes": record.peak_memory_bytes,
+                "output": job.output_path,
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+
+
+def _write_calibration_failure(*, job, error, args) -> None:
+    """Record an OOM reached while running the item's transition.
+
+    The OOM surfaces in the recovery execution or the target layout's
+    training steps — never in the record finalization — and on a
+    heterogeneous layout it may strike ANY rank, not just the writer of the
+    primary record. Every rank therefore records its own verdict in a
+    rank-suffixed file next to the record path; the driver aggregates them,
+    so no verdict depends on a collective across a possibly-faulted group.
+    The record keys the item's target identity, which is what makes the
+    verdict filter the candidate at compile time.
+    """
+
+    from pathlib import Path
+
+    from hcu_megatron.features_manager.nonuniform.nonuniform_calibration_job import (
+        build_failure_record,
+        measurement_key,
+        write_record,
+    )
+
+    from megatron.core.recovery_decision.measurement import MeasurementOutcome
+    from megatron.core.recovery_decision.physical_topology import PhysicalTopology
+
+    template_id, placement = measurement_key(job.item.target, PhysicalTopology.from_args(args))
+    record = build_failure_record(
+        item_label=job.item.label,
+        outcome=MeasurementOutcome.INFEASIBLE,
+        detail=f"OOM on the target layout: {error}",
+        template_id=template_id,
+        placement=placement,
+        run_fingerprint=job.fingerprint,
+    )
+    output = Path(job.output_path)
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    failure_path = output.with_name(f"{output.stem}.rank-{rank}.json")
+    write_record(failure_path, record)
+    print(
+        json.dumps(
+            {
+                "event": "recovery_calibration_record",
+                "item": job.item.label,
+                "outcome": record.outcome.value,
+                "rank": rank,
+                "detail": record.detail,
+                "output": str(failure_path),
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+
+
+def _calibration_baseline(artifacts, job) -> float:
+    """The item's analytical score in the startup compile.
+
+    The startup compile of a calibration job is the table-free analytical
+    compile, so its artifacts ARE the item's preliminary scores. The
+    manifest names either the identity's certified argmax (scored once at
+    certification) or its RETIRE alternative (present as a record entry);
+    both are looked up by the full structural key — the
+    ``(template_id, is_retire)`` identity the manifest carries — never by
+    name fragments. Returns 0.0 only where the artifacts hold no
+    realizations (off the compile rank, or a precompile-store hit).
+    """
+
+    from megatron.core.recovery_decision.portfolio import structural_key
+
+    for realization in artifacts.realizations:
+        if (realization.source, realization.delta) != job.identity:
+            continue
+        if structural_key(realization.argmax.skeleton) == job.item.candidate_name:
+            return realization.argmax.q_post
+        for entry in realization.entries:
+            if structural_key(entry.realized) == job.item.candidate_name:
+                return entry.static.q_low
+    return 0.0
+
+
+def _calibration_job_baseline(artifacts, job, runtime) -> float:
+    """Derive the item's analytical baseline once and share it with every rank.
+
+    The compile artifacts exist only on the rank that ran the recompile, and
+    the injected fault may remove any rank before the record is written, so
+    the baseline is derived on the compile rank and broadcast over the active
+    group BEFORE training starts. A non-positive value after the broadcast
+    means the startup compile could not price the item (a precompile-store
+    hit carries no realizations) — a calibration job cannot price its record
+    against a zero analytical value, so this fails by name instead of
+    silently writing a residual against zero.
+    """
+
+    baseline = _calibration_baseline(artifacts, job)
+    group = getattr(getattr(runtime, "process_groups", None), "active", None)
+    if torch.distributed.is_initialized() and group is not None:
+        holder = [baseline]
+        torch.distributed.broadcast_object_list(
+            holder,
+            group=group,
+            group_src=0,
+            device=(
+                torch.device("cuda", torch.cuda.current_device())
+                if torch.cuda.is_available()
+                else None
+            ),
+        )
+        baseline = holder[0]
+    if baseline <= 0.0:
+        raise RuntimeError(
+            f"the startup compile derived no analytical baseline for calibration item "
+            f"{job.item.label!r}; a calibration job must run on the plain analytical "
+            "compile (check that --recovery-precompile-store is not set for calibration "
+            "runs)"
+        )
+    return baseline
+
+
+def _validate_calibration_job(args, job, runtime) -> None:
+    """Fail fast when the launched job does not match this training invocation.
+
+    The driver's JSON config and the ``--launcher`` command are independent
+    inputs, so the job spec alone proves nothing about the run that is about
+    to execute it: the run's own fingerprint must equal the one the job was
+    generated under, the live source layout must be the item's identity, and
+    the injected fault event must be exactly the item's transition.
+    """
+
+    from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import (
+        executor_fingerprint,
+    )
+
+    from megatron.core.recovery_decision.calibration import RunFingerprint
+    from megatron.core.recovery_decision.physical_topology import PhysicalTopology
+
+    actual = RunFingerprint.from_args(
+        args,
+        PhysicalTopology.from_args(args),
+        executor_version=executor_fingerprint(),
+    )
+    if actual != job.fingerprint:
+        raise ValueError(
+            f"recovery calibration job {args.recovery_calibration_job!r} was generated for "
+            "a different run configuration:\n"
+            f"  job: {job.fingerprint.to_document()}\n"
+            f"  this run: {actual.to_document()}\n"
+            "Regenerate the manifest for this configuration."
+        )
+    layout = runtime.topology.layout
+    if layout != job.item.source:
+        raise ValueError(
+            f"recovery calibration job {args.recovery_calibration_job!r} pins item "
+            f"{job.item.label!r} on a different source layout; the live layout cannot "
+            "execute the pinned transition"
+        )
+    events = tuple(getattr(args.nonuniform_parallel_prototype_elastic, "faults", ()) or ())
+    matches = len(events) == 1 and (
+        frozenset(events[0].kill_ranks) == job.item.failed_ranks
+        and int(events[0].iteration) == job.fault_iteration
+    )
+    if not matches:
+        raise ValueError(
+            f"recovery calibration job {args.recovery_calibration_job!r} pins item "
+            f"{job.item.label!r} (fault={sorted(job.item.failed_ranks)} at iteration "
+            f"{job.fault_iteration}), but the scheduled fault injection does not inject "
+            "exactly that event"
+        )
+    # Window purity: the measurement spans the iterations right after the
+    # fault, one window per repeat (warmup discards + the opener + the
+    # measured steps). A skipped iteration inside the span credits untrained
+    # samples into the window (a throughput spike); an evaluation inside it
+    # deflates it. Both are launcher configuration, so they fail by name
+    # here rather than corrupting the record.
+    span_last = job.fault_iteration + job.repeats * (
+        job.warmup_steps + 1 + job.measure_steps
+    )
+    train_iters = int(getattr(args, "train_iters", 0) or 0)
+    if train_iters < span_last:
+        # A run that ends before the span ends exits with no record at all;
+        # the driver would only report the item missing after the fact.
+        raise ValueError(
+            f"recovery calibration job {args.recovery_calibration_job!r} cannot complete "
+            f"its measurement windows (fault_iteration={job.fault_iteration}, span ends "
+            f"at {span_last}) because --train-iters is {train_iters}; raise --train-iters "
+            "beyond the span or the job exits without a record"
+        )
+    span = range(job.fault_iteration + 1, span_last + 1)
+    skipped = [it for it in (getattr(args, "iterations_to_skip", ()) or ()) if it in span]
+    if skipped:
+        raise ValueError(
+            f"recovery calibration job {args.recovery_calibration_job!r} cannot measure "
+            f"with skipped iterations inside the window (fault_iteration={job.fault_iteration}, "
+            f"span ends at {span_last}): skipped={sorted(skipped)}. Remove them from "
+            "--iterations-to-skip for calibration runs."
+        )
+    eval_interval = int(getattr(args, "eval_interval", 0) or 0)
+    if eval_interval > 0:
+        evaluated = [it for it in span if it % eval_interval == 0]
+        if evaluated:
+            raise ValueError(
+                f"recovery calibration job {args.recovery_calibration_job!r} cannot measure "
+                f"with evaluations inside the window (fault_iteration={job.fault_iteration}, "
+                f"span ends at {span_last}): eval iterations={evaluated}. Raise "
+                "--eval-interval beyond the span or disable it for calibration runs."
+            )
 
 
 def _maybe_setup_nonuniform_parallel_prototype_fault_injection(
@@ -2269,6 +2565,8 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
         timings_ns=recovery_timings_ns,
     )
     repaired_layout = decision.target_layout
+    if repaired_layout.total_num_microbatches != source_layout.total_num_microbatches:
+        raise RuntimeError("recovery must preserve the global training batch size")
     repaired_layout.validate_stage_local_model_dims(**stage_local_model_dims(args))
     target_topology = repaired_layout.build_topology(
         untied_embeddings=getattr(args, "untie_embeddings_and_output_weights", False)
@@ -2374,6 +2672,12 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
         )
         if rebuild_local_state:
             launch_async_segments(transfer_handle, {SELF, INTRA_REPLICA})
+            from megatron.core.tensor_parallel.random import (
+                _get_all_rng_states,
+                _set_all_rng_states,
+            )
+
+            rng_states = _get_all_rng_states()
             scheduler_state = opt_param_scheduler.state_dict()
             saved_load, saved_pretrained = args.load, args.pretrained_checkpoint
             saved_iteration = args.iteration
@@ -2400,6 +2704,7 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
                 finally:
                     transfer_handle.wait()
             finally:
+                _set_all_rng_states(*rng_states)
                 args.load, args.pretrained_checkpoint = saved_load, saved_pretrained
                 args.iteration = saved_iteration
                 args.num_floating_point_operations_so_far = saved_flops
@@ -2421,14 +2726,20 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
             report = transfer_handle.report
             _rebind_nonuniform_parallel_optimizer_process_groups(optimizer, target_runtime)
 
+    # With no unchanged replica, migration is synchronous on every survivor.
+    # All replicas must now train the SAME unconsumed window normally. An
+    # all-zero Adam step would still update momentum/weights and lose a batch.
+    overlap_recovery = bool(recovery_microbatch_plans)
     model[:] = rebuilt_model
     _refresh_nonuniform_parallel_args_after_recovery(args, target_runtime)
     _refresh_nonuniform_parallel_model_config_after_recovery(cfg_container, target_runtime)
     _rebind_nonuniform_parallel_model_process_groups(model, target_runtime)
     config = get_model_config(model[0])
+    config.grad_scale_func = optimizer.scale_loss
+    config.timers = get_timers()
     config.finalize_model_grads_func = target_runtime.finalize_model_grads
     target_runtime.rebuild_grad_sync_plan_after_recovery(
-        model, defer_sequence_hash=decision.action is RecoveryAction.RECONFIGURE
+        model, defer_sequence_hash=overlap_recovery
     )
     _refresh_train_step_model_hooks(args, config, model)
     pg_collection = target_runtime.pg_collection
@@ -2440,13 +2751,13 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
     forward_backward_func = _rebuild_forward_backward_func_after_nonuniform_parallel_recovery(
         args, pg_collection
     )
-    if decision.action is RecoveryAction.RETIRE_REPLICA:
-        # RETIRE_REPLICA has no asynchronous transfer handle, so survivors may
-        # synchronize here. RECONFIGURE must not issue any cross-replica
-        # collective after DONOR enqueue until the first finalize_model_grads().
+    if not overlap_recovery:
+        # No donor transfer remains in flight, including full-world rebuilds
+        # and ownership-preserving RECONFIGURE. Never retain destroyed groups.
         _nonuniform_parallel_recovery_barrier(tuple(repaired_layout.active_ranks), recovery_group)
         get_rerun_state_machine().set_reduction_group(recovery_group)
         get_timers().set_barrier_group(recovery_group)
+    if decision.action is RecoveryAction.RETIRE_REPLICA:
         print_rank_0(
             f"nonuniform parallel prototype retired replicas at iteration {iteration}: {decision.reason}"
         )
@@ -2466,9 +2777,8 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
     normal_microbatch_plan = repaired_layout.microbatch_plan(
         target_runtime.metadata.stage_rank.replica_id, args.micro_batch_size
     )
-    if not rebuild_set:
-        # RETIRE_REPLICA and no-migration RECONFIGURE both leave every rank in
-        # the NORMAL role: no replica rebuilds, so nobody skips gradients.
+    if not overlap_recovery:
+        # Once all transfers complete, every replica contributes real gradients.
         recovery_step_state = RecoveryStepState(
             iteration=iteration,
             membership_epoch=target_epoch,
@@ -2517,33 +2827,6 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
     )
 
 
-def _rebuild_train_data_iterator_after_nonuniform_parallel_recovery(
-    *, args, config, train_valid_test_dataset_provider
-):
-    if train_valid_test_dataset_provider is None:
-        raise RuntimeError(
-            "--nonuniform-parallel-prototype-elastic-config requires the training dataset provider "
-            "to rebuild rank-local dataloaders after topology repair"
-        )
-
-    if args.virtual_pipeline_model_parallel_size is not None:
-        train_data_iterator = []
-        for vp_stage in range(args.virtual_pipeline_model_parallel_size):
-            vp_provider = functools.partial(train_valid_test_dataset_provider, vp_stage=vp_stage)
-            if getattr(train_valid_test_dataset_provider, "is_distributed", False):
-                vp_provider.is_distributed = True
-            iterators = build_train_valid_test_data_iterators(vp_provider)
-            train_data_iterator.append(iterators[0])
-    else:
-        train_data_iterator, _, _ = build_train_valid_test_data_iterators(
-            train_valid_test_dataset_provider
-        )
-
-    if args.hybrid_context_parallel and train_data_iterator is not None:
-        train_data_iterator = iter(HybridCPDataLoaderWrapper(train_data_iterator, config))
-    return train_data_iterator
-
-
 def _materialized_recovery_dataset(source_train_data_iterator):
     """Return the already-built dataset, including from a sampler-only iterator."""
 
@@ -2556,26 +2839,15 @@ def _materialized_recovery_dataset(source_train_data_iterator):
 
 
 def _aligned_recovery_consumed(args, plan: ReplicaMicrobatchPlan) -> int:
-    """Re-base the rank's consumed cursor onto the new plan's window boundary.
+    """Require the exact next global sample window; never replay consumed data."""
 
-    E2-gate finding (dcu_megatron-soft, 2026-09-11): retire/repair skeletons can
-    re-home survivors into replicas whose microbatch window does not divide the
-    cursor a rank accumulated under the old plan (e.g. 4 samples consumed under
-    mb4, re-homed into an mb8 window). All surviving ranks re-base identically,
-    so the new world stays consistent; the partial window is replayed rather
-    than skipped.
-    """
-
-    window = plan.global_num_samples * max(1, args.global_batch_size // plan.global_num_samples)
+    window = args.global_batch_size
     consumed = args.consumed_train_samples
-    aligned = (consumed // window) * window
-    if aligned != consumed:
-        print_rank_0(
-            f"nonuniform parallel recovery re-basing consumed samples "
-            f"{consumed} -> {aligned} for the repaired microbatch plan "
-            f"(window {window}); the partial window is replayed"
+    if window != plan.global_num_samples or consumed % window:
+        raise RuntimeError(
+            f"recovery sample cursor {consumed} is not aligned to preserved batch size {window}"
         )
-    return aligned
+    return consumed
 
 
 def _build_recovery_iterator_from_dataset(*, args, dataset):
@@ -2616,13 +2888,9 @@ def _activate_nonuniform_parallel_recovery_step_data_path(
         _set_nonuniform_parallel_microbatch_plan(args, recovery_step_state.normal_microbatch_plan)
     if recovery_step_state.role is RecoveryStepRole.ZERO_GRADIENT_PARTICIPANT:
         return None
-    if recovery_step_state.role is RecoveryStepRole.HEALTHY_CONTRIBUTOR:
-        return _build_recovery_iterator_from_dataset(args=args, dataset=recovery_train_dataset)
-    return _rebuild_train_data_iterator_after_nonuniform_parallel_recovery(
-        args=args,
-        config=config,
-        train_valid_test_dataset_provider=train_valid_test_dataset_provider,
-    )
+    # The initial elastic entry materializes the dataset on every rank. Reuse
+    # that exact index stream even when a rank becomes a new pipeline boundary.
+    return _build_recovery_iterator_from_dataset(args=args, dataset=recovery_train_dataset)
 
 
 def _restore_nonuniform_parallel_data_path_after_recovery_step(
@@ -2936,22 +3204,26 @@ def train(
     nonuniform_parallel_prototype_event_index = 0
     recovery_step_state = None
     recovery_train_dataset = None
+    calibration_sampler = None
+    calibration_finished = False
+    calibration_job = None
+    calibration_baseline = 0.0
+    calibration_windows: list = []
+    calibration_injection_wait_seconds = 0.0
+    calibration_executor_recovery_seconds = 0.0
     if getattr(args, "nonuniform_parallel_prototype_elastic", None) is not None:
         if args.cuda_graph_impl != "none" or args.optimizer_cuda_graph:
             raise RuntimeError(
                 "--nonuniform-parallel-prototype-elastic-config does not support CUDA graph training"
             )
-        # Destroy-and-rebuild single path (DCU port decision): install the
-        # YAML-driven deterministic stub engine. Its validate_stub_fault_table
-        # replays the whole fault chain against the source layout here, so an
-        # unrecoverable schedule fails at startup instead of mid-flight.
+        # Destroy-and-rebuild single path (DCU port decision). The engine is
+        # selected explicitly: "stub" (default) installs the YAML-driven
+        # deterministic directives, "planner" runs the exact offline compile
+        # and installs its decision table. Both replay the whole fault chain
+        # against the source layout here, so an unrecoverable or
+        # out-of-coverage schedule fails at startup instead of mid-flight.
         nonuniform_parallel_prototype_events = args.nonuniform_parallel_prototype_elastic.faults
         recovery_train_dataset = _materialized_recovery_dataset(train_data_iterator)
-        from megatron.core.nonuniform_parallel_recovery_stub import (
-            set_active_recovery_engine,
-            validate_stub_fault_table,
-        )
-
         recovery_runtime = get_active_nonuniform_parallel_runtime()
         if recovery_runtime is None:
             raise RuntimeError(
@@ -2960,12 +3232,38 @@ def train(
                 "initialize_nonuniform_distributed); launch from an entry point that "
                 "bootstraps it"
             )
-        set_active_recovery_engine(
-            validate_stub_fault_table(
-                args.nonuniform_parallel_prototype_elastic_config,
-                source_layout=recovery_runtime.topology.layout,
-            )
+        from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import (
+            install_recovery_engine,
         )
+
+        # The calibration harness runs one manifest item per job with a PINNED
+        # decision, so the measurement prices the item itself rather than the
+        # chain's current winner. Test-only entry: production never sets it.
+        calibration_job = None
+        forced_decision = None
+        if getattr(args, "recovery_calibration_job", None):
+            from hcu_megatron.features_manager.nonuniform.nonuniform_calibration_job import (
+                load_job_spec,
+            )
+
+            calibration_job = load_job_spec(args.recovery_calibration_job)
+            forced_decision = calibration_job.forced_decision()
+            # The driver's config and the launcher are independent inputs:
+            # this run must be the configuration the job was generated for,
+            # on the item's exact source layout and fault event.
+            _validate_calibration_job(args, calibration_job, recovery_runtime)
+
+        _engine, compile_artifacts = install_recovery_engine(
+            args=args, runtime=recovery_runtime, forced_decision=forced_decision
+        )
+        if calibration_job is not None:
+            # The startup compile of a calibration job is the table-free
+            # analytical compile: the item's preliminary score is derived on
+            # the compile rank and broadcast BEFORE any fault, so the record
+            # never prices against a zero baseline.
+            calibration_baseline = _calibration_job_baseline(
+                compile_artifacts, calibration_job, recovery_runtime
+            )
 
     def get_e2e_base_metrics():
         """Get base metrics values for one-logger to calculate E2E tracking metrics."""
@@ -3101,23 +3399,35 @@ def train(
             nonuniform_parallel_fault_event = nonuniform_parallel_prototype_events[
                 nonuniform_parallel_prototype_event_index
             ]
+            # Calibration clocks: the injection wait and the executor's own
+            # recovery time are recorded SEPARATELY, because only the latter is
+            # a recovery cost and folding them together would credit the
+            # executor for time it did not spend.
+            calibration_injection_started_ns = time.perf_counter_ns()
             _maybe_setup_nonuniform_parallel_prototype_fault_injection(
                 nonuniform_parallel_fault_event
             )
-            recovery_result = _run_nonuniform_parallel_prototype_elastic_recovery(
-                args=args,
-                fault_event=nonuniform_parallel_fault_event,
-                iteration=iteration,
-                model=model,
-                optimizer=optimizer,
-                opt_param_scheduler=opt_param_scheduler,
-                config=config,
-                pg_collection=pg_collection,
-                cfg_container=cfg_container,
-                model_type=model_type,
-                model_provider=model_provider,
-                checkpointing_context=checkpointing_context,
-            )
+            calibration_recovery_started_ns = time.perf_counter_ns()
+            try:
+                recovery_result = _run_nonuniform_parallel_prototype_elastic_recovery(
+                    args=args,
+                    fault_event=nonuniform_parallel_fault_event,
+                    iteration=iteration,
+                    model=model,
+                    optimizer=optimizer,
+                    opt_param_scheduler=opt_param_scheduler,
+                    config=config,
+                    pg_collection=pg_collection,
+                    cfg_container=cfg_container,
+                    model_type=model_type,
+                    model_provider=model_provider,
+                    checkpointing_context=checkpointing_context,
+                )
+            except torch.cuda.OutOfMemoryError as error:
+                if calibration_job is not None:
+                    # The item's verdict: the target layout cannot run.
+                    _write_calibration_failure(job=calibration_job, error=error, args=args)
+                raise
             model = recovery_result.model
             optimizer = recovery_result.optimizer
             opt_param_scheduler = recovery_result.opt_param_scheduler
@@ -3139,6 +3449,26 @@ def train(
             )
             num_microbatches = get_num_microbatches()
             nonuniform_parallel_prototype_event_index += 1
+            if calibration_job is not None and calibration_sampler is None:
+                # The measurement window opens now: the target layout is live
+                # and steady. Its warmup steps are discarded, and the wall
+                # clock is the executor's recovery END plus the discarded
+                # warmup — never the recovery itself. The memory peak restarts
+                # here too: the process-lifetime peak would charge the record
+                # with the SOURCE layout's pre-fault memory.
+                if torch.cuda.is_available():
+                    torch.cuda.reset_peak_memory_stats()
+                calibration_sampler = WindowSampler(
+                    warmup_steps=calibration_job.warmup_steps,
+                    measure_steps=calibration_job.measure_steps,
+                )
+                calibration_recovery_ready_ns = time.perf_counter_ns()
+                calibration_executor_recovery_seconds = (
+                    calibration_recovery_ready_ns - calibration_recovery_started_ns
+                ) / 1e9
+                calibration_injection_wait_seconds = (
+                    calibration_recovery_started_ns - calibration_injection_started_ns
+                ) / 1e9
         # Update number of microbatches first without consistency check to decide if a
         # checkpoint should be saved. If the number of microbatches is different
         # from the previous iteration, save a checkpoint. Then run consistency check
@@ -3236,28 +3566,35 @@ def train(
             max_attention_logit = None
         else:
             ft_integration.on_training_step_start()
-            (
-                loss_dict,
-                skipped_iter,
-                should_checkpoint,
-                should_exit,
-                exit_code,
-                grad_norm,
-                num_zeros_in_grad,
-                max_attention_logit,
-            ) = train_step(
-                forward_step_func,
-                train_data_iterator,
-                model,
-                optimizer,
-                opt_param_scheduler,
-                config,
-                forward_backward_func,
-                iteration=iteration,
-                pg_collection=pg_collection,
-                p2p_communicator=p2p_communicator,
-                recovery_step_state=recovery_step_state,
-            )
+            try:
+                (
+                    loss_dict,
+                    skipped_iter,
+                    should_checkpoint,
+                    should_exit,
+                    exit_code,
+                    grad_norm,
+                    num_zeros_in_grad,
+                    max_attention_logit,
+                ) = train_step(
+                    forward_step_func,
+                    train_data_iterator,
+                    model,
+                    optimizer,
+                    opt_param_scheduler,
+                    config,
+                    forward_backward_func,
+                    iteration=iteration,
+                    pg_collection=pg_collection,
+                    p2p_communicator=p2p_communicator,
+                    recovery_step_state=recovery_step_state,
+                )
+            except torch.cuda.OutOfMemoryError as error:
+                if calibration_sampler is not None:
+                    # The measurement phase trains the TARGET layout, so an
+                    # OOM here is the item's INFEASIBLE verdict.
+                    _write_calibration_failure(job=calibration_job, error=error, args=args)
+                raise
             ft_integration.on_training_step_end()
             if _maybe_raise_workload_exception is not None and iteration != start_iteration:
                 _maybe_raise_workload_exception()
@@ -3503,6 +3840,30 @@ def train(
         )
 
         # Checkpoint and decide whether to exit.
+        if calibration_sampler is not None and not calibration_finished:
+            if calibration_sampler.observe(
+                now=time.perf_counter(), consumed_samples=args.consumed_train_samples
+            ):
+                calibration_windows.append(calibration_sampler.result())
+                if len(calibration_windows) < calibration_job.repeats:
+                    # Each repeat is its own independent window: a fresh
+                    # sampler discards its own warmup before measuring.
+                    calibration_sampler = WindowSampler(
+                        warmup_steps=calibration_job.warmup_steps,
+                        measure_steps=calibration_job.measure_steps,
+                    )
+                else:
+                    calibration_finished = True
+                    _finish_calibration_measurement(
+                        job=calibration_job,
+                        windows=calibration_windows,
+                        injection_wait_seconds=calibration_injection_wait_seconds,
+                        executor_recovery_seconds=calibration_executor_recovery_seconds,
+                        low_fidelity_throughput=calibration_baseline,
+                        args=args,
+                    )
+                    break
+
         should_exit = checkpoint_and_decide_exit(
             model,
             optimizer,

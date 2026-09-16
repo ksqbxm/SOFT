@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping
 
 import yaml
 
@@ -28,6 +28,7 @@ __all__ = [
     "RecoveryDecision",
     "build_recovery_microbatch_plans",
     "load_nonuniform_parallel_prototype_elastic_config",
+    "required_coverage_bounds",
 ]
 
 
@@ -219,8 +220,8 @@ def build_recovery_microbatch_plans(
 ) -> dict[int, ReplicaMicrobatchPlan]:
     """Assign the recovery-step sample window to donor (ownership-unchanged) target replicas.
 
-    Returns an empty dict when every target replica rebuilds (no donor): the step
-    is then zero-gradient with pure state migration and no replica trains.
+    Returns an empty dict when every target replica rebuilds (no donor): after
+    synchronous migration all target replicas train the unconsumed window normally.
     """
 
     if decision.action is not RecoveryAction.RECONFIGURE:
@@ -269,3 +270,25 @@ def build_recovery_microbatch_plans(
             "recovery microbatch sample windows do not cover the global sample window"
         )
     return plans
+
+
+def required_coverage_bounds(
+    faults: Collection[NonuniformParallelPrototypeFaultEvent],
+) -> tuple[int, int]:
+    """Return the minimum ``(depth, cardinality)`` covering a scheduled fault chain.
+
+    The offline reachable-state BFS (``coverage.process_source_layer`` plus
+    ``coverage.expand_chain``) only enumerates states within the configured
+    ``depth`` (sequential fault events) and ``cardinality`` (ranks per event).
+    ``depth`` must reach the layout recovered after every prior fault, so it
+    equals the number of scheduled faults; ``cardinality`` must cover the
+    largest single ``kill_ranks`` set. A schedule that exceeds these bounds is
+    absent from the compiled domain and would abort at runtime with
+    ``UNSEEN_RECOVERY_CONTEXT``, so the caller should fail fast when the
+    configured bounds fall short. The fault table is read ONLY for this
+    coverage validation and for fault injection — never to choose a strategy.
+    """
+
+    if not faults:
+        return (1, 1)
+    return (len(faults), max(len(event.kill_ranks) for event in faults))
