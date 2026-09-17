@@ -1037,17 +1037,32 @@ impl ClassLedger {
     }
 }
 
-/// The canonical member of the chosen per-level tuples: flatten, sort by
-/// (rank desc, canonical key asc), key — the leaf of the enumeration.
-fn assemble_member(chosen: &[Vec<ReplicaProfile>]) -> (MemberKey, Shape) {
-    let mut profiles: Vec<ReplicaProfile> =
-        chosen.iter().flat_map(|group| group.iter().cloned()).collect();
+/// The chosen per-level tuples flattened into the canonical profile order
+/// (rank desc, canonical key asc) — the leaf of the enumeration and the
+/// pricing input. One shared sort: the tie closure prices this vector and
+/// the assembler keys the shape built from it, bit-identically.
+fn sorted_profiles<'a, I>(groups: I) -> Vec<ReplicaProfile>
+where
+    I: IntoIterator<Item = &'a Vec<ReplicaProfile>>,
+{
+    let mut profiles: Vec<ReplicaProfile> = groups
+        .into_iter()
+        .flat_map(|group| group.iter().cloned())
+        .collect();
     profiles.sort_by(|a, b| {
         let ka = (-(a.num_ranks() as isize), a.canonical_key());
         let kb = (-(b.num_ranks() as isize), b.canonical_key());
         ka.cmp(&kb)
     });
-    let shape = Shape { profiles };
+    profiles
+}
+
+/// The canonical member of the chosen per-level tuples: flatten, sort by
+/// (rank desc, canonical key asc), key — the leaf of the enumeration.
+fn assemble_member(chosen: &[Vec<ReplicaProfile>]) -> (MemberKey, Shape) {
+    let shape = Shape {
+        profiles: sorted_profiles(chosen.iter()),
+    };
     (member_key(&shape), shape)
 }
 
@@ -1090,39 +1105,40 @@ fn close_class_tie(
     tables: &Tables,
     keep: Option<usize>,
 ) -> ClassLedger {
+    // Pricing straight from the chosen profile vector — no (MemberKey,
+    // Shape) assembly: the canonical enumeration already yields members in
+    // ascending member-key order (groups descend by rank value, each
+    // group's tuples ascend by canonical key with the non-decreasing
+    // sequence constraint — the flatten sort of assemble_member preserves
+    // exactly that order; pinned by the quotient suite's enumeration
+    // tests), so a bound-descending sort with the ENUMERATION OFFSET as the
+    // tie-break IS the (bound desc, key asc) order. The closure allocates
+    // one (bound, offset) pair per member and nothing else.
     let groups = build_groups(node);
     let caches = group_caches(&groups);
-    let mut raw: Vec<(MemberKey, Shape)> = Vec::new();
-    let mut chosen: Vec<Vec<ReplicaProfile>> = Vec::new();
-    fn enumerate(
+    let mut ranked: Vec<(f64, u64)> = Vec::new();
+    let mut chosen: Vec<&Vec<ReplicaProfile>> = Vec::new();
+    fn enumerate<'a>(
         level: usize,
-        caches: &[Vec<Vec<ReplicaProfile>>],
-        chosen: &mut Vec<Vec<ReplicaProfile>>,
-        out: &mut Vec<(MemberKey, Shape)>,
+        caches: &'a [Vec<Vec<ReplicaProfile>>],
+        chosen: &mut Vec<&'a Vec<ReplicaProfile>>,
+        out: &mut Vec<(f64, u64)>,
+        total_microbatches: usize,
+        tables: &Tables,
     ) {
         if level == caches.len() {
-            let (key, shape) = assemble_member(chosen);
-            out.push((key, shape));
+            let profiles = sorted_profiles(chosen.iter().copied());
+            let bound = utility_ub(&profiles, total_microbatches, tables);
+            out.push((bound, out.len() as u64));
             return;
         }
         for group in caches[level].iter() {
-            chosen.push(group.clone());
-            enumerate(level + 1, caches, chosen, out);
+            chosen.push(group);
+            enumerate(level + 1, caches, chosen, out, total_microbatches, tables);
             chosen.pop();
         }
     }
-    enumerate(0, &caches, &mut chosen, &mut raw);
-    let mut ranked: Vec<(f64, MemberKey, u64)> = raw
-        .into_iter()
-        .enumerate()
-        .map(|(offset, (key, shape))| {
-            (
-                utility_ub(&shape.profiles, total_microbatches, tables),
-                key,
-                offset as u64,
-            )
-        })
-        .collect();
+    enumerate(0, &caches, &mut chosen, &mut ranked, total_microbatches, tables);
     ranked.sort_by(|a, b| cmp_f(&-a.0, &-b.0).then_with(|| a.1.cmp(&b.1)));
     if let Some(k) = keep {
         let k = k as u64;
@@ -1132,7 +1148,7 @@ fn close_class_tie(
     }
     let mut intervals: Vec<ClassInterval> = Vec::new();
     let mut offsets: Vec<Vec<u64>> = Vec::new();
-    for (index, (bound, _key, offset)) in ranked.iter().enumerate() {
+    for (index, (bound, offset)) in ranked.iter().enumerate() {
         match intervals.last_mut() {
             Some(last) if cmp_f(&last.bound, bound) == Ordering::Equal => {
                 last.len += 1;
