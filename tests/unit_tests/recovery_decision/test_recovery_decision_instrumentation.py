@@ -18,6 +18,7 @@ import dataclasses
 from types import SimpleNamespace
 
 from recovery_decision_test_shims import DeltaQStore
+from megatron.core.recovery_decision.tasks import SkipCertificate
 from recovery_decision_test_utils import (
     compiler_args,
     layout_two_replicas_tp2_small,
@@ -93,20 +94,34 @@ def test_registry_reopens_when_the_incumbent_drops():
     build, certifier = _certified_fixture()
     for record in build.records:
         certifier.certify(record)
-    record = next(r for r in build.records if r.suspended)
+    # Under the armed capacity prune these fixtures latch with no
+    # certificates of their own (the region certificate registers only on
+    # row-level tier-A skips), so the suspended state is constructed
+    # directly: a region certificate just under the incumbent plus one
+    # above it — only the latter survives the demotion.
+    record = build.records[0]
     assert record.best is not None
+    record.suspended.extend(
+        [
+            SkipCertificate.region(position=0, bound=record.best.utility, table_version=0),
+            SkipCertificate.region(position=7, bound=record.best.utility * 2.0, table_version=0),
+        ]
+    )
     demoted = dataclasses.replace(record.best, utility=record.best.utility * 0.5)
-    original = record.best
     record.best = demoted
-    before = record.walk_pos
+    record.walk_pos = 8
     certifier._reopen_obligations(record)
     assert not [cert for cert in record.suspended if cert.bound >= demoted.utility], (
         "every bound at/above the demoted incumbent must be released"
     )
-    assert record.walk_pos <= before
-    # With the incumbent restored, the walk re-judges and re-certifies.
-    record.best = original
-    certifier.certify(record)
+    assert record.walk_pos == 0, "the cursor rewinds to the deepest reopened position"
+    # With the incumbent restored, the certificate below it survives.
+    record.suspended.append(
+        SkipCertificate.region(position=0, bound=record.best.utility * 0.5, table_version=0)
+    )
+    record.best = dataclasses.replace(record.best, utility=record.best.utility * 2.0)
+    certifier._reopen_obligations(record)
+    assert len(record.suspended) == 1, "a dominated certificate survives"
     assert certifier.is_walk_terminal(record)
 
 

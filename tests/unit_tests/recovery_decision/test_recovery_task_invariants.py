@@ -14,7 +14,9 @@ import dataclasses
 
 import pytest
 from recovery_decision_test_shims import DeltaQStore
+from megatron.core.recovery_decision.tasks import SkipCertificate
 from recovery_decision_test_utils import (
+    capacity_pruned,
     compiler_args,
     layout_three_replicas,
     layout_two_replicas_tp2_small,
@@ -72,6 +74,12 @@ def test_coverage_completeness_on_small_spaces(factory):
         for shape in shapes(space.num_ranks, space.num_layers, space.cap):
             key = certifier._shape_key(shape, space.total_microbatches)
             if key in present:
+                continue
+            if capacity_pruned(
+                shape, space.tables, space.total_microbatches, record.best.utility
+            ):
+                # The armed capacity prune: never generated, its true value
+                # certified strictly below the threshold by the prune itself.
                 continue
             bounds = [
                 certificate.bound
@@ -188,19 +196,28 @@ def test_sc2_equality_materializes():
 def test_incumbent_drop_reopens_certificates():
     # Demote the incumbent below a certificate's bound: the reopen predicate
     # must release every obligation it no longer dominates (equality
-    # included) and rewind the cursor so the walk re-judges.
+    # included) and rewind the cursor so the walk re-judges. The suspended
+    # state is constructed directly: under the armed capacity prune the
+    # small fixtures latch with no certificates of their own (the region
+    # certificate registers only on row-level tier-A skips).
     build, certifier = _fixture(layout_two_replicas_tp2_small())
     for other in build.records:
         certifier.certify(other)
-    record = next(r for r in build.records if r.suspended)
-    deepest = max(certificate.bound for certificate in record.suspended)
-    demoted = dataclasses.replace(record.best, utility=deepest)
-    record.best = demoted
-    before = record.walk_pos
+    record = build.records[0]
+    demoted_bound = record.best.utility
+    record.suspended.append(
+        SkipCertificate.region(position=0, bound=demoted_bound, table_version=0)
+    )
+    record.walk_pos = 1
     certifier._reopen_obligations(record)
-    assert all(certificate.bound < demoted.utility for certificate in record.suspended)
-    assert record.walk_pos <= before
-    record.best = dataclasses.replace(record.best, utility=deepest * 2.0)
+    assert record.suspended == [], "equality releases (strict SC2)"
+    assert record.walk_pos == 0
+    record.suspended.append(
+        SkipCertificate.region(position=0, bound=demoted_bound * 2.0, table_version=0)
+    )
+    record.best = dataclasses.replace(record.best, utility=demoted_bound)
+    certifier._reopen_obligations(record)
+    assert record.suspended == [], "a bound at or above the incumbent releases"
     certifier.certify(record)
     assert certifier.is_certified(record)
 

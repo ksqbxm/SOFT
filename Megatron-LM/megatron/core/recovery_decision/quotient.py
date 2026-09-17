@@ -150,6 +150,7 @@ class QuotientStream:
         """
 
         self._inner.reset_stop()
+        self._inner.arm_prune_floor(stop_below)
         position = start
         while True:
             while position >= self._inner.emitted_len:

@@ -154,6 +154,30 @@ def single_node_topology(world_size: int) -> PhysicalTopology:
     )
 
 
+def capacity_pruned(shape, tables, total_microbatches: int, threshold: float) -> bool:
+    """The capacity prune's member-level reference face (the armed-threshold
+    semantics): True when the integer-capacity necessary condition fails
+    under the threshold's time budget — the kernel never generates such
+    members under an armed stop, and their true utilities sit strictly
+    below the threshold (the prune is their true-value certificate).
+    Reference faces (naive walks, completeness predicates) must exempt
+    exactly these members."""
+
+    import math
+
+    from megatron.core.recovery_decision.generation import capacity_time_budget, folded_time
+
+    t_budget = capacity_time_budget(threshold, tables, total_microbatches)
+    floors = [
+        math.floor(
+            t_budget
+            / folded_time((p.num_ranks, tuple(sorted(zip(p.sizes, p.cut)))), tables)
+        )
+        for p in shape.profiles
+    ]
+    return not (all(count >= 1 for count in floors) and sum(floors) >= total_microbatches)
+
+
 def compiler_args(world_size: int) -> SimpleNamespace:
     """Return the minimal startup-compiler argument surface."""
 

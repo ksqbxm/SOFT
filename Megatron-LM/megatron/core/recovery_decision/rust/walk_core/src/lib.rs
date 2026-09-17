@@ -89,6 +89,7 @@ impl Tables {
 struct RateTables {
     num_layers: usize,
     max_k: usize,
+    max_parts: usize,
     unit: Vec<f64>,
     pairs: Vec<Pair>,
     // f_cap[v][l][k]: minimal max-stage-cost over at most k stages (the
@@ -99,6 +100,9 @@ struct RateTables {
     completion_at_least: Vec<Vec<Vec<f64>>>, // gf[value][parts][min_value]
     cost_memo: std::collections::HashMap<(usize, usize, Vec<Pair>, usize), f64>,
     rate_memo: std::collections::HashMap<(usize, usize, Vec<Pair>, usize), f64>,
+    // capacity_completion tables keyed by the time budget's bit pattern
+    // (per armed drain one budget; an incumbent update re-keys).
+    capacity_cache: std::collections::HashMap<u64, Vec<Vec<Vec<i64>>>>,
 }
 
 impl RateTables {
@@ -238,6 +242,7 @@ impl RateTables {
         RateTables {
             num_layers,
             max_k,
+            max_parts,
             unit,
             pairs,
             f_cap,
@@ -245,6 +250,7 @@ impl RateTables {
             completion_at_least: gf,
             cost_memo: std::collections::HashMap::new(),
             rate_memo: std::collections::HashMap::new(),
+            capacity_cache: std::collections::HashMap::new(),
         }
     }
 
@@ -346,6 +352,70 @@ impl RateTables {
         }
         let min_part = min_part.max(1);
         self.completion_at_least[value][parts][min_part]
+    }
+
+    /// The integer-capacity completion of one time budget: the maximal
+    /// ``sum(floor(T / t_r))`` over future replicas of at most ``parts``
+    /// ranks-completing parts, each of rank value >= ``min_part`` (the
+    /// canonical order's constraint — the same shape as ``gf``, with the
+    /// rate-sum edge weight swapped for the floor capacity and every part
+    /// priced at its CHEAPEST possible time ``f[v][L]``). A NECESSARY
+    /// condition only: looser than any pinned split rule, which is exactly
+    /// what makes pruning by it sound.
+    fn capacity_completion(
+        &mut self,
+        value: usize,
+        parts: usize,
+        min_part: usize,
+        t_budget: f64,
+    ) -> u64 {
+        if value == 0 {
+            return 0;
+        }
+        if parts == 0 || min_part > value {
+            return 0;
+        }
+        let key = t_budget.to_bits();
+        if !self.capacity_cache.contains_key(&key) {
+            let table = self.build_capacity_table(t_budget);
+            self.capacity_cache.insert(key, table);
+        }
+        let capacity = self.capacity_cache[&key][value][parts.min(self.max_parts)][min_part.max(1)];
+        capacity.max(0) as u64
+    }
+
+    fn build_capacity_table(&self, t_budget: f64) -> Vec<Vec<Vec<i64>>> {
+        // cap[value][parts][min_value], mirroring gf's recurrence with the
+        // floor capacity weight; -1 is gf's NEG_INF role (no partition
+        // totals the ranks exactly — a zero there would fabricate
+        // partitions that leave ranks unassigned).
+        let num_ranks = self.f_cap.len() - 1;
+        let mut weights = vec![0i64; num_ranks + 1];
+        for value in 1..=num_ranks {
+            let cheapest = self.f_cap[value][self.num_layers][self.max_k];
+            weights[value] = (t_budget / cheapest).floor() as i64;
+        }
+        let mut cap = vec![vec![vec![-1i64; num_ranks + 2]; self.max_parts + 1]; num_ranks + 1];
+        for min_value in (1..=num_ranks).rev() {
+            let weight = weights[min_value];
+            for value in 0..=num_ranks {
+                for parts in 0..=self.max_parts {
+                    // skip this part size (the minimum advances), or take
+                    // one part of it (a part is spent, the minimum holds)
+                    let mut best = cap[value][parts][min_value + 1];
+                    if value == 0 {
+                        best = best.max(0);
+                    } else if parts >= 1 && min_value <= value {
+                        let rest = cap[value - min_value][parts - 1][min_value];
+                        if rest >= 0 && weight + rest > best {
+                            best = weight + rest;
+                        }
+                    }
+                    cap[value][parts][min_value] = best;
+                }
+            }
+        }
+        cap
     }
 
     fn pair_successor(&self, pair: Pair) -> Option<Pair> {
@@ -1284,6 +1354,16 @@ pub struct Stream {
     emitted_memo: Option<(u64, MemberKey, f64, Shape)>,
     pub exhausted: bool,
     pub stopped_below: Option<f64>,
+    /// The capacity prune's armed time budget (None = the no-threshold
+    /// generation semantics). Derived from `prune_floor` — the LOOSEST
+    /// threshold the stream has ever been armed with — so the prune's
+    /// effect depends only on the floor, never on the per-step threshold:
+    /// a checkpointed generation replays bit-identically by re-arming the
+    /// floor alone, and a threshold regression below the floor is the
+    /// consumer's signal to rebuild (the frontier cannot regenerate
+    /// pruned states).
+    armed_t: Option<f64>,
+    prune_floor: Option<f64>,
     /// Per-class retention cap for drains that emit a bounded prefix.
     pub class_keep: Option<usize>,
     pub clusters_seen: u64,
@@ -1320,6 +1400,8 @@ impl Stream {
             1,
             &Vec::new(),
             &tables,
+            None,
+            total_microbatches,
         );
         Stream {
             num_ranks,
@@ -1336,6 +1418,8 @@ impl Stream {
             emitted_memo: None,
             exhausted: false,
             stopped_below: None,
+            armed_t: None,
+            prune_floor: None,
             class_keep: None,
             states_seen: 0,
             clusters_seen: 0,
@@ -1356,6 +1440,8 @@ impl Stream {
         node: &[FoldKey],
         rate_sum: f64,
         ranks_done: usize,
+        armed_t: Option<f64>,
+        total_microbatches: usize,
     ) -> Option<FrontierEntry> {
         // Pool spec: a replica spans at most MAX_STAGES stages (each pair is
         // one stage), and a first part that already totals every rank could
@@ -1410,6 +1496,55 @@ impl Stream {
             // No replica slot left to open: infeasible as a next-replica
             // root (the Python mirror drops it through parts < 0).
             return None;
+        }
+        if let Some(t_budget) = armed_t {
+            // The integer-capacity feasibility gate (armed stops only — the
+            // no-threshold generation semantics never prunes). The relaxed
+            // water-filling bound lets microbatches split as reals and
+            // ignores that every active replica owes at least one INTEGER
+            // microbatch; allowing ARBITRARY integer splits is already
+            // looser than the pinned largest-remainder rule, so when even
+            // that loose problem cannot deliver M microbatches inside the
+            // threshold's time budget, no member of this subtree reaches
+            // the threshold: J >= threshold => q >= threshold/MTTF' =>
+            // bottleneck <= T; a member with bottleneck <= T has, per
+            // replica, c_r >= 1 with c_r * t_r <= T (so floor(T/t_r) >= 1)
+            // and M = sum(c_r) <= sum(floor(T/t_r)) — the contrapositive
+            // prunes, and the pruned members' utilities are STRICTLY below
+            // the threshold, so a strict-SC2 equality materialization can
+            // never lose a winner.
+            let mut capacity = 0u64;
+            for key in node {
+                let floors = (t_budget / folded_time(key, tables)).floor();
+                if !(floors >= 1.0) {
+                    return None;
+                }
+                capacity += floors as u64;
+            }
+            let current_lb = if partial.is_empty() {
+                rates.f_cap[value][rates.num_layers][rates.max_k]
+            } else {
+                partial
+                    .iter()
+                    .map(|&(size, layers)| (layers as f64) * tables.unit[size])
+                    .fold(f64::NEG_INFINITY, f64::max)
+            };
+            let floors = (t_budget / current_lb).floor();
+            if !(floors >= 1.0) {
+                return None;
+            }
+            capacity += floors as u64;
+            if capacity < total_microbatches as u64 {
+                capacity += rates.capacity_completion(
+                    num_ranks - ranks_done - value,
+                    room - 1,
+                    value,
+                    t_budget,
+                );
+                if capacity < total_microbatches as u64 {
+                    return None;
+                }
+            }
         }
         let completion =
             rates.completion_at_least(num_ranks - ranks_done - value, room - 1, value);
@@ -1503,13 +1638,58 @@ impl Stream {
                     entry.value,
                     &entry.partial,
                     &self.tables,
+                    self.armed_t,
+                    self.total_microbatches,
                 );
             }
             return;
         }
-        for child in split_replica_state(&mut self.rates, self.num_ranks, self.cap, &entry, &self.tables) {
+        for child in split_replica_state(
+            &mut self.rates,
+            self.num_ranks,
+            self.cap,
+            &entry,
+            &self.tables,
+            self.armed_t,
+            self.total_microbatches,
+        ) {
             self.frontier.push(std::cmp::Reverse(child));
         }
+    }
+
+    /// Fold one arming threshold into the prune floor (the loosest ever
+    /// seen) and re-derive the budget. The threshold-to-budget arithmetic
+    /// is the mirror's capacity_time_budget, operation for operation: a
+    /// member at or above the threshold has q >= threshold / (erl_f[0] *
+    /// pads) — the factor grid is non-increasing, erl_f[0] its maximum —
+    /// and hence a bottleneck of at most T. Exact when r_const == 0, still
+    /// sound (looser) beyond.
+    pub fn arm_prune_floor(&mut self, threshold: Option<f64>) {
+        // None DISARMS (the no-threshold semantics must see the full
+        // space); the floor stays — it is the regression sentinel and the
+        // session replay's re-arming value, never the live budget itself.
+        let budget = match (threshold, self.tables.erl_f.first()) {
+            (Some(value), Some(factor_max)) if value > 0.0 => {
+                self.prune_floor = Some(match self.prune_floor {
+                    Some(floor) => floor.min(value),
+                    None => value,
+                });
+                Some(
+                    self.total_microbatches as f64
+                        * self.tables.micro_batch_size
+                        * *factor_max
+                        * FP_SLACK
+                        * RATE_FP_PAD
+                        / self.prune_floor.unwrap(),
+                )
+            }
+            _ => None,
+        };
+        self.armed_t = budget;
+    }
+
+    pub fn prune_floor(&self) -> Option<f64> {
+        self.prune_floor
     }
 
     pub fn next_member(&mut self, stop_below: Option<f64>) -> bool {
@@ -1780,6 +1960,8 @@ impl Stream {
                         entry.value,
                         &entry.partial,
                         &self.tables,
+                        None,
+                        self.total_microbatches,
                     );
                 }
             } else {
@@ -1789,6 +1971,8 @@ impl Stream {
                     self.cap,
                     &entry,
                     &self.tables,
+                    None,
+                    self.total_microbatches,
                 ) {
                     self.frontier.push(std::cmp::Reverse(child));
                 }
@@ -1823,6 +2007,8 @@ fn push_replica_roots(
     value_floor: usize,
     value_stages: &[Pair],
     tables: &Tables,
+    armed_t: Option<f64>,
+    total_microbatches: usize,
 ) {
     let remaining = num_ranks - ranks_done;
     if cap == node.len() {
@@ -1838,7 +2024,7 @@ fn push_replica_roots(
         };
         if let Some(entry) = Stream::make_entry(
             rates, tables, num_ranks, cap, value, value, num_layers, &pair_floor,
-            &[], node, rate_sum, ranks_done,
+            &[], node, rate_sum, ranks_done, armed_t, total_microbatches,
         ) {
             frontier.push(std::cmp::Reverse(entry));
         }
@@ -1851,6 +2037,8 @@ fn split_replica_state(
     cap: usize,
     entry: &FrontierEntry,
     tables: &Tables,
+    armed_t: Option<f64>,
+    total_microbatches: usize,
 ) -> Vec<FrontierEntry> {
     let mut children = Vec::new();
     // The stage budget, hoisted: with the prefix at the pool's MAX_STAGES
@@ -1888,6 +2076,8 @@ fn split_replica_state(
                 &entry.node,
                 entry.rate_sum,
                 entry.ranks_done,
+                armed_t,
+                total_microbatches,
             ) {
                 children.push(child);
             }
@@ -1918,6 +2108,8 @@ fn split_replica_state(
             &entry.node,
             entry.rate_sum,
             entry.ranks_done,
+            armed_t,
+            total_microbatches,
         ) {
             children.push(child);
         }
@@ -1936,6 +2128,8 @@ fn split_replica_state(
             &entry.node,
             entry.rate_sum,
             entry.ranks_done,
+            armed_t,
+            total_microbatches,
         ) {
             children.push(child);
         }

@@ -128,20 +128,19 @@ def test_prefix_cap_tightens_and_stays_sound_on_random_states():
 
 
 def test_armed_drains_keep_face_bit_identically():
-    # Rows AND clusters_seen pinned against the PRE-change kernel
-    # (2026-09-17, same grids, theta = 0.99 * the space's top member
-    # bound): the emission face and the stop latch must stay bit-identical.
-    # The cluster counts moving NOT AT ALL is the honest measurement: on
-    # these synthetic grids the latch is gated by empty-prefix root states
-    # (whose bounds the cap cannot touch), so the cap reorders pops without
-    # removing any pre-latch pop — the observable win is deep-generation
-    # progress on the large grids (~10x rows per window at n16/n18, see
-    # exp/test/v0_n32_profile/), not class-closure savings here.
+    # Rows pinned bit-identically across steps 1/2/5 AND the capacity
+    # prune (step 3: 2026-09-19, same grids, theta = 0.99 * the space's
+    # top member bound). The cluster pins are step 3's spec change, re-
+    # pinned from the pre-step-3 values (27, 363, 43, 596): the armed
+    # prune collapses class closures 3-70x (the capacity-infeasible
+    # subtrees never generate) while every emitted row and the latched
+    # stop stay bit-for-bit — the emission face is the contract, the
+    # cluster count is the cost.
     pre_change = {
-        (8, 16, 8, (1, 2, 4)): (9, 27),
-        (9, 8, 6, (1, 2)): (94, 363),
-        (6, 8, 4, (1, 2)): (21, 43),
-        (7, 16, 4, None): (30, 596),
+        (8, 16, 8, (1, 2, 4)): (9, 9),
+        (9, 8, 6, (1, 2)): (94, 16),
+        (6, 8, 4, (1, 2)): (21, 7),
+        (7, 16, 4, None): (30, 8),
     }
     for (num_ranks, num_layers, microbatches, sizes), (want_rows, want_clusters) in pre_change.items():
         tables = BoundsTables.build(

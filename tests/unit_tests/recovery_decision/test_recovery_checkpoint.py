@@ -156,7 +156,7 @@ def test_stream_prefix_sha_mismatch_is_a_hard_error(tmp_path):
     space.stream()  # generate some prefix
     checkpoint = next(iter(certifier.stream_checkpoints().values()))
     space._stream = None
-    space._replay_obligation = (checkpoint["emitted_len"], "0" * 64)
+    space._replay_obligation = (checkpoint["emitted_len"], "0" * 64, checkpoint.get("prune_floor"))
     with pytest.raises(RuntimeError, match="prefix SHA"):
         space.stream()
 

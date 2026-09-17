@@ -45,6 +45,20 @@ impl PyStream {
         Ok(PyStream { inner })
     }
 
+    /// Fold one arming threshold into the capacity prune's floor (the
+    /// loosest ever seen); pruning derives from the floor, never from the
+    /// per-step stop threshold.
+    #[pyo3(signature = (threshold=None))]
+    fn arm_prune_floor(&mut self, threshold: Option<f64>) {
+        self.inner.arm_prune_floor(threshold);
+    }
+
+    /// The prune floor this stream has ever armed with (None: never armed).
+    #[getter]
+    fn prune_floor(&self) -> Option<f64> {
+        self.inner.prune_floor()
+    }
+
     /// Extend the emitted prefix by one member. Returns False when the
     /// stream ends (exhausted or bulk-stopped at `stop_below`).
     #[pyo3(signature = (stop_below=None))]

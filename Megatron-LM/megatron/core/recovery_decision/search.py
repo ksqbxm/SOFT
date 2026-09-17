@@ -164,7 +164,7 @@ class SpaceSearch:
     tables: BoundsTables
     stats: dict
     _stream: QuotientStream | None = field(default=None, repr=False)
-    _replay_obligation: tuple[int, str] | None = field(default=None, repr=False)
+    _replay_obligation: tuple[int, str, float | None] | None = field(default=None, repr=False)
 
     @property
     def cap(self) -> int:
@@ -185,9 +185,12 @@ class SpaceSearch:
                 # Restored session: the kernel's emitted prefix must replay
                 # deterministically to the checkpointed length — a prefix
                 # SHA mismatch is a non-determinism defect (P3 hard error).
+                # The replay re-arms the checkpointed prune floor first: a
+                # pruned prefix only reproduces under its own regime.
                 from megatron.core.recovery_decision.persist import stream_prefix_sha
 
-                emitted_len, expected = obligation
+                emitted_len, expected, prune_floor = obligation
+                self._stream._inner.arm_prune_floor(prune_floor)
                 rows = []
                 while self._stream._inner.emitted_len < emitted_len:
                     if not self._stream._inner.next_step(None):
@@ -315,6 +318,11 @@ class Certifier:
             checkpoints[space_key] = {
                 "emitted_len": inner.emitted_len,
                 "sha256": stream_prefix_sha(rows),
+                # The prune regime the prefix was generated under: the
+                # replay re-arms it so a pruned prefix reproduces itself
+                # (an unarmed replay would regenerate the pruned members
+                # and fail its own SHA check).
+                "prune_floor": inner.prune_floor,
             }
         return checkpoints
 
@@ -331,6 +339,7 @@ class Certifier:
             space._replay_obligation = (
                 checkpoint["emitted_len"],
                 checkpoint["sha256"],
+                checkpoint.get("prune_floor"),
             )
 
     def clear_stream_obligations(self) -> None:
@@ -403,6 +412,37 @@ class Certifier:
             if task.is_open(incumbent):
                 bound = max(bound, task.bound())
         return bound
+
+    def _ensure_prune_regime(self, record: RecordBuild, space: SpaceSearch) -> None:
+        """Keep the capacity prune's floor valid under threshold regression.
+
+        The prune certifies its members strictly below the FLOOR — the
+        loosest threshold the stream has ever armed with — so any walk at
+        or above the floor sees a faithful space. A threshold that drops
+        BELOW the floor (a demoted incumbent, a later record with a weaker
+        best) voids that certification for the band in between, and the
+        frontier cannot regenerate pruned states: rebuild the stream from
+        scratch and rewind every record of the space so the walks re-judge
+        from the top under the new regime (rare — round boundaries).
+        """
+
+        threshold = record.best.utility if record.best is not None else None
+        floor = None
+        if space._stream is not None:
+            floor = space._stream._inner.prune_floor
+        # A walk is faithful on this stream iff every pruned member sits
+        # strictly below its threshold: an armed walk needs threshold >=
+        # floor; an unarmed walk (no incumbent yet) needs the FULL space,
+        # so any prune history at all forces the rebuild (disarming does
+        # not regrow the frontier).
+        if floor is None or (threshold is not None and threshold >= floor):
+            return
+        space._stream = None
+        space._replay_obligation = None
+        for other in self.build.by_space.get(record.space, []):
+            other.walk_pos = 0
+            other.walk_seen = 0
+            other.suspended.clear()
 
     def is_walk_terminal(self, record: RecordBuild) -> bool:
         """Whether the record's WALK is finished: a region certificate still valid.
@@ -574,6 +614,7 @@ class Certifier:
             # replay from the top (production never removes entries).
             record.walk_pos = 0
             record.suspended.clear()
+        self._ensure_prune_regime(record, space)
         if self.is_walk_terminal(record):
             return None  # a region certificate still covers every absent
         # The stop threshold: strict SC2 (equality materializes), so the

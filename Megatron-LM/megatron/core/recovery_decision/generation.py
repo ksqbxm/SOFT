@@ -174,6 +174,30 @@ def rate_utility_ub(
     return q_ub * factor * FP_SLACK * RATE_FP_PAD
 
 
+def capacity_time_budget(
+    threshold: float, tables: BoundsTables, total_microbatches: int
+) -> float:
+    """The armed threshold's time budget (the capacity prune's arithmetic).
+
+    A member at or above ``threshold`` has ``q >= threshold / (f0 * pads)``
+    — the factor grid is non-increasing, ``f0`` its maximum, the pads the
+    bound faces' own — hence a bottleneck of at most ``M * micro_batch_size
+    / q_min == T``. Exact when ``r_const == 0``, conservative (looser, so
+    still sound) beyond. The kernel's ``next_member`` arms with the same
+    expression, operation for operation.
+    """
+
+    grid = erl_factor_grid(tables, total_microbatches=total_microbatches)
+    return (
+        total_microbatches
+        * tables.micro_batch_size
+        * grid[1][0]
+        * FP_SLACK
+        * RATE_FP_PAD
+        / threshold
+    )
+
+
 class RateTables:
     """Per-space generation DP: best single-replica rates and completions.
 
@@ -333,6 +357,10 @@ class RateTables:
                             best = rate_m + rest
                     gf[value][parts][min_value] = best
         self._completion_at_least_table = gf
+        self._max_parts = max_parts
+        # capacity_completion tables keyed by the time budget's bit pattern
+        # (one budget per armed drain; an incumbent update re-keys).
+        self._capacity_cache: dict[str, list[list[list[int]]]] = {}
         self.tables = tables
         self.num_ranks = num_ranks
         self.num_layers = num_layers
@@ -449,6 +477,56 @@ class RateTables:
             return _NEG_INF
         min_part = max(1, min_part)
         return self._completion_at_least_table[value][parts][min_part]
+
+    def capacity_completion(
+        self, value: int, parts: int, min_part: int, t_budget: float
+    ) -> int:
+        """The integer-capacity completion of one time budget: the maximal
+        ``sum(floor(T / t_r))`` over future replicas — at most ``parts``
+        parts totaling ``value`` ranks, each of rank value >= ``min_part``
+        (the canonical order's constraint; ``gf``'s shape with the rate-sum
+        edge weight swapped for the floor capacity, every part priced at
+        its CHEAPEST possible time). A NECESSARY condition only: looser
+        than any pinned split rule, which is exactly what makes pruning by
+        it sound.
+        """
+
+        if value == 0:
+            return 0
+        if value < 0 or parts <= 0 or min_part > value:
+            return 0
+        key = float(t_budget).hex()  # the bit-pattern key
+        table = self._capacity_cache.get(key)
+        if table is None:
+            table = self._build_capacity_table(t_budget)
+            self._capacity_cache[key] = table
+        return max(table[value][min(parts, self._max_parts)][max(1, min_part)], 0)
+
+    def _build_capacity_table(self, t_budget: float) -> list[list[list[int]]]:
+        # cap[value][parts][min_value] — gf's recurrence with the floor
+        # capacity weight (an infeasible part carries weight 0).
+        num_ranks = self.num_ranks
+        weights = [
+            math.floor(t_budget / self._f_cap[value][self.num_layers][self._max_k])
+            for value in range(num_ranks + 1)
+        ]
+        cap = [
+            [[-1] * (num_ranks + 2) for _ in range(self._max_parts + 1)]
+            for _ in range(num_ranks + 1)
+        ]
+        for min_value in range(num_ranks, 0, -1):
+            weight = weights[min_value]
+            for value in range(0, num_ranks + 1):
+                for parts in range(0, self._max_parts + 1):
+                    best = cap[value][parts][min_value + 1]
+                    if value == 0:
+                        best = max(best, 0)
+                    elif parts >= 1 and min_value <= value:
+                        rest = cap[value - min_value][parts - 1][min_value]
+                        if rest >= 0:
+                            best = max(best, weight + rest)
+                    cap[value][parts][min_value] = best
+        return cap
 
     def backtrace_profile(self, ranks: int) -> ReplicaProfile | None:
         """One profile of ``ranks`` ranks covering all layers at the collapsed
@@ -652,6 +730,7 @@ def make_replica_entry(
     node: tuple[FoldKey, ...],
     rate_sum: float,
     ranks_done: int,
+    armed_t: float | None = None,
 ):
     """The frontier entry for one replica state, or None when infeasible.
 
@@ -700,6 +779,42 @@ def make_replica_entry(
         if replica_bound <= 0.0:
             return None
     room = cap - len(node)
+    if room == 0:
+        return None
+    if armed_t is not None:
+        # The integer-capacity feasibility gate (mirrors the kernel's
+        # make_entry; armed stops only). The relaxed water-filling bound
+        # lets microbatches split as reals and ignores that every active
+        # replica owes at least one INTEGER microbatch; allowing ARBITRARY
+        # integer splits is already looser than the pinned
+        # largest-remainder rule, so when even that loose problem cannot
+        # deliver the threshold's time budget, no member of this subtree
+        # reaches the threshold: J >= threshold => q >= threshold/MTTF' =>
+        # bottleneck <= T; a member with bottleneck <= T has c_r >= 1 with
+        # c_r * t_r <= T (so floor(T/t_r) >= 1) and M = sum(c_r) <=
+        # sum(floor(T/t_r)) — the contrapositive prunes, and the pruned
+        # members are STRICTLY below the threshold, so a strict-SC2
+        # equality materialization can never lose a winner.
+        capacity = 0
+        for key in node:
+            floors = math.floor(armed_t / folded_time(key, rates.tables))
+            if floors < 1:
+                return None
+            capacity += floors
+        if partial:
+            current_lb = max(layers * rates._unit[size] for size, layers in partial)
+        else:
+            current_lb = rates._f_cap[value][rates.num_layers][rates._max_k]
+        floors = math.floor(armed_t / current_lb)
+        if floors < 1:
+            return None
+        capacity += floors
+        if capacity < rates.total_microbatches:
+            capacity += rates.capacity_completion(
+                num_ranks - ranks_done - value, room - 1, value, armed_t
+            )
+            if capacity < rates.total_microbatches:
+                return None
     completion = rates.completion_at_least(num_ranks - ranks_done - value, room - 1, value)
     if completion == _NEG_INF:
         return None
@@ -732,6 +847,7 @@ def push_replica_roots(
     ranks_done: int,
     value_floor: int,
     value_stages: tuple[tuple[int, int], ...],
+    armed_t: float | None = None,
 ) -> None:
     """Push one replica-root state per rank value the next replica may take.
 
@@ -760,12 +876,13 @@ def push_replica_roots(
             node,
             rate_sum,
             ranks_done,
+            armed_t,
         )
         if entry is not None:
             heapq.heappush(frontier, entry)
 
 
-def split_replica_state(rates: RateTables, num_ranks: int, cap: int, entry):
+def split_replica_state(rates: RateTables, num_ranks: int, cap: int, entry, armed_t=None):
     """The children of one unfinished replica state (never a completed one).
 
     An empty floor is the unconstrained tail: it branches over every
@@ -818,6 +935,7 @@ def split_replica_state(rates: RateTables, num_ranks: int, cap: int, entry):
                 node,
                 rate_sum,
                 ranks_done,
+                armed_t,
             )
             if child is not None:
                 children.append(child)
@@ -841,6 +959,7 @@ def split_replica_state(rates: RateTables, num_ranks: int, cap: int, entry):
             node,
             rate_sum,
             ranks_done,
+            armed_t,
         )
         if child is not None:
             children.append(child)
@@ -858,6 +977,7 @@ def split_replica_state(rates: RateTables, num_ranks: int, cap: int, entry):
             node,
             rate_sum,
             ranks_done,
+            armed_t,
         )
         if child is not None:
             children.append(child)
@@ -868,6 +988,7 @@ __all__ = [
     "FoldKey",
     "RateTables",
     "RATE_FP_PAD",
+    "capacity_time_budget",
     "class_utility_ub",
     "fold_profile",
     "fold_shape",
