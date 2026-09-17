@@ -648,6 +648,19 @@ def make_replica_entry(
         replica_bound = folded_rate((value, partial), rates.tables)
     else:
         replica_bound = rates.best_rate_at_least(ranks_left, pair_floor, layers_left)
+        if partial:
+            # The trie-prefix bottleneck (mirrors the kernel's make_entry):
+            # the fold rate is 1 / the replica's max stage cost (fk is
+            # minimax), and a completion keeps every stage the prefix
+            # already fixed — so the prefix's most expensive stage alone
+            # caps every completion's rate. min() with the DP's
+            # remaining-grid term: both are upper bounds, so the tighter
+            # one is too (and the completed state's folded_rate is exactly
+            # this cap).
+            worst = max(layers * rates._unit[size] for size, layers in partial)
+            prefix_rate = 1.0 / worst
+            if prefix_rate < replica_bound:
+                replica_bound = prefix_rate
         if replica_bound <= 0.0:
             return None
     room = cap - len(node)

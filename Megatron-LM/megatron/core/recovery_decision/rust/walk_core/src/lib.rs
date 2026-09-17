@@ -1318,7 +1318,25 @@ impl Stream {
         let replica_bound = if ranks_left == 0 && layers_left == 0 {
             folded_rate(&FoldKey(value, partial.to_vec()), tables)
         } else {
-            let bound = rates.best_rate_at_least(ranks_left, pair_floor, layers_left);
+            let mut bound = rates.best_rate_at_least(ranks_left, pair_floor, layers_left);
+            if !partial.is_empty() {
+                // The trie-prefix bottleneck. The fold rate is 1 / the
+                // replica's max stage cost (fk is minimax), and a
+                // completion keeps every stage the prefix already fixed —
+                // so the prefix's most expensive stage alone caps every
+                // completion's rate. min() with the DP's remaining-grid
+                // term: both are upper bounds on the achievable rates, so
+                // the tighter one is too (and the bound the completed
+                // state will carry, folded_rate, is exactly this cap).
+                let worst = partial
+                    .iter()
+                    .map(|&(size, layers)| (layers as f64) * tables.unit[size])
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let prefix_rate = 1.0 / worst;
+                if prefix_rate < bound {
+                    bound = prefix_rate;
+                }
+            }
             if bound <= 0.0 {
                 return None;
             }
