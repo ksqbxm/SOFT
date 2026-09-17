@@ -32,6 +32,7 @@ the bit-exactness contract the kernel must match.
 from __future__ import annotations
 
 import bisect
+import itertools
 import heapq
 import math
 from collections import Counter
@@ -239,8 +240,17 @@ class RateTables:
                                 candidate = cost
                             best = candidate
                     fk[ranks][layers][k] = best
-        f = [[min(column) for column in row] for row in fk]
+        # The prefix-min over the stage count: f_cap[v][l][k] dominates the
+        # exact-k table for every k' <= k, and f_cap[..][..][max_k] is the
+        # collapsed face bit-for-bit (the same mins, chained) — the stage
+        # budget the frontier queries with is this table's middle index.
+        f_cap = [
+            [list(itertools.accumulate(column, min)) for column in row]
+            for row in fk
+        ]
+        f = [[column[max_k] for column in row] for row in f_cap]
         self._f_k = fk
+        self._f_cap = f_cap
         self._max_k = max_k
         best_rate = [0.0] * (num_ranks + 1)
         for ranks in range(1, num_ranks + 1):
@@ -340,39 +350,53 @@ class RateTables:
         return self._best_rate[value]
 
     def best_rate_at_least(
-        self, value: int, stages: tuple[tuple[int, int], ...], layers: int | None = None
+        self,
+        value: int,
+        stages: tuple[tuple[int, int], ...],
+        layers: int | None = None,
+        max_stages: int = MAX_STAGES,
     ) -> float:
         """Max replica rate over profiles of ``value`` ranks covering ``layers``
         layers (default: all) whose non-decreasing stage sequence is lex >=
-        ``stages``. ``stages = ()`` is the unconstrained ``best_rate``. A
-        profile's rate is ``1 / max(stage costs)`` — the walk composes COSTS
-        with ``max`` and minimizes; converting to a rate happens only at the
-        boundary. ``0.0`` marks an infeasible grid (unit costs are positive,
-        so every real rate is > 0).
+        ``stages`` and whose stage count is at most ``max_stages`` (the pool
+        cap's remaining budget — the default is the unconstrained old face
+        bit-for-bit). A profile's rate is ``1 / max(stage costs)`` — the
+        walk composes COSTS with ``max`` and minimizes; converting to a rate
+        happens only at the boundary. ``0.0`` marks an infeasible grid (unit
+        costs are positive, so every real rate is > 0).
         """
 
         if value <= 0 or value >= len(self._best_all):
             return 0.0
         layers = self._num_layers if layers is None else layers
         if not stages:
-            return self._best_all[value][layers]
-        key = (value, layers, stages)
+            cost = self._f_cap[value][layers][min(max_stages, self._max_k)]
+            return 0.0 if cost == math.inf else (math.inf if cost == 0.0 else 1.0 / cost)
+        key = (value, layers, stages, max_stages)
         memo = self._rate_memo.get(key)
         if memo is None:
-            cost = self._constrained_walk(value, layers, stages)
+            cost = self._constrained_walk(value, layers, stages, max_stages)
             memo = 0.0 if cost == math.inf else (math.inf if cost == 0.0 else 1.0 / cost)
             self._rate_memo[key] = memo
         return memo
 
-    def _constrained_walk(self, ranks: int, layers: int, floor: tuple[tuple[int, int], ...]):
+    def _constrained_walk(
+        self, ranks: int, layers: int, floor: tuple[tuple[int, int], ...], k_budget: int
+    ):
         """Minimal max-stage-cost over profiles of (ranks, layers), sequence
-        lex >= ``floor``. Costs compose with ``max``; the recursion minimizes.
+        lex >= ``floor`` and stage count at most ``k_budget``. Costs compose
+        with ``max``; the recursion minimizes.
         """
 
-        key = (ranks, layers, floor)
+        key = (ranks, layers, floor, k_budget)
         memo = self._cost_memo.get(key)
         if memo is not None:
             return memo
+        # A profile of a nonzero grid needs at least one stage: an exhausted
+        # budget is infeasible.
+        if k_budget <= 0:
+            self._cost_memo[key] = math.inf
+            return math.inf
         first = floor[0]
         rest = floor[1:]
         best = math.inf
@@ -389,10 +413,15 @@ class RateTables:
             elif size < ranks and stage_layers < layers:
                 if pair > first or not rest:
                     # strictly past the floor's first pair (or no floor rest
-                    # left): the sequence tail is unconstrained
-                    tail_cost = self._f[ranks - size][layers - stage_layers]
+                    # left): the sequence tail is unconstrained within the
+                    # remaining budget
+                    tail_cost = self._f_cap[ranks - size][layers - stage_layers][
+                        min(k_budget - 1, self._max_k)
+                    ]
                 else:
-                    tail_cost = self._constrained_walk(ranks - size, layers - stage_layers, rest)
+                    tail_cost = self._constrained_walk(
+                        ranks - size, layers - stage_layers, rest, k_budget - 1
+                    )
                 if tail_cost == math.inf:
                     continue
                 candidate = cost if cost > tail_cost else tail_cost
@@ -647,7 +676,14 @@ def make_replica_entry(
     if ranks_left == 0 and layers_left == 0:
         replica_bound = folded_rate((value, partial), rates.tables)
     else:
-        replica_bound = rates.best_rate_at_least(ranks_left, pair_floor, layers_left)
+        # The stage budget the pool cap leaves this replica (mirrors the
+        # kernel's make_entry): the DP query aggregates only profiles with
+        # at most MAX_STAGES - len(partial) future stages — every subtree
+        # completion respects the cap, so the restricted aggregate is still
+        # an upper bound on the achievable rates.
+        replica_bound = rates.best_rate_at_least(
+            ranks_left, pair_floor, layers_left, MAX_STAGES - len(partial)
+        )
         if partial:
             # The trie-prefix bottleneck (mirrors the kernel's make_entry):
             # the fold rate is 1 / the replica's max stage cost (fk is
@@ -705,6 +741,11 @@ def push_replica_roots(
     """
 
     remaining = num_ranks - ranks_done
+    if cap == len(node):
+        # No replica slot left to open: every root dies on the same
+        # make_entry guard — the loop bound, hoisted (the kill condition is
+        # node-only).
+        return
     for value in range(value_floor, min(remaining, num_ranks) + 1):
         pair_floor = value_stages if value == value_floor else ()
         entry = make_replica_entry(
@@ -749,9 +790,21 @@ def split_replica_state(rates: RateTables, num_ranks: int, cap: int, entry):
         ranks_done,
     ) = entry
     children = []
+    # The stage budget, hoisted: with the prefix at the pool's MAX_STAGES
+    # cap no further stage can commit, and every descendant (pinned child,
+    # successor chain alike) dies in make_replica_entry's DP query — an
+    # exhausted budget leaves the remaining grid infeasible.
+    if len(partial) >= MAX_STAGES:
+        return children
+    # Each of the stages after the committed one absorbs at most
+    # num_layers layers, so a pair that leaves more than that un-coverable
+    # is born dead — the layer budget, before the child is built.
+    absorbable_after = (MAX_STAGES - len(partial) - 1) * rates.num_layers
     if not pair_floor:
         for pair in rates.pairs:
             if pair[0] > ranks_left or pair[1] > layers_left:
+                continue
+            if layers_left > pair[1] + absorbable_after:
                 continue
             child = make_replica_entry(
                 rates,
@@ -770,7 +823,11 @@ def split_replica_state(rates: RateTables, num_ranks: int, cap: int, entry):
                 children.append(child)
         return children
     first = pair_floor[0]
-    if first[0] <= ranks_left and first[1] <= layers_left:
+    if (
+        first[0] <= ranks_left
+        and first[1] <= layers_left
+        and layers_left <= first[1] + absorbable_after
+    ):
         rest_floor = pair_floor[1:] or (first,)
         child = make_replica_entry(
             rates,

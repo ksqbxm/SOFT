@@ -88,13 +88,17 @@ impl Tables {
 #[derive(Clone)]
 struct RateTables {
     num_layers: usize,
+    max_k: usize,
     unit: Vec<f64>,
     pairs: Vec<Pair>,
-    f: Vec<Vec<f64>>,
+    // f_cap[v][l][k]: minimal max-stage-cost over at most k stages (the
+    // prefix-min of the exact-k table). The collapsed face every reader
+    // used before the stage-budget propagation IS f_cap[..][..][max_k].
+    f_cap: Vec<Vec<Vec<f64>>>,
     best_all: Vec<Vec<f64>>,
     completion_at_least: Vec<Vec<Vec<f64>>>, // gf[value][parts][min_value]
-    cost_memo: std::collections::HashMap<(usize, usize, Vec<Pair>), f64>,
-    rate_memo: std::collections::HashMap<(usize, usize, Vec<Pair>), f64>,
+    cost_memo: std::collections::HashMap<(usize, usize, Vec<Pair>, usize), f64>,
+    rate_memo: std::collections::HashMap<(usize, usize, Vec<Pair>, usize), f64>,
 }
 
 impl RateTables {
@@ -159,17 +163,24 @@ impl RateTables {
                 }
             }
         }
-        let f: Vec<Vec<f64>> = (0..=num_ranks)
-            .map(|v| {
-                (0..=num_layers)
-                    .map(|l| {
-                        let mut collapsed = inf;
-                        for k in 0..=max_k {
-                            if fk[v][l][k] < collapsed {
-                                collapsed = fk[v][l][k];
+        // The prefix-min over the stage count: f_cap[v][l][k] dominates the
+        // exact-k table for every k' <= k, and f_cap[..][..][max_k] is the
+        // collapsed face bit-for-bit (the same mins, chained).
+        let f_cap: Vec<Vec<Vec<f64>>> = fk
+            .iter()
+            .map(|by_layers| {
+                by_layers
+                    .iter()
+                    .map(|column| {
+                        let mut chained = vec![inf; column.len()];
+                        let mut running = inf;
+                        for (k, &value) in column.iter().enumerate() {
+                            if value < running {
+                                running = value;
                             }
+                            chained[k] = running;
                         }
-                        collapsed
+                        chained
                     })
                     .collect()
             })
@@ -182,7 +193,7 @@ impl RateTables {
                         if v == 0 {
                             return 0.0;
                         }
-                        let cost = f[v][l];
+                        let cost = f_cap[v][l][max_k];
                         if cost == inf {
                             0.0
                         } else if cost == 0.0 {
@@ -226,9 +237,10 @@ impl RateTables {
         }
         RateTables {
             num_layers,
+            max_k,
             unit,
             pairs,
-            f,
+            f_cap,
             best_all,
             completion_at_least: gf,
             cost_memo: std::collections::HashMap::new(),
@@ -236,10 +248,17 @@ impl RateTables {
         }
     }
 
-    fn constrained_walk(&mut self, ranks: usize, layers: usize, floor: &[Pair]) -> f64 {
-        let key = (ranks, layers, floor.to_vec());
+    fn constrained_walk(&mut self, ranks: usize, layers: usize, floor: &[Pair], k_budget: usize) -> f64 {
+        let key = (ranks, layers, floor.to_vec(), k_budget);
         if let Some(memo) = self.cost_memo.get(&key) {
             return *memo;
+        }
+        // The stage budget: a profile of a nonzero grid needs at least one
+        // stage, so an exhausted budget is infeasible (the caller's state
+        // cannot complete within the pool's MAX_STAGES cap).
+        if k_budget == 0 {
+            self.cost_memo.insert(key, f64::INFINITY);
+            return f64::INFINITY;
         }
         let inf = f64::INFINITY;
         let first = floor[0];
@@ -261,9 +280,10 @@ impl RateTables {
                 }
             } else if size < ranks && stage_layers < layers {
                 let tail = if pair > first || rest.is_empty() {
-                    self.f[ranks - size][layers - stage_layers]
+                    self.f_cap[ranks - size][layers - stage_layers]
+                        [(k_budget - 1).min(self.max_k)]
                 } else {
-                    self.constrained_walk(ranks - size, layers - stage_layers, rest)
+                    self.constrained_walk(ranks - size, layers - stage_layers, rest, k_budget - 1)
                 };
                 if tail == inf {
                     continue;
@@ -278,19 +298,34 @@ impl RateTables {
         best
     }
 
-    fn best_rate_at_least(&mut self, value: usize, stages: &[Pair], layers: usize) -> f64 {
+    fn best_rate_at_least(
+        &mut self,
+        value: usize,
+        stages: &[Pair],
+        layers: usize,
+        k_budget: usize,
+    ) -> f64 {
+        // The k-budget face: min over k' <= k_budget (the prefix-min
+        // table); `k_budget >= max_k` IS the old collapsed face bit-for-bit.
         if value == 0 || value >= self.best_all.len() {
             return 0.0;
         }
         if stages.is_empty() {
-            return self.best_all[value][layers];
+            let cost = self.f_cap[value][layers][k_budget.min(self.max_k)];
+            return if cost == f64::INFINITY {
+                0.0
+            } else if cost == 0.0 {
+                f64::INFINITY
+            } else {
+                1.0 / cost
+            };
         }
-        let key = (value, layers, stages.to_vec());
+        let key = (value, layers, stages.to_vec(), k_budget);
         if let Some(memo) = self.rate_memo.get(&key) {
             return *memo;
         }
         let floor = stages.to_vec();
-        let cost = self.constrained_walk(value, layers, &floor);
+        let cost = self.constrained_walk(value, layers, &floor, k_budget);
         let memo = if cost == f64::INFINITY {
             0.0
         } else if cost == 0.0 {
@@ -1318,7 +1353,19 @@ impl Stream {
         let replica_bound = if ranks_left == 0 && layers_left == 0 {
             folded_rate(&FoldKey(value, partial.to_vec()), tables)
         } else {
-            let mut bound = rates.best_rate_at_least(ranks_left, pair_floor, layers_left);
+            // The stage budget the pool cap leaves this replica: the prefix
+            // already spent partial.len() stages, so the DP query may only
+            // aggregate profiles with at most MAX_STAGES - partial.len()
+            // future stages. Every subtree completion respects the cap
+            // (make_entry kills the rest), so the restricted aggregate is
+            // still an upper bound on the achievable rates — tighter, never
+            // unsound.
+            let mut bound = rates.best_rate_at_least(
+                ranks_left,
+                pair_floor,
+                layers_left,
+                MAX_STAGES - partial.len(),
+            );
             if !partial.is_empty() {
                 // The trie-prefix bottleneck. The fold rate is 1 / the
                 // replica's max stage cost (fk is minimax), and a
@@ -1762,6 +1809,11 @@ fn push_replica_roots(
     tables: &Tables,
 ) {
     let remaining = num_ranks - ranks_done;
+    if cap == node.len() {
+        // No replica slot left to open: every root dies on the same make_entry
+        // guard — the loop bound, hoisted (the kill condition is node-only).
+        return;
+    }
     for value in value_floor..=remaining.min(num_ranks) {
         let pair_floor: Vec<Pair> = if value == value_floor {
             value_stages.to_vec()
@@ -1785,10 +1837,26 @@ fn split_replica_state(
     tables: &Tables,
 ) -> Vec<FrontierEntry> {
     let mut children = Vec::new();
+    // The stage budget, hoisted: with the prefix at the pool's MAX_STAGES
+    // cap no further stage can commit, and every descendant (pinned child,
+    // successor chain alike) dies in make_entry's DP query — an exhausted
+    // budget leaves the remaining grid infeasible. Splitting such a state
+    // can only reproduce the kill.
+    if entry.partial.len() >= MAX_STAGES {
+        return children;
+    }
+    // Each of the stages after the committed one absorbs at most
+    // num_layers layers, so a pair that leaves more than that un-coverable
+    // is born dead — the layer budget, before the child is built.
+    let stages_after = MAX_STAGES - entry.partial.len() - 1;
+    let absorbable_after = stages_after * rates.num_layers;
     let pairs = rates.pairs.clone();
     if entry.pair_floor.is_empty() {
         for &pair in &pairs {
             if pair.0 > entry.ranks_left || pair.1 > entry.layers_left {
+                continue;
+            }
+            if entry.layers_left > pair.1 + absorbable_after {
                 continue;
             }
             if let Some(child) = Stream::make_entry(
@@ -1811,7 +1879,10 @@ fn split_replica_state(
         return children;
     }
     let first = entry.pair_floor[0];
-    if first.0 <= entry.ranks_left && first.1 <= entry.layers_left {
+    if first.0 <= entry.ranks_left
+        && first.1 <= entry.layers_left
+        && entry.layers_left <= first.1 + absorbable_after
+    {
         let mut rest_floor = entry.pair_floor[1..].to_vec();
         if rest_floor.is_empty() {
             rest_floor.push(first);
