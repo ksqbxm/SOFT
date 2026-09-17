@@ -20,10 +20,10 @@ Discipline (same as the compile golden):
   make a step pass is FORBIDDEN; regeneration is legitimate only for a
   called-out SPEC CHANGE and must be recorded in the provenance block.
 
-Tiers: core (all grids, cuts {1.0, 0.5}, 50k row cap) runs in the default
-suite; extended (all grids, all cuts {1.0, 0.5, 0.1}, 300k row cap — the
-differential gate's own budget) runs with ``RECOVERY_STREAM_GOLDEN_GRID=
-extended``.
+Tiers: core (all grids, cuts {1.0, 0.75, 0.5, 0.25}, 50k row cap) runs in
+the default suite; extended (all grids, all cuts {1.0, 0.75, 0.5, 0.25,
+0.1}, 300k row cap — the differential gate's own budget) runs with
+``RECOVERY_STREAM_GOLDEN_GRID=extended``.
 """
 
 from __future__ import annotations
@@ -57,9 +57,19 @@ GRIDS = (
     (8, 8, 3, None),
     (5, 3, 6, (1, 2)),
     (6, 4, 4, (1, 2, 4)),
+    # Pre-anchoring expansion (2026-09-17, prior to the frontier-bound /
+    # stage-budget / lazy-member steps): three tie-dense grids — nearly every
+    # member shares its bound bit pattern with another (largest equal-bound
+    # run 14/556/33844) — so the ⑤ lazy-enumeration and tie-closure faces
+    # have bit-level evidence, and n9l8m6 covers both stop states (cap in
+    # core, exhaustion in extended). Additions only; the original seven
+    # grids' entries are pinned unchanged.
+    (4, 4, 4, (1, 2)),
+    (6, 8, 4, (1, 2)),
+    (9, 8, 6, (1, 2)),
 )
-CUTS = (1.0, 0.5, 0.1)
-CORE_CUTS = (1.0, 0.5)
+CUTS = (1.0, 0.75, 0.5, 0.25, 0.1)
+CORE_CUTS = (1.0, 0.75, 0.5, 0.25)
 CORE_CAP = 50_000
 EXTENDED_CAP = 300_000
 
@@ -169,6 +179,11 @@ def generate_golden(path: Path = GOLDEN_PATH) -> None:
                 "phase 2 pool: dp >= 2): all 35 entries moved with row counts "
                 "strictly DECREASING (the dp = 1 members left every emission face) "
                 "and no stop-state changes; "
+                "pre-anchoring expansion 2026-09-17 (before the frontier-bound / "
+                "stage-budget / lazy-member steps): three tie-dense grids added and "
+                "the cut set widened to {1.0, 0.75, 0.5, 0.25} (extended keeps 0.1) "
+                "— additions only, every pre-existing entry regenerated bit-"
+                "identical; "
                 "do not regenerate to pass"
             ),
         },
