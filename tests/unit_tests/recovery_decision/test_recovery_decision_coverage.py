@@ -13,6 +13,13 @@ record's certified-argmax landing layout is expanded.
 from types import SimpleNamespace
 
 import pytest
+from recovery_decision_oracle import oracle_compile_coverage_graph
+from recovery_decision_test_shims import DeltaQStore
+from recovery_decision_test_utils import (
+    layout_three_replicas,
+    layout_two_replicas_tp2_small,
+    single_node_topology,
+)
 
 from megatron.core.nonuniform_parallel_layout import migration_is_feasible
 from megatron.core.recovery_decision.context import canonicalize
@@ -23,18 +30,11 @@ from megatron.core.recovery_decision.coverage import (
     process_source_layer,
 )
 from megatron.core.recovery_decision.fault_cycle import FaultModel
-from recovery_decision_test_shims import DeltaQStore
 from megatron.core.recovery_decision.perf_models import ModelByteBudget
 from megatron.core.recovery_decision.placement import place, prepare_placement_context
 from megatron.core.recovery_decision.primitive_profiler import PrimitiveProfile
 from megatron.core.recovery_decision.search import Certifier
 from megatron.core.recovery_decision.skeleton_library import realize_skeleton, retire_skeleton
-from recovery_decision_oracle import oracle_compile_coverage_graph
-from recovery_decision_test_utils import (
-    layout_three_replicas,
-    layout_two_replicas_tp2_small,
-    single_node_topology,
-)
 
 _PROFILE = PrimitiveProfile.synthetic_default((1, 2))
 _BUDGET = ModelByteBudget(1024, num_layers=2)
@@ -206,11 +206,11 @@ def test_statics_memo_rejects_mixed_profiles_or_budgets():
     retire = retire_skeleton(layout, frozenset({0}))
     assert retire is not None
     surviving = tuple(rank for rank in layout.active_ranks if rank != 0)
-    build.realize_and_static(
+    build.place_and_realize(
         layout, retire, surviving, topology=topology, profile=_PROFILE, budget=_BUDGET
     )
     with pytest.raises(ValueError, match="profiles or budgets"):
-        build.realize_and_static(
+        build.place_and_realize(
             layout,
             retire,
             surviving,
@@ -219,7 +219,7 @@ def test_statics_memo_rejects_mixed_profiles_or_budgets():
             budget=_BUDGET,
         )
     with pytest.raises(ValueError, match="profiles or budgets"):
-        build.realize_and_static(
+        build.place_and_realize(
             layout,
             retire,
             surviving,

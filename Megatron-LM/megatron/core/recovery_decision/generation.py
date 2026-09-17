@@ -130,8 +130,7 @@ def class_utility_ub(class_keys: tuple[FoldKey, ...], total_microbatches: int, t
     bottleneck_lb = max(count * time for count, time in zip(counts, ordered_times))
     if not math.isfinite(bottleneck_lb) or bottleneck_lb <= 0.0:
         return math.inf
-    roofline = total_microbatches * tables.micro_batch_size / bottleneck_lb
-    q_ub = max(roofline, tables.measured_q_ceiling)
+    q_ub = total_microbatches * tables.micro_batch_size / bottleneck_lb
     return (
         q_ub
         * erl_factor_at(erl_factor_grid(tables, total_microbatches=total_microbatches), q_ub)
@@ -144,10 +143,10 @@ def rate_utility_ub(
 ) -> float:
     """The water-filling utility bound at one rate sum (the frontier's value).
 
-    ``max(rate_sum * mbs, ceiling) * factor * FP_SLACK * RATE_FP_PAD``: with the
+    ``rate_sum * mbs * factor * FP_SLACK * RATE_FP_PAD``: with the
     relaxed real split the bottleneck floor is ``M / rate_sum`` and
-    ``q_post_ub``'s ``max(M / bottleneck, ceiling)`` collapses to
-    ``max(rate_sum, ceiling)`` — so the rate face reads off neither ``M``
+    ``q_post_ub``'s ``M / bottleneck`` collapses to ``rate_sum`` — so the
+    rate face reads off neither ``M``
     nor the split (the Rust kernel's signature agrees). Any pinned integer
     split of the same replicas has bottleneck at least ``M / rate_sum``, so
     this dominates every member bound above it — ``RATE_FP_PAD`` covers
@@ -162,10 +161,9 @@ def rate_utility_ub(
 
     if not rate_sum > 0.0:
         return math.inf
-    # The rate face is microbatch slots per second; the ceiling is samples per
-    # second. Scale the rate term so the max compares like with like.
-    roofline = rate_sum * tables.micro_batch_size
-    q_ub = max(roofline, tables.measured_q_ceiling)
+    # The rate face is microbatch slots per second; scaling by the samples a
+    # microbatch carries reaches the package's samples-per-second unit.
+    q_ub = rate_sum * tables.micro_batch_size
     if total_microbatches is None:
         factor = tables.mean_time_to_failure()
     else:

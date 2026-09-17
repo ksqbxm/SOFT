@@ -26,8 +26,8 @@ from megatron.core.recovery_decision.shape_space import (
     MAX_STAGES,
     MAX_TP_SIZE,
     MIN_REPLICAS,
-    Shape,
     ReplicaProfile,
+    Shape,
     partitions_desc,
 )
 

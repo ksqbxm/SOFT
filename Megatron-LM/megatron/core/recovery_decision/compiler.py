@@ -281,6 +281,82 @@ class CompileArtifacts:
     certifier_stats: dict = field(default_factory=dict)
 
 
+def _session_identity(
+    *,
+    profile: RecoveryProfile,
+    fault_model: FaultModel,
+    budget: ModelByteBudget,
+    layer_flops: float | None,
+    model_dims,
+    cardinality: int,
+    depth: int,
+    k: int,
+    topology: PhysicalTopology,
+    source_layout: NonuniformParallelLayout,
+) -> dict:
+    """The session base identity: every deterministic-segment input.
+
+    The measurement table is deliberately absent — its content is ROUND
+    state (the snapshot carries the verdict overlay and the table version),
+    so a session survives table rounds under one identity.
+    """
+
+    from megatron.core.recovery_decision.precompile import version_key
+
+    full = version_key(
+        profile=profile,
+        fault_model=fault_model,
+        byte_budget=budget,
+        layer_flops=layer_flops,
+        model_dims=model_dims,
+        cardinality=cardinality,
+        depth=depth,
+        representatives=k,
+        measurement=MeasurementTable(),
+        topology=topology,
+        source_layout=source_layout,
+    )
+    full.pop("measurement")
+    return full
+
+
+def _restore_session(
+    session,
+    *,
+    topology: PhysicalTopology,
+    profile: RecoveryProfile,
+    budget: ModelByteBudget,
+    fault_model: FaultModel,
+    model_dims,
+    layer_flops: float | None,
+    measurement: MeasurementTable,
+    source_layout: NonuniformParallelLayout,
+) -> tuple[CoverageBuild, Certifier, dict]:
+    """Rebuild ``(build, certifier, chain)`` from the session's last commit."""
+
+    from megatron.core.recovery_decision.coverage import CoverageBuild
+    from megatron.core.recovery_decision.persist import restore_base_assets, restore_session_state
+
+    build = CoverageBuild(infeasible=frozenset(measurement.infeasible))
+    stream_checkpoints = {}
+    if session.restored_base is not None:
+        stream_checkpoints = restore_base_assets(session.restored_base, build=build)
+    chain = restore_session_state(session.restored, build=build)
+    certifier = Certifier(
+        build,
+        topology=topology,
+        profile=profile,
+        budget=budget,
+        measurement=measurement,
+        fault_model=fault_model,
+        model_dims=model_dims,
+        num_ranks=source_layout.num_active_ranks,
+        layer_flops=layer_flops,
+    )
+    certifier.attach_stream_checkpoints(stream_checkpoints)
+    return build, certifier, chain
+
+
 def _assemble_store(build) -> DecisionStore:
     """Store assembly: one decision per record identity.
 
@@ -289,7 +365,9 @@ def _assemble_store(build) -> DecisionStore:
     """
 
     return DecisionStore(
-        decisions={(record.source, record.delta): record.best for record in build.records},
+        decisions={
+            (record.source, record.delta): record.best for record in build.publish_view()
+        },
         covered_keys=frozenset(build.covered_keys),
     )
 
@@ -307,23 +385,29 @@ def _certify_and_assemble(
     model_dims,
     layer_flops: float | None,
     measurement: MeasurementTable,
+    chain: dict | None = None,
+    on_commit=None,
+    certifier: Certifier | None = None,
 ) -> tuple[OnlineRecoveryEngine, CompileArtifacts]:
     """The deterministic compile segment shared by the local and distributed
     rank-0 paths: certify the chain, freeze the build, assemble the engine and
-    the artifacts. One definition so the two paths cannot drift apart.
+    the artifacts. One definition so the two paths cannot drift apart. A
+    resumed session supplies the pre-built ``certifier`` carrying the stream
+    replay obligations and the restored ``chain`` container.
     """
 
-    certifier = Certifier(
-        build,
-        topology=topology,
-        profile=profile,
-        budget=budget,
-        measurement=measurement,
-        fault_model=fault_model,
-        model_dims=model_dims,
-        num_ranks=source_layout.num_active_ranks,
-        layer_flops=layer_flops,
-    )
+    if certifier is None:
+        certifier = Certifier(
+            build,
+            topology=topology,
+            profile=profile,
+            budget=budget,
+            measurement=measurement,
+            fault_model=fault_model,
+            model_dims=model_dims,
+            num_ranks=source_layout.num_active_ranks,
+            layer_flops=layer_flops,
+        )
     expand_chain(
         build,
         source_layout=source_layout,
@@ -334,6 +418,8 @@ def _certify_and_assemble(
         depth=depth,
         model_dims=model_dims,
         certifier=certifier,
+        chain=chain,
+        on_commit=on_commit,
     )
     realizations = build.freeze()
     store = _assemble_store(build)
@@ -349,6 +435,81 @@ def _certify_and_assemble(
     return engine, artifacts
 
 
+def _table_digest(table: MeasurementTable) -> str:
+    """The frozen-table content digest (the publication layer's table summary)."""
+
+    import hashlib
+    import json as _json
+
+    return hashlib.sha256(
+        _json.dumps(table.to_document(), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def _assemble(
+    build,
+    *,
+    certifier: Certifier,
+    measurement: MeasurementTable,
+    topology: PhysicalTopology,
+) -> tuple[OnlineRecoveryEngine, CompileArtifacts]:
+    """Freeze the build and assemble the engine + artifacts (the compile's tail)."""
+
+    realizations = build.freeze()
+    store = _assemble_store(build)
+    engine = OnlineRecoveryEngine(
+        topology=topology, decisions=store.decisions, covered_keys=store.covered_keys
+    )
+    artifacts = CompileArtifacts(
+        realizations=realizations,
+        representatives=tuple(build.representatives),
+        measurement=measurement,
+        certifier_stats=dict(certifier.stats),
+    )
+    return engine, artifacts
+
+
+def _run_round(
+    *,
+    build,
+    certifier: Certifier,
+    chain: dict,
+    table: MeasurementTable,
+    prior_table: MeasurementTable,
+    source_layout: NonuniformParallelLayout,
+    topology: PhysicalTopology,
+    profile: RecoveryProfile,
+    budget: ModelByteBudget,
+    cardinality: int,
+    depth: int,
+    model_dims,
+    on_commit=None,
+) -> None:
+    """Apply a new frozen table to a completed session (the incremental round).
+
+    ``prior_table`` is the table the restored state was certified under (the
+    commit snapshot carries it); the diff against it scopes the round.
+    """
+
+    from megatron.core.recovery_decision.rounds import RecoverySession
+
+    session = RecoverySession(
+        build=build,
+        certifier=certifier,
+        chain=chain,
+        source_layout=source_layout,
+        topology=topology,
+        profile=profile,
+        budget=budget,
+        cardinality=cardinality,
+        depth=depth,
+        model_dims=model_dims,
+        measurement=prior_table,
+        on_commit=on_commit,
+    )
+    session.apply_frozen_table(table)
+
+
 def _compile_local(
     *,
     source_layout: NonuniformParallelLayout,
@@ -362,21 +523,96 @@ def _compile_local(
     model_dims,
     measurement: MeasurementTable,
     layer_flops: float | None = None,
+    session=None,
 ) -> tuple[OnlineRecoveryEngine, CompileArtifacts]:
-    """Run the whole deterministic compile in-process (tests, exp scripts)."""
+    """Run the whole deterministic compile in-process (tests, exp scripts).
 
-    build = process_source_layer(
-        source_layout=source_layout,
-        topology=topology,
-        profile=profile,
-        budget=budget,
-        cardinality=cardinality,
-        depth=depth,
-        model_dims=model_dims,
-        num_representatives=k,
-        infeasible=frozenset(measurement.infeasible),
-    )
-    return _certify_and_assemble(
+    With a ``session``, the run resumes from the last commit (or cold-starts)
+    and commits after every certification step — a kill anywhere costs only
+    the work after the last commit. A session whose compile had COMPLETED
+    under a different frozen table re-derives the affected decisions
+    incrementally (the round path), bit-identical to a cold compile.
+    """
+
+    restored_chain = None
+    restored_certifier = None
+    build = None
+    if session is not None and session.restored is not None:
+        publish = session.store.load_publish() or {}
+        build, restored_certifier, restored_chain = _restore_session(
+            session,
+            topology=topology,
+            profile=profile,
+            budget=budget,
+            fault_model=fault_model,
+            model_dims=model_dims,
+            layer_flops=layer_flops,
+            measurement=measurement,
+            source_layout=source_layout,
+        )
+        if publish.get("complete"):
+            # The restored compile finished. Same frozen table: the session
+            # hit serves directly. A DIFFERENT table: the incremental round
+            # re-derives the affected decisions.
+            if _table_digest(measurement) != publish.get("table_digest"):
+                prior_table = MeasurementTable.from_document(
+                    session.restored.get("table") or {"schema_version": 1, "samples": []}
+                )
+                _run_round(
+                    build=build,
+                    certifier=restored_certifier,
+                    chain=restored_chain,
+                    table=measurement,
+                    prior_table=prior_table,
+                    source_layout=source_layout,
+                    topology=topology,
+                    profile=profile,
+                    budget=budget,
+                    cardinality=cardinality,
+                    depth=depth,
+                    model_dims=model_dims,
+                    on_commit=lambda certifier, chain: session.commit(
+                        build=build,
+                        chain=chain,
+                        source_layout=source_layout,
+                        stream_checkpoints=certifier.stream_checkpoints(),
+                        publish={
+                            "stage": "table-round",
+                            "table_digest": _table_digest(measurement),
+                        },
+                        table_document=measurement.to_document(),
+                    ),
+                )
+            session.mark_complete()
+            return _assemble(
+                build, certifier=restored_certifier, measurement=measurement, topology=topology
+            )
+    if build is None:
+        build = process_source_layer(
+            source_layout=source_layout,
+            topology=topology,
+            profile=profile,
+            budget=budget,
+            cardinality=cardinality,
+            depth=depth,
+            model_dims=model_dims,
+            num_representatives=k,
+            infeasible=frozenset(measurement.infeasible),
+        )
+
+    def _commit(certifier, chain):
+        if session is None:
+            return
+        session.commit(
+            build=build,
+            chain=chain,
+            source_layout=source_layout,
+            stream_checkpoints=certifier.stream_checkpoints(),
+            publish={"stage": "chain-expansion", "table_digest": _table_digest(measurement)},
+            table_document=measurement.to_document(),
+        )
+
+    engine, artifacts = _certify_and_assemble(
         build,
         source_layout=source_layout,
         topology=topology,
@@ -388,8 +624,13 @@ def _compile_local(
         model_dims=model_dims,
         layer_flops=layer_flops,
         measurement=measurement,
+        chain=restored_chain,
+        on_commit=_commit,
+        certifier=restored_certifier,
     )
-
+    if session is not None:
+        session.mark_complete()
+    return engine, artifacts
 
 def _broadcast_object(payload, group, *, log_label: str):
     """Broadcast one picklable object from the group's rank 0 to every member.
@@ -431,6 +672,7 @@ def _distributed_compile(
     model_dims,
     measurement: MeasurementTable,
     layer_flops: float | None = None,
+    session=None,
 ) -> tuple[OnlineRecoveryEngine, CompileArtifacts]:
     """Compile on the active group's rank 0 only; broadcast the frozen store.
 
@@ -438,6 +680,8 @@ def _distributed_compile(
     text)`` sentinel so every rank raises the same message before entering
     any further collective. Non-src ranks rebuild the engine from the
     broadcast ``(decisions, covered_keys)`` — the entire online surface.
+    The session (rank-0 owned) resumes/commits around the src rank's
+    deterministic segment exactly as the local path does.
     """
 
     is_src = dist.get_rank(group=active_group) == 0
@@ -455,12 +699,39 @@ def _distributed_compile(
             infeasible=frozenset(measurement.infeasible),
         )
 
+    def _session_prepare():
+        if session is None or session.restored is None:
+            return None, None, None
+        return _restore_session(
+            session,
+            topology=topology,
+            profile=profile,
+            budget=budget,
+            fault_model=fault_model,
+            model_dims=model_dims,
+            layer_flops=layer_flops,
+            measurement=measurement,
+            source_layout=source_layout,
+        )[:3]
+
+    def _commit(certifier, chain):
+        if session is not None:
+            session.commit(
+                build=build,
+                chain=chain,
+                source_layout=source_layout,
+                stream_checkpoints=certifier.stream_checkpoints(),
+                publish={"stage": "chain-expansion"},
+            )
+
     engine = None
     artifacts = CompileArtifacts()
     payload = None
     if is_src:
         try:
-            build = _source_layer()
+            build, restored_certifier, restored_chain = _session_prepare()
+            if build is None:
+                build = _source_layer()
             engine, artifacts = _certify_and_assemble(
                 build,
                 source_layout=source_layout,
@@ -473,7 +744,12 @@ def _distributed_compile(
                 model_dims=model_dims,
                 layer_flops=layer_flops,
                 measurement=measurement,
+                chain=restored_chain,
+                on_commit=_commit,
+                certifier=restored_certifier,
             )
+            if session is not None:
+                session.mark_complete(engine)
             payload = ("ok", engine.decisions, engine.covered_keys)
         except Exception as error:  # noqa: BLE001 -- the sentinel needs any failure
             payload = ("error", f"{type(error).__name__}: {error}")
@@ -631,6 +907,32 @@ def compile_recovery_portfolio(
             measurement=measurement,
             layer_flops=layer_flops,
         )
+        # The session store: opt-in resumable compile (rank-0 only in the
+        # distributed path — the non-src ranks receive the broadcast payload
+        # and must not race the session directory). Without it the compile
+        # runs the identical in-memory path.
+        session = None
+        session_path = getattr(args, "recovery_session_store", None)
+        if session_path and (not distributed or dist.get_rank(group=active_group) == 0):
+            from megatron.core.recovery_decision.persist import CompileSession, SessionStore
+
+            session = CompileSession(
+                SessionStore(session_path),
+                identity=_session_identity(
+                    profile=profile,
+                    fault_model=fault_model,
+                    budget=budget,
+                    layer_flops=layer_flops,
+                    model_dims=model_dims,
+                    cardinality=cardinality,
+                    depth=depth,
+                    k=k,
+                    topology=topology,
+                    source_layout=source_layout,
+                ),
+            )
+            session.begin()
+            compile_kwargs["session"] = session
         if not distributed:
             engine, artifacts = _compile_local(**compile_kwargs)
         else:

@@ -13,20 +13,22 @@ anything but the single telescoped scalar:
   ``timing_for_tp`` (or passed whole into it); the tables are never indexed
   directly. The p2p guard's ``.items()``/``.values()`` reads are validation,
   not resolution, and stay allowed.
-* C6(d) — the bound touches the Delta-Q store through exactly one scalar,
-  the max-``measured_throughput`` ceiling: no ``residual``/``q_hat_post``
-  lookups, no per-sample ``measurement`` reads. Measurements enter the bound
-  only in the raise-only direction.
+* C6(d) — the bound is MEASUREMENT-FREE: no ``measured_throughput`` /
+  ``residual``/``q_hat_post`` reads of any kind. The former raise-only
+  ceiling is gone; a measured candidate above the roofline is surfaced by
+  the directed measurement queries (``query.py``), never by the bound.
 """
 
 import ast
 from pathlib import Path
 
+from recovery_decision_test_shims import DeltaQStore
+
 import megatron.core.recovery_decision.bounds as _bounds_module
 import megatron.core.recovery_decision.portfolio as _portfolio_module
+import megatron.core.recovery_decision.search as _search_module
 from megatron.core.recovery_decision.bounds import BoundsTables, utility_ub
 from megatron.core.recovery_decision.fault_cycle import FaultModel
-from recovery_decision_test_shims import DeltaQStore
 from megatron.core.recovery_decision.physical_topology import LinkClass
 from megatron.core.recovery_decision.primitive_profiler import PrimitiveProfile
 from megatron.core.recovery_decision.shape_space import shapes
@@ -34,6 +36,7 @@ from megatron.core.recovery_decision.shape_space import shapes
 # Resolved from the imported module, not a repo-relative path: the package
 # lives inside the nested Megatron-LM checkout in this port.
 BOUNDS_PATH = Path(_bounds_module.__file__)
+SEARCH_PATH = Path(_search_module.__file__)
 
 TABLE_MEMBERS = (
     "compute_seconds_by_tp",
@@ -66,10 +69,11 @@ def test_c6b_bound_never_subscripts_profile_tables_directly():
     assert offenders == []
 
 
-def test_c6d_bound_reads_the_store_through_one_scalar_only():
-    # The telescoped ceiling is the single seam: max sample.measured_throughput.
-    # residual()/q_hat_post()/sample.measurement reads would reintroduce the
-    # additive-residual form the ceiling replaced.
+def test_c6d_bound_reads_the_store_through_nothing():
+    # The bound is measurement-free: the ceiling's max-measured_throughput
+    # read is gone with the ceiling, and residual()/q_hat_post() reads stay
+    # forbidden — a measured value enters the search only through scoring
+    # and the directed queries, never through the bound.
     tree = ast.parse(BOUNDS_PATH.read_text(encoding="utf-8"))
     offenders = [
         f"line {node.lineno}: .{node.attr}"
@@ -78,7 +82,10 @@ def test_c6d_bound_reads_the_store_through_one_scalar_only():
     ]
     assert offenders == []
     source = BOUNDS_PATH.read_text(encoding="utf-8")
-    assert "measured_throughput" in source  # the one allowed store read
+    assert "measured_throughput" not in source, (
+        "bounds.py must not read measured throughputs (the measurement-free "
+        "bound contract)"
+    )
 
 
 PORTFOLIO_PATH = Path(_portfolio_module.__file__)
@@ -133,3 +140,81 @@ def test_c6a_partial_and_zero_tables_stay_total():
         )
         for shape in shapes(4, 4, 4):
             assert utility_ub(shape, 4, tables) > 0.0
+
+
+# -- F5: the tier-B recovery floor is the max-composition, never additive ----
+
+
+def _function_of(tree, name):
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            return node
+    return None
+
+
+def test_f5_absent_bound_ub_never_regresses_to_the_additive_floor():
+    # The old additive r floor (``r_const + bytes_lb/beta_ub``) is
+    # inadmissible whenever the proven floor dominates the scored estimate
+    # (F=0, transfer>0, recovery_time_lb=10: the score serves 10, the
+    # additive form certifies against 11 — it would prune the true
+    # optimum). The single admissible path is ``bounds.recovery_floor_lb``:
+    # absent_bound_ub must call it, and no ``+`` composition of r_const
+    # with a transfer term may reappear anywhere in search.py.
+    tree = ast.parse(SEARCH_PATH.read_text(encoding="utf-8"))
+    function = _function_of(tree, "absent_bound_ub")
+    assert function is not None, "absent_bound_ub vanished from search.py"
+    calls = {
+        node.func.id
+        for node in ast.walk(function)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert "recovery_floor_lb" in calls, (
+        "absent_bound_ub must derive its r floor through bounds.recovery_floor_lb "
+        "(the max-composition seam), not an inline formula"
+    )
+    additive = [
+        f"line {node.lineno}"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.BinOp)
+        and isinstance(node.op, ast.Add)
+        and isinstance(node.left, ast.Attribute)
+        and node.left.attr == "r_const"
+    ]
+    assert additive == [], f"additive r_const composition regressed: {additive}"
+
+
+def test_f5_recovery_floor_lb_is_the_max_composition():
+    # bounds.recovery_floor_lb must return max(F + bytes/β_ub, r_const):
+    # a call to max with two arguments — an additive fixed-constant +
+    # transfer term, and the plain proven floor. Rewriting it as the sum
+    # ``r_const + transfer`` (or any single-term form) would resurrect the
+    # inadmissible additive floor this shape replaced.
+    tree = ast.parse(BOUNDS_PATH.read_text(encoding="utf-8"))
+    function = _function_of(tree, "recovery_floor_lb")
+    assert function is not None, "recovery_floor_lb vanished from bounds.py"
+    returns = [
+        node.value
+        for node in ast.walk(function)
+        if isinstance(node, ast.Return) and node.value is not None
+    ]
+    assert len(returns) == 1, "recovery_floor_lb must have exactly one return"
+    ret = returns[0]
+    assert isinstance(ret, ast.Call) and isinstance(ret.func, ast.Name) and ret.func.id == "max", (
+        "recovery_floor_lb must return max(additive-face, r_const)"
+    )
+    assert len(ret.args) == 2
+    additive, floor = ret.args
+    assert isinstance(additive, ast.BinOp) and isinstance(additive.op, ast.Add), (
+        "the first max term must be the additive face F + bytes/β_ub"
+    )
+    assert isinstance(additive.right, ast.BinOp) and isinstance(additive.right.op, ast.Div), (
+        "the additive face must carry the transfer term bytes/β_ub"
+    )
+    names = " ".join(
+        getattr(node, "attr", None) or getattr(node, "id", "") or ""
+        for node in ast.walk(ret)
+        if isinstance(node, (ast.Attribute, ast.Name))
+    )
+    assert "fixed_recovery_const" in names and "r_const" in names, (
+        "recovery_floor_lb must read the fixed constant F and the proven floor r_const"
+    )

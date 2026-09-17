@@ -49,10 +49,15 @@ _LOGGER = logging.getLogger(__name__)
 # 4 was the budget/ε certificate format; 5 was the decision-only format
 # whose rows rebuilt skeletons from shape profiles (losing the realized
 # rank binding); 6 stores the realized layout in every row and keys the
-# measurement table by its full content. The bump is deliberate and
+# measurement table by its full content; 7 exists because the ALGORITHM
+# moved under an unchanged key face — the certify floor became
+# ``recovery_floor_lb`` (max-composition with the measured fixed-recovery
+# constant) — and the store keys by INPUT, so it cannot see an algorithm
+# change: a pre-7 store would serve decisions compiled under the old
+# floor to a build that certifies differently. The bump is deliberate and
 # load-bearing: older formats describe rows/keys this code no longer
-# defines.
-FORMAT_VERSION = 6
+# defines, and older DECISIONS this code would not re-derive.
+FORMAT_VERSION = 7
 
 
 def version_key(

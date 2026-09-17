@@ -56,7 +56,6 @@ impl Ord for FoldKey {
 #[derive(Clone)]
 pub struct Tables {
     pub unit: Vec<f64>, // stage_unit_lb, index = tp size (0 unused)
-    pub ceiling: f64,   // measured_q_ceiling, in SAMPLES per second
     /// The credit-corrected erl factor as a step grid over the bound's own
     /// q_ub: `erl_q` ascending (starting at 0.0), `erl_f` non-increasing.
     /// `erl_factor(q)` serves `erl_f[i]` for the largest `erl_q[i] <= q` —
@@ -70,9 +69,9 @@ pub struct Tables {
     pub erl_f: Vec<f64>,
     /// Effective training samples one microbatch carries. The roofline terms
     /// below come out of ``total_microbatches / bottleneck`` — MICROBATCH
-    /// SLOTS per second — while ``ceiling`` is a measured SAMPLES-per-second
-    /// throughput, so the roofline is scaled here to make the ``max`` compare
-    /// like with like. 1.0 reproduces the iteration-rate arithmetic exactly.
+    /// SLOTS per second — and scale by this to reach the package's
+    /// SAMPLES-per-second unit. 1.0 reproduces the iteration-rate
+    /// arithmetic exactly.
     pub micro_batch_size: f64,
 }
 
@@ -343,9 +342,9 @@ fn rate_utility_ub(rate_sum: f64, tables: &Tables) -> f64 {
     if !(rate_sum > 0.0) {
         return f64::INFINITY;
     }
-    // The rate face is slots/s; the ceiling is samples/s — scale first, then
-    // max, then apply the credit-corrected factor at the resulting q_ub.
-    let q_ub = (rate_sum * tables.micro_batch_size).max(tables.ceiling);
+    // The rate face is slots/s; scale to samples/s, then apply the
+    // credit-corrected factor at the resulting q_ub.
+    let q_ub = rate_sum * tables.micro_batch_size;
     q_ub * tables.erl_factor(q_ub) * FP_SLACK * RATE_FP_PAD
 }
 
@@ -434,7 +433,7 @@ fn q_post_ub(
     if !bottleneck.is_finite() || bottleneck <= 0.0 {
         return f64::INFINITY;
     }
-    ((total_microbatches as f64) * tables.micro_batch_size / bottleneck).max(tables.ceiling)
+    (total_microbatches as f64) * tables.micro_batch_size / bottleneck
 }
 
 fn utility_ub(
@@ -492,8 +491,7 @@ fn class_utility_ub(node: &[FoldKey], total_microbatches: usize, tables: &Tables
     if !bottleneck.is_finite() || bottleneck <= 0.0 {
         return f64::INFINITY;
     }
-    let q_ub =
-        ((total_microbatches as f64) * tables.micro_batch_size / bottleneck).max(tables.ceiling);
+    let q_ub = (total_microbatches as f64) * tables.micro_batch_size / bottleneck;
     q_ub * tables.erl_factor(q_ub) * FP_SLACK
 }
 

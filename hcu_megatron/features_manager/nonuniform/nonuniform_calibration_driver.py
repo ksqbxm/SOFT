@@ -98,6 +98,7 @@ def _args_from_config(config: dict) -> SimpleNamespace:
         recovery_fault_calibration=config.get("fault_calibration"),
         recovery_software_stack=config.get("software_stack", "unspecified"),
         recovery_precompile_store=None,
+        recovery_session_store=config.get("session_store"),
         micro_batch_size=int(config.get("micro_batch_size", 1)),
         seq_length=int(config.get("seq_length", 1)),
         global_batch_size=int(config.get("global_batch_size", 0) or 0),
@@ -170,9 +171,8 @@ def _collect_record(record_path: Path):
     --freeze-only re-measures it.
     """
 
-    from hcu_megatron.features_manager.nonuniform.nonuniform_calibration_job import (
-        read_record,
-    )
+    from hcu_megatron.features_manager.nonuniform.nonuniform_calibration_job import read_record
+
     from megatron.core.recovery_decision.measurement import MeasurementOutcome
 
     candidates = [record_path] + sorted(
@@ -221,6 +221,15 @@ def main(argv: list[str] | None = None) -> int:
     work_dir = Path(options.work_dir or Path(options.out).parent / "calibration-jobs")
     work_dir.mkdir(parents=True, exist_ok=True)
 
+    from hcu_megatron.features_manager.nonuniform.nonuniform_calibration_job import (
+        CalibrationJob,
+        load_job_spec,
+        write_job_spec,
+    )
+    from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import (
+        executor_fingerprint,
+    )
+
     from megatron.core.recovery_decision.calibration import (
         DEFAULT_MAX_MEASUREMENTS,
         DEFAULT_MEASURE_STEPS,
@@ -232,14 +241,6 @@ def main(argv: list[str] | None = None) -> int:
         write_frozen_calibration,
     )
     from megatron.core.recovery_decision.physical_topology import PhysicalTopology
-    from hcu_megatron.features_manager.nonuniform.nonuniform_calibration_job import (
-        CalibrationJob,
-        load_job_spec,
-        write_job_spec,
-    )
-    from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import (
-        executor_fingerprint,
-    )
 
     layout, args, engine, _artifacts = _compile_analytically(config)
     fault_iteration = int(config["fault_iteration"])
@@ -278,6 +279,13 @@ def main(argv: list[str] | None = None) -> int:
     passthrough_parts.append(
         f"--recovery-representative-count {int(config.get('representative_count', 3))}"
     )
+    if config.get("session_store"):
+        # F4: the driver only PASSES the session store through — the
+        # preliminary compile (here, in-process) and the production compile
+        # (external, same path) share the session, and the production
+        # compile's base-version/table matching drives the incremental
+        # round automatically.
+        passthrough_parts.append(f"--recovery-session-store {config['session_store']}")
     passthrough = " ".join(passthrough_parts)
     if options.manifest_only:
         # Pure print mode: the manifest is logged above and nothing is

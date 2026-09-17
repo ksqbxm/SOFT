@@ -64,6 +64,7 @@ from megatron.core.recovery_decision.skeleton_library import (
     retire_skeleton,
 )
 from megatron.core.recovery_decision.static_identity import placement_fingerprint
+from megatron.core.recovery_decision.tasks import HandleInfo, HandleReason
 
 
 def enumerate_faults(active_ranks, *, cardinality: int):
@@ -167,38 +168,48 @@ class RecordBuild:
     """One feasible realization whose candidates materialize on demand.
 
     ``entries`` is insertion-ordered and keyed by structural key (O(1)
-    membership for the absent-bound walk); ``scored``/``best`` belong to the
-    certifier — each entry is scored at most once, on the first certify pass
+    membership for the absent-bound walk) and holds PERMANENT static
+    assets: place/realize/statics survive every later round, only their
+    scoring is round-scoped. ``scored``/``best`` belong to the certifier —
+    each entry is scored at most once per round, on the first certify pass
     that touches it, and ``best`` is the running argmax under exactly the
-    ``score_candidates`` ``(-utility, name)`` order. Entries inserted after a
-    record's certification are audit-only: they are never scored, and
+    ``score_candidates`` ``(-utility, name)`` order. Entries inserted after
+    a record's certification are audit-only: they are never scored, and
     certification's strict dominance makes them unable to flip ``best``.
 
     ``walk_pos``/``walk_seen`` are the certifier's walk cursor into the
     space's bound-ordered member stream: positions before ``walk_pos`` held
     shapes present in this record when the walk passed them (production
     never removes entries, so the cursor only moves forward; a shrink
-    rewinds the cursor to 0 and clears the terminal flag), and ``walk_seen``
-    is the entry-count high-water that detects the shrink.
-    ``stream_terminal`` is the certified-terminal latch — the single
-    representation of "this record's walk is done" (set by the tier-A stop
-    or the bulk tail certificate, cleared only by the shrink rewind).
-    ``rejected`` holds the structural keys the frozen measurement table
-    dropped as resource-infeasible: they are neither entries nor absent,
-    and the walk must advance past them exactly once instead of
-    re-serving the same strongest-absent shape forever.
+    rewinds the cursor to 0 and drops the suspension certificates), and
+    ``walk_seen`` is the entry-count high-water that detects the shrink.
+
+    The dead-set bookkeeping of the pre-task design is gone. ``suspended``
+    holds the :class:`tasks.SkipCertificate` list the walk registered —
+    tier-B candidate skips and tier-A/bulk region stops — and certification
+    is the DERIVED condition ``L_r > max U_t`` over the record's open proof
+    tasks (see ``tasks.py``), never a latch. ``handled`` maps the
+    structural keys the current frozen table's resource verdict excludes to
+    their :class:`tasks.HandleInfo` (reason + table version); the entry
+    itself stays in ``entries`` (a permanent static asset priced q=0 under
+    the same table), so a later round retracting the verdict flips the
+    handled entry and re-judges the position — zero bookkeeping beyond the
+    flip. ``queries`` holds the record's open measurement-query targets
+    (:class:`tasks.MeasurementQueryTask`, empty until phase 2).
     """
 
     source: NonuniformParallelLayout
     delta: frozenset[int]
     surviving: tuple[int, ...]
     entries: dict = field(default_factory=dict)
-    rejected: set = field(default_factory=set)
+    handled: dict = field(default_factory=dict)
+    suspended: list = field(default_factory=list)
+    queries: list = field(default_factory=list)
     scored: dict = field(default_factory=dict)
     best: CandidateEvaluation | None = None
     walk_pos: int = 0
     walk_seen: int = 0
-    stream_terminal: bool = False
+    distance: int = 0
 
     @property
     def space(self) -> tuple[int, int, int]:
@@ -207,19 +218,55 @@ class RecordBuild:
         return (len(self.surviving), self.source.num_layers, self.source.total_num_microbatches)
 
 
-class CoverageBuild:
-    """Mutable compile state: lazy records, representatives, shared memo.
+class FeasibilityOverlay:
+    """The round-scoped feasibility layer over the permanent static assets.
 
-    ``infeasible`` carries the deterministic resource verdicts of the frozen
-    measurement table (identities whose measured transition hit OOM or an
-    illegal layout). Such a candidate is dropped at this single
-    materialization point, so the compile never serves something that cannot
-    run on the calibrated platform. An empty set (the uncalibrated default)
-    filters nothing.
+    The current frozen measurement table's deterministic resource verdicts —
+    the ``(template_id, descriptor)`` identities whose measured transition
+    hit OOM or an illegal layout. Statics are permanent (place/realize/
+    evaluate once, reuse across rounds); the overlay is what a ROUND adds
+    on top: under the current table an overlaid identity prices at q=0
+    (``MeasurementTable.q_hat_post`` serves 0.0 for its own infeasible
+    keys), so the argmax excludes it naturally and a retraction is a flip
+    of the handled stamp plus a re-judge of one position — zero
+    bookkeeping. An empty set (the uncalibrated default) filters nothing.
     """
 
     def __init__(self, infeasible: frozenset = frozenset()) -> None:
         self.infeasible = infeasible
+
+    def is_infeasible(self, static: StaticEval) -> bool:
+        """Whether the current frozen table's resource verdict excludes this identity."""
+
+        if not self.infeasible:
+            return False
+        key = (static.template_id, static.descriptor)
+        return key in self.infeasible
+
+    def with_verdicts(self, infeasible: frozenset) -> "FeasibilityOverlay":
+        """The next round's overlay: same layer semantics, new frozen table."""
+
+        return FeasibilityOverlay(infeasible)
+
+
+class CoverageBuild:
+    """Mutable compile state: lazy records, representatives, shared memo.
+
+    Materialization is split by lifetime: :meth:`place_and_realize` produces
+    the PERMANENT static assets (placement, realization, ``StaticEval`` —
+    memoized by ``_StaticsMemo``, which is provably table-independent), and
+    :class:`FeasibilityOverlay` is the round-scoped verdict layer the
+    current frozen measurement table contributes on top. An overlaid
+    identity stays in ``entries`` — scoring prices it at q=0 — and its
+    handled stamp (``tasks.HandleInfo``) carries the table version that
+    produced the verdict, so a later round can retract it by flipping the
+    stamp and re-judging one position.
+    """
+
+    def __init__(self, infeasible: frozenset = frozenset()) -> None:
+        self.overlay = FeasibilityOverlay(infeasible)
+        self.table_version = 0
+        self.publish_filter: set | None = None
         self.records: list[RecordBuild] = []
         self.covered_keys: set[RecoveryKey] = set()
         self.by_space: dict[tuple[int, int, int], list[RecordBuild]] = {}
@@ -249,7 +296,7 @@ class CoverageBuild:
             self._contexts[key] = context
         return context
 
-    def realize_and_static(
+    def place_and_realize(
         self,
         layout: NonuniformParallelLayout,
         skeleton: Skeleton,
@@ -259,7 +306,14 @@ class CoverageBuild:
         profile: RecoveryProfile,
         budget: ModelByteBudget,
     ) -> tuple[Skeleton, StaticEval]:
-        """Place, realize, and statically evaluate one candidate on one surviving set."""
+        """Place, realize, and statically evaluate one candidate on one surviving set.
+
+        The PERMANENT half of materialization: the placement context, the
+        realized skeleton and the ``StaticEval`` are table-independent
+        statics — the memo keys are structural (``_StaticsMemo``), so the
+        assets are reusable across rounds verbatim and only their scoring
+        is round-scoped.
+        """
 
         context = self.context_of(layout, surviving, topology)
         realized_placement = realize_candidate(context, skeleton)
@@ -304,14 +358,16 @@ class CoverageBuild:
     ) -> RecordEntry:
         """Materialize one candidate into a record (place, realize, statics — no scoring).
 
-        A ``None`` return is the frozen table's resource verdict (measured OOM
-        / illegal layout): the candidate is deterministically unrunnable and
-        is dropped, not scored. The caller MUST record the drop (the
-        certifier adds the structural key to ``RecordBuild.rejected``) —
-        otherwise a walk that parks at this shape would re-serve it forever.
+        The candidate ALWAYS lands in ``entries`` — a permanent static asset.
+        When the current round's overlay flags its identity infeasible (a
+        measured OOM / illegal layout), the entry stays but scores at q=0
+        under the same table (``MeasurementTable.q_hat_post``), so the
+        argmax excludes it naturally, and the verdict is stamped into
+        ``record.handled`` with the build's table version: a later round
+        retracting the verdict flips the stamp and re-judges the position.
         """
 
-        realized, static = self.realize_and_static(
+        realized, static = self.place_and_realize(
             record.source,
             skeleton,
             record.surviving,
@@ -319,27 +375,28 @@ class CoverageBuild:
             profile=profile,
             budget=budget,
         )
-        if self.infeasible and self._is_infeasible(static):
-            # A measured OOM or illegal layout is a deterministic verdict
-            # about this identity, not a scoring signal: drop the candidate.
-            return None
         self.insert_entry(record, skeleton, realized, static)
+        if self.overlay.is_infeasible(static):
+            record.handled[structural_key(skeleton)] = HandleInfo(
+                HandleReason.MEASURED_INFEASIBLE, self.table_version
+            )
         return record.entries[structural_key(skeleton)]
 
     def is_infeasible(self, static: StaticEval) -> bool:
-        """Whether the frozen table's resource verdict excludes this identity."""
+        """Whether the current frozen table's resource verdict excludes this identity."""
 
-        return self.infeasible and self._is_infeasible(static)
-
-    def _is_infeasible(self, static: StaticEval) -> bool:
-        key = (static.template_id, static.descriptor)
-        return key in self.infeasible
+        return self.overlay.is_infeasible(static)
 
     def freeze(self) -> tuple[Realization, ...]:
-        """Freeze every record with its certified argmax, in discovery order."""
+        """Freeze every record with its certified argmax, in discovery order.
+
+        A round's publication filter (``publish_filter``) restricts the
+        frozen view to the records reachable under the current winners; the
+        other records keep their certified assets in the session.
+        """
 
         realizations = []
-        for record in self.records:
+        for record in self.publish_view():
             if record.best is None:
                 # Gate guarantee (RETIRE or a non-empty dims-ok shape space)
                 # plus certification implies a non-empty best; None here is a
@@ -354,6 +411,13 @@ class CoverageBuild:
                 )
             )
         return tuple(realizations)
+
+    def publish_view(self) -> list:
+        """The records publication reads: the publish filter's subset, or all."""
+
+        if self.publish_filter is None:
+            return self.records
+        return [record for record in self.records if id(record) in self.publish_filter]
 
 
 def _record_gate(
@@ -443,20 +507,28 @@ def expand_chain(
     depth: int,
     model_dims: Mapping[str, int] | None,
     certifier,
-) -> None:
+    chain: dict | None = None,
+    on_commit=None,
+) -> dict:
     """Certify the source layer and expand the argmax chain to the depth bound.
 
-    Mutates ``build`` in place and returns nothing. The chain rule: a record's
-    only expanded child is its CERTIFIED argmax's landing layout, so one child
-    per feasible delta instead of every candidate's. The seed loop certifies
-    every distance-0 record first (they were created before the ΔQ
-    calibration, so they cannot be certified at creation); the BFS certifies
-    each record at its creation point. Data-lost deltas contribute no record
-    and no child from distance 1 on: the engine aborts them (COVERAGE_GAP)
-    before any lookup, so their children are unreachable by construction.
-    ``source_layout`` is passed explicitly (the build does not store it): it
-    seeds ``visited`` and the shape filter is derived from its rank count
-    exactly as the source pass derived its own.
+    Mutates ``build`` in place and returns the live chain state
+    ``{"frontier": [(layout, distance)], "visited": set, "landings": [...]}`` — a fresh caller
+    passes ``None`` (the seed loop runs) and a resumed session passes the
+    restored container (the seed loop is skipped: its records came back
+    certified in the snapshot, and certification is idempotent for anything
+    a kill cost). The chain rule: a record's only expanded child is its
+    CERTIFIED argmax's landing layout, so one child per feasible delta
+    instead of every candidate's. The seed loop certifies every distance-0
+    record first (they were created before the ΔQ calibration, so they
+    cannot be certified at creation); the BFS certifies each record at its
+    creation point. Data-lost deltas contribute no record and no child from
+    distance 1 on: the engine aborts them (COVERAGE_GAP) before any lookup,
+    so their children are unreachable by construction. ``source_layout`` is
+    passed explicitly (the build does not store it): it seeds ``visited``
+    and the shape filter is derived from its rank count exactly as the
+    source pass derived its own. ``on_commit(chain)`` fires after each
+    record's certification so a session can checkpoint between chain steps.
     """
 
     allowed = (
@@ -464,26 +536,35 @@ def expand_chain(
         if model_dims is not None
         else None
     )
-    landings: list[NonuniformParallelLayout] = []
-    if depth <= 1:
-        # The source layer is the leaf layer; nothing to expand, but every
-        # record still needs its certified argmax for the decision store.
+    if chain is None:
+        chain = {"frontier": deque(), "visited": set(), "landings": []}
+        if depth <= 1:
+            # The source layer is the leaf layer; nothing to expand, but every
+            # record still needs its certified argmax for the decision store.
+            for record in build.records:
+                certifier.certify(record)
+                if on_commit is not None:
+                    on_commit(certifier, chain)
+            return chain
+        # Seed: at entry the build holds only the source layer, so its records
+        # are exactly the distance-0 set, in discovery order.
+        chain["visited"].add(source_layout)
         for record in build.records:
             certifier.certify(record)
-        return
-    visited: set[NonuniformParallelLayout] = {source_layout}
-    frontier: deque[tuple[NonuniformParallelLayout, int]] = deque()
-    # Seed: at entry the build holds only the source layer, so its records
-    # are exactly the distance-0 set, in discovery order.
-    for record in build.records:
-        certifier.certify(record)
-        child = record.best.skeleton.layout
-        landings.append(child)
-        if child not in visited:
-            visited.add(child)
-            frontier.append((child, 1))
-    while frontier:
-        layout, distance = frontier.popleft()
+            child = record.best.skeleton.layout
+            chain["landings"].append(child)
+            if child not in chain["visited"]:
+                chain["visited"].add(child)
+                chain["frontier"].append((child, 1))
+        # One commit for the whole seed layer: its records and landings are
+        # atomic in the snapshot, so a restore never sees a half-seeded
+        # source layer.
+        if on_commit is not None:
+            on_commit(certifier, chain)
+    else:
+        chain["frontier"] = deque(chain["frontier"])
+    while chain["frontier"]:
+        layout, distance = chain["frontier"].popleft()
         expand_children = distance + 1 < depth
         for delta in enumerate_faults(layout.active_ranks, cardinality=cardinality):
             if not migration_is_feasible(layout, delta):
@@ -506,21 +587,25 @@ def expand_chain(
             )
             if record is None:
                 continue  # the exhaustive compile's empty-candidate skip
+            record.distance = distance
             certifier.certify(record)
             if expand_children:
                 child = record.best.skeleton.layout
-                landings.append(child)
-                if child not in visited:
-                    visited.add(child)
-                    frontier.append((child, distance + 1))
+                chain["landings"].append(child)
+                if child not in chain["visited"]:
+                    chain["visited"].add(child)
+                    chain["frontier"].append((child, distance + 1))
+            if on_commit is not None:
+                on_commit(certifier, chain)
     _assert_chain_closed(
         build,
-        landings,
+        chain["landings"],
         source_layout=source_layout,
         cardinality=cardinality,
         allowed=allowed,
         model_dims=model_dims,
     )
+    return chain
 
 
 def _assert_chain_closed(
@@ -604,13 +689,13 @@ def _process_delta(
         # Representative prefix: canonical candidate order (RETIRE last),
         # feasibility-agnostic, global cap across deltas.
         for skeleton in _candidate_order(layout, delta, allowed, retire, retire_ok):
-            realized, static = build.realize_and_static(
+            realized, static = build.place_and_realize(
                 layout, skeleton, surviving, topology=topology, profile=profile, budget=budget
             )
             if build.is_infeasible(static):
-                # The same deterministic resource verdict that drops the
-                # candidate at materialization: a representative must be a
-                # candidate, and an infeasible one is not.
+                # The same deterministic resource verdict the overlay stamps
+                # at materialization: a representative must be a candidate,
+                # and an infeasible one is not.
                 continue
             build.representatives.append(Representative(realized, static))
             if record is not None:

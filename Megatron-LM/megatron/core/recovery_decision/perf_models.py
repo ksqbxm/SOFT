@@ -381,15 +381,26 @@ def r_hat(
     *,
     link: LinkClass = LinkClass.INTRA_NODE,
 ) -> float:
-    """Estimate recovery time: bytes/BW plus communicator, restart, and warmup.
+    """Estimate recovery time: max(transfer + fixed parts, proven floor).
 
-    The calibrated platform floor ``recovery_time_lb`` (a MEASURED minimum
-    of the fixed recovery parts) applies here too: the additive heuristic
-    can sit below what the executor was measured to never beat, and the
-    bound side (``bounds.credit_factor_ub``) composes ``r >= r_const +
-    bytes_lb/beta_ub`` against THIS estimate — scoring below the floor
-    would break that composition from below. The floor is transfer-free,
-    so it composes with (never replaces) the bytes term.
+    The estimate is the MAX of two faces — the additive heuristic
+    ``migration_bytes / bw_eff + F`` (``F`` = communicator + restart +
+    warmup) and the calibrated platform floor ``recovery_time_lb`` (a
+    MEASURED minimum of the fixed recovery parts). The bound side
+    (``bounds.recovery_floor_lb``) mirrors this composition exactly —
+    ``max(F + bytes_lb/beta_ub, r_const)`` — and each of its terms is
+    dominated term-by-term by this estimate's, so the certify floor never
+    exceeds the recovery time scored here. An ADDITIVE composition of the
+    two faces (``r_const + transfer``) would exceed the max when the
+    proven floor dominates and is inadmissible on the bound side; symmetric
+    caution applies here: scoring must serve the max, never the sum.
+
+    The floor is fixed-parts-plus-transfer in its additive face: the
+    measured ``recovery_time_lb`` minimum covers the destroy-rebuild/group-
+    rebuild/state-transfer/recovery-step/cleanup sequence, so its additive
+    face rides on ``F`` (the same constants the score adds), never on top
+    of ``r_const`` — a transfer-inclusive ``r_const`` would double-count
+    the bytes term.
     """
 
     migration_bytes = estimate_migration_bytes(chi, target, budget)

@@ -9,9 +9,8 @@ value, everything else falls back to the analytical estimate. The observed
 value is served EXACTLY — never recomposed from the current run's analytical
 estimate plus a stored difference — because the analytical model is
 re-profiled by every run: a recomposition would let the served "measurement"
-drift with each re-profile and exceed the bound-side ceiling over the
-recorded throughputs. This module is the frozen side of that contract — the
-table an independent calibration job produces and formal training reads,
+drift with each re-profile. This module is the frozen side of that contract —
+the table an independent calibration job produces and formal training reads,
 never a live probe.
 
 Units are uniform: every throughput is EFFECTIVE TRAINING SAMPLES PER SECOND.
@@ -187,8 +186,7 @@ class MeasurementTable:
 
         The hit serves the MEASURED value exactly. Recomposing it from the
         caller's analytical estimate and a stored difference would make the
-        served "measurement" move with every run's re-profiled primitives —
-        and exceed the bound-side ceiling over the recorded throughputs.
+        served "measurement" move with every run's re-profiled primitives.
         """
 
         if self.is_infeasible(template_id, placement):

@@ -43,28 +43,44 @@ correctness. Components:
   ``M``, replicated by ``microbatch_split`` and pinned bit-for-bit against
   ``materialize``), so the bottleneck lower bound
   ``max_r(m_r * T_r^lb)`` is tight up to the stage-time floor.
-* ``q_post`` hits the measurement table exactly: an exact-match key serves
-  the MEASURED throughput itself, so ``q_post_ub = max(roofline, max
-  sample.measured_throughput)`` — the measured ceiling dominates every
-  exact-match entry by construction and every unmeasured entry by the
-  roofline. This is what makes a MEASURED score safe to prune against: a
-  real measurement can exceed the analytical roofline (the model is
-  low-fidelity, not an upper bound on the hardware), so the ceiling must
-  cover every measured value or the pruning would drop the true optimum.
-  Measurements enter the bound only in this raise-only direction; under
-  zero coverage the ceiling is 0 and the bound is roofline-only —
-  measurement gaps degrade to drain cost, never to unsoundness.
-* ``r >= r_const`` where ``r_const`` is the PROVEN recovery-time floor
-  (``RecoveryProfile.recovery_time_lb``), 0.0 until a calibration on the
-  target platform measures destroy-rebuild, group rebuild, state transfer,
-  the recovery step and background cleanup — TRANSFER-FREE: tier-B adds
-  the transfer term (``bytes_lb / beta_ub``) itself, so a transfer-
-  inclusive total would double-count it. The scoring side's own
-  ``communicator``/``restart``/``warmup`` estimates are deliberately NOT
-  used here: they are the best available estimates, not proven bounds, and
-  a bound above the truth would prune the optimum. utility
-  ``q_post * E[(C-r)^+]`` is increasing in ``q_post`` and decreasing in
-  ``r``, so the relaxations compose.
+* ``q_post_ub`` is MEASUREMENT-FREE: the bound is the roofline floor
+  alone. A real measurement can exceed the analytical roofline (the model
+  is low-fidelity, not an upper bound on the hardware), so the former
+  raise-only measured ceiling was removed — a measured candidate the
+  search never materialized is kept sound by the template-directed
+  measurement queries (``query.py`` / ``tasks.MeasurementQueryTask``)
+  instead: every measured identity a record's space could realize is
+  either materialized (its exact score competes) or covered by an open
+  query task whose U^E bound dominates what the measurement could serve.
+  Measurement gaps degrade to drain cost, never to unsoundness.
+* The recovery-time floor on the certify path is
+  :func:`recovery_floor_lb` — ``max(F + bytes_lb / beta_ub, r_const)``
+  with ``F`` the measured fixed recovery constant
+  (``communicator + restart + warmup``, the scoring estimate's own
+  additive terms) and ``r_const`` the PROVEN recovery-time floor
+  (``RecoveryProfile.recovery_time_lb``, 0.0 until a calibration on the
+  target platform measures destroy-rebuild, group rebuild, state
+  transfer, the recovery step and background cleanup). The ``max``
+  composition mirrors the scoring side exactly: ``r_hat =
+  max(migration_bytes / bw_eff + F, recovery_time_lb)`` (``perf_models.r_hat``),
+  and every term of the bound is dominated term-by-term — ``bytes_lb <=
+  migration_bytes`` (transportation floor), ``beta_ub >= bw_eff``
+  (drop-the-term when the bandwidth table is partial), and ``r_const <=
+  recovery_time_lb <= r_hat`` — so the floor never exceeds the scored
+  recovery time of any realization. The old additive form
+  ``r_const + bytes_lb / beta_ub`` is NOT admissible when the proven
+  floor dominates: with ``F = 0``, a positive transfer term and
+  ``recovery_time_lb = 10`` the scoring side serves ``10`` while the
+  additive form certifies against ``11`` — pruning the true optimum.
+  TRANSFER-FREE in the other direction: ``r_const`` itself is a
+  fixed-parts floor; the transfer term rides on ``F`` (the scoring
+  estimate's own additive face), never on top of ``r_const``, so a
+  transfer-inclusive ``r_const`` would double-count the bytes.
+  ``communicator``/``restart``/``warmup`` are MEASURED calibration
+  values on the same probe that prices the score — same source, same
+  object, so the additive half composes — and utility ``q_post *
+  E[(C-r)^+]`` is increasing in ``q_post`` and decreasing in ``r``, so
+  the relaxations compose.
   The priced ``r`` is the EQUIVALENT TRAINING INTERRUPTION
   ``[R_wall - G_rec/Q_post]+`` (``portfolio.utility``): for candidates
   whose pause produces progress (a fully-unchanged replica recovers as
@@ -163,6 +179,31 @@ def beta_ub(profile: RecoveryProfile) -> float:
     return max(bandwidths)
 
 
+def recovery_floor_lb(tables: BoundsTables, bytes_lb_value: float) -> float:
+    """The tier-B certify recovery-time floor: ``max(F + bytes_lb/β_ub, r_const)``.
+
+    The bound-side mirror of the scoring side's own ``r_hat`` composition
+    (``perf_models.r_hat``): ``max(migration_bytes/bw_eff + F,
+    recovery_time_lb)`` with the SAME fixed constant ``F``
+    (``tables.fixed_recovery_const`` = communicator + restart + warmup, one
+    calibration source). Every term is dominated from below — ``bytes_lb <=
+    migration_bytes`` (the transportation floor), ``beta_ub >= bw_eff`` (a
+    partial bandwidth table drops the term through ``β_ub = inf``, and
+    ``x / inf == 0.0`` exactly), ``r_const <= recovery_time_lb`` — so the
+    max never exceeds the scored recovery time of any realization, which is
+    what the strict SC2 skip needs. The old additive form
+    ``r_const + bytes_lb/β_ub`` certifies against ``r_const + transfer``
+    even when the scored floor is ``recovery_time_lb`` alone — inadmissible
+    whenever the proven floor dominates the additive estimate. Under zero
+    coverage (``F = r_const = 0.0``) the value is the bare transfer term,
+    bit-identical to the old form. One return expression, pinned by the
+    F5 AST lint: max(Add(F, Div(bytes, β)), r_const).
+    """
+
+    # β_ub = inf → ``x / inf == 0.0`` exactly: the term drops, bit-for-bit.
+    return max(tables.fixed_recovery_const + bytes_lb_value / tables.beta_ub, tables.r_const)
+
+
 @dataclass(frozen=True)
 class BoundsTables:
     """Per-compile bound inputs: per-TP stage-time floors and fixed terms.
@@ -172,13 +213,16 @@ class BoundsTables:
     Weibull parameters ride along so the credit-corrected erl factor (see
     :func:`credit_factor_ub`) can be evaluated at arbitrary ``r``; ``erl_lb``
     stays as the plain floor factor ``erl(r_const)`` for diagnostics.
+    ``fixed_recovery_const`` is the measured fixed-recovery constant ``F``
+    (communicator + restart + warmup) the tier-B certify floor composes its
+    transfer term on — see :func:`recovery_floor_lb`.
     """
 
     stage_unit_lb: dict[int, float]
-    measured_q_ceiling: float
     erl_lb: float
     r_const: float
     beta_ub: float
+    fixed_recovery_const: float = 0.0
     micro_batch_size: int = 1
     weibull_k: float = 1.0
     weibull_eta: float = 3600.0
@@ -262,25 +306,25 @@ class BoundsTables:
             if covered:
                 unit = min(covered.get(link, compute_table + collective) for link in links)
             stage_unit_lb[tp_size] = unit
-        measured_q_ceiling = max(
-            (
-                sample.measured_throughput
-                for sample in measurement.samples
-                if sample.measured_throughput > 0.0
-            ),
-            default=0.0,
-        )
         # The bound-side recovery-time floor is the PROVEN one, not the
         # scoring estimate: a bound must never exceed the real equivalent
         # interruption, and the probe-derived heuristics are not proven.
         # Uncalibrated it is 0.0 — loose, hence slower, never unsound.
         r_const = float(profile.recovery_time_lb)
+        # The scoring estimate's own additive fixed terms, measured by the
+        # same calibration: ``recovery_floor_lb`` reuses them so the certify
+        # floor mirrors ``r_hat``'s max composition term for term.
+        fixed_recovery_const = (
+            float(profile.communicator_seconds)
+            + float(profile.restart_seconds)
+            + float(profile.warmup_seconds)
+        )
         return cls(
             stage_unit_lb=stage_unit_lb,
-            measured_q_ceiling=measured_q_ceiling,
             erl_lb=expected_residual_life(r_const, fault_model),
             r_const=r_const,
             beta_ub=beta_ub(profile),
+            fixed_recovery_const=fixed_recovery_const,
             micro_batch_size=micro_batch_size,
             weibull_k=fault_model.k,
             weibull_eta=fault_model.eta,
@@ -305,9 +349,9 @@ def q_post_ub(shape: Shape, total_microbatches: int, tables: BoundsTables) -> fl
     In effective training SAMPLES per second, like every throughput in the
     package: the stage-time floor gives MICROBATCH SLOTS per second
     (``M / bottleneck``), so the roofline term scales it by the samples a
-    microbatch carries to reach a comparable unit. ``measured_q_ceiling`` is
-    the raise-only measured term, so a measured realization — whose exact
-    throughput can exceed the roofline model — is still bounded.
+    microbatch carries to reach a comparable unit. The bound reads nothing
+    from the measurement table — a measured throughput above this roofline
+    is exactly what the directed measurement queries exist to surface.
     """
 
     unit = tables.stage_unit_lb
@@ -318,8 +362,7 @@ def q_post_ub(shape: Shape, total_microbatches: int, tables: BoundsTables) -> fl
     )
     if not math.isfinite(bottleneck_lb) or bottleneck_lb <= 0.0:
         return math.inf
-    roofline = total_microbatches * tables.micro_batch_size / bottleneck_lb
-    return max(roofline, tables.measured_q_ceiling)
+    return total_microbatches * tables.micro_batch_size / bottleneck_lb
 
 
 def credit_factor_ub(
@@ -384,6 +427,16 @@ def erl_factor_grid(
     same floats, in every process. Memoized per (tables identity, space):
     each point prices one erl evaluation, and the eager scan reads the
     grid once per shape.
+
+    DELIBERATE ASYMMETRY (do not "fix"): the grid — the tier-A and stream
+    bound — evaluates the factor at the plain proven floor ``r_const``,
+    while the per-record tier-B certify bound (``search.absent_bound_ub``)
+    re-evaluates at the tighter :func:`recovery_floor_lb` combination.
+    Both are admissible (``r_const`` is the looser floor); pinning the
+    grid to ``r_const`` keeps the kernel's emitted stream, its golden
+    tables and every bound-order contract stable across calibrations.
+    Tightening this grid to the tier-B floor would re-order the stream and
+    break the golden surfaces for no certification gain.
     """
 
     import math as _math
@@ -461,5 +514,6 @@ __all__ = [
     "erl_factor_grid",
     "microbatch_split",
     "q_post_ub",
+    "recovery_floor_lb",
     "utility_ub",
 ]

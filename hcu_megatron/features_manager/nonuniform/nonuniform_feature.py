@@ -203,6 +203,17 @@ class NonuniformParallelFeature(AbstractFeature):
             ),
         )
         group.add_argument(
+            '--recovery-session-store',
+            dest='recovery_session_store',
+            type=str,
+            default=None,
+            help=(
+                'Session directory for the planner compile: checkpoints the search so a '
+                'killed compile resumes from its last committed step instead of restarting. '
+                'Opt-in; without it the compile runs the identical in-memory path.'
+            ),
+        )
+        group.add_argument(
             '--recovery-software-stack',
             dest='recovery_software_stack',
             type=str,

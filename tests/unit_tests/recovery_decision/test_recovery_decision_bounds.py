@@ -15,8 +15,8 @@ realizations stress it), a profile with non-zero INTRA_NODE p2p (the floor
 must not assume intra-node p2p is zero), a profile with positive
 communicator/restart/warmup (non-zero ``r_lb``), the default profile whose
 ``tp=1`` collective is zero (the division-free psi guard), and a non-empty
-DeltaQ store whose telescoped measured ceiling must dominate its exact-match
-entry (``q_post == measured`` exactly there). Two Tier-1 rows pin the
+DeltaQ store whose exact-match entry prices ``q_post == measured`` exactly
+there. Two Tier-1 rows pin the
 roofline floor: a populated GEMM-floor table whose probes cover only a
 SUBSET of the TP sizes — ``stage_unit_lb`` is built for every tp up to
 ``num_ranks``, so unprobed sizes necessarily extrapolate through
@@ -172,8 +172,10 @@ def test_ub_dominates_every_realized_utility(
 
     if with_residual:
         # Fix one exact-match sample (its q_post telescopes to the measured
-        # value exactly), then require the bound's measured ceiling to cover
-        # it.
+        # value exactly): the bound is measurement-free, so the exact-match
+        # score sits ABOVE the roofline bound by construction — the
+        # dominance under test is over the analytical realizations, and the
+        # measured candidate's own coverage is the directed queries' job.
         seed_static, _ = next(
             _iter_rows(source, faults[0], topology, profile, budget, DeltaQStore())
         )
@@ -199,13 +201,38 @@ def test_ub_dominates_every_realized_utility(
         surviving = tuple(rank for rank in source.active_ranks if rank not in fault)
         space = shapes(len(surviving), source.num_layers, min(len(surviving), total_microbatches))
         for shape, (_, value) in zip(
-            space, _iter_rows(source, fault, topology, profile, budget, store)
+            space, _iter_rows(source, fault, topology, profile, budget, DeltaQStore())
         ):
             bound = utility_ub(shape, total_microbatches, tables)
             assert bound > 0.0
             assert value <= bound, (shape, value, bound)
             checked += 1
     assert checked > 0
+    if with_residual:
+        # The measurement-free bound dominates the ANALYTICAL face only. The
+        # measured-above-roofline candidate is covered by the directed
+        # query's U^E bound instead: q_k * erl(max(0, R_under - G_under/q_k))
+        # with the recovery-floor combination — assert it dominates the
+        # measured candidate's utility for the seeded identity's shape.
+        from megatron.core.recovery_decision.bounds import recovery_floor_lb
+        from megatron.core.recovery_decision.fault_cycle import expected_residual_life
+        from megatron.core.recovery_decision.shape_rank import shape_of_template
+
+        seed_static, _ = next(
+            _iter_rows(source, faults[0], topology, profile, budget, store)
+        )
+        measured_shape, _mbs = shape_of_template(seed_static.template_id)
+        record_bytes_lb = 0.0  # no surviving-source constraint in this pure-shape check
+        r_under = recovery_floor_lb(tables, record_bytes_lb)
+        g_under = float(total_microbatches * tables.micro_batch_size)
+        q_k = seed_static.q_low + 500.0
+        u_e = q_k * expected_residual_life(
+            max(0.0, r_under - g_under / q_k), FAULT_MODEL
+        )
+        from megatron.core.recovery_decision.portfolio import utility as apply_utility
+
+        seeded = apply_utility(seed_static, measurement=store, fault_model=FAULT_MODEL)[0]
+        assert seeded <= u_e, (seeded, u_e)
 
 
 def test_partial_p2p_map_keeps_the_bound_admissible():
@@ -287,12 +314,11 @@ def test_populated_gemm_floor_stays_admissible_at_unprobed_tp_sizes(floor_multip
 def test_zero_measurement_bound_is_total_and_roofline_only():
     # C6(a): a zero-measurement profile (synthetic tables, no Tier-1 entries,
     # empty residual store) still bounds every dims-ok shape — never raises —
-    # and the measured ceiling is exactly 0, so the bound is roofline-only.
+    # and the bound is roofline-only (the tables carry no measured term).
     profile = PrimitiveProfile.synthetic_default((1, 2, 3, 4))
     tables = BoundsTables.build(
         profile=profile, measurement=DeltaQStore(), fault_model=FAULT_MODEL, num_ranks=4
     )
-    assert tables.measured_q_ceiling == 0.0
     for shape in shapes(4, 4, 4):
         bound = utility_ub(shape, 4, tables)
         assert bound > 0.0
@@ -331,7 +357,6 @@ def test_credit_factor_ub_dominates_the_model_utility():
     mttf = model.mean_time_to_failure()
     tables = BoundsTables(
         stage_unit_lb={1: 1.0},
-        measured_q_ceiling=0.0,
         erl_lb=expected_residual_life(0.0, model),
         r_const=0.0,
         beta_ub=1.0,
@@ -367,7 +392,6 @@ def test_credit_factor_ub_falls_back_to_mttf_outside_the_certified_regime():
     mttf = model.mean_time_to_failure()
     tables = BoundsTables(
         stage_unit_lb={1: 1.0},
-        measured_q_ceiling=0.0,
         erl_lb=model.mean_time_to_failure(),
         r_const=0.0,
         beta_ub=1.0,

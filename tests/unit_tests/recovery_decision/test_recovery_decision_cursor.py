@@ -23,10 +23,16 @@ from ``shapes()`` + ``utility_ub``):
 
 import random
 
+from recovery_decision_test_shims import DeltaQStore
+from recovery_decision_test_utils import (
+    layout_three_replicas,
+    layout_two_replicas_tp2_small,
+    single_node_topology,
+)
+
 from megatron.core.recovery_decision.bounds import utility_ub
 from megatron.core.recovery_decision.coverage import process_source_layer
 from megatron.core.recovery_decision.fault_cycle import FaultModel
-from recovery_decision_test_shims import DeltaQStore
 from megatron.core.recovery_decision.perf_models import ModelByteBudget
 from megatron.core.recovery_decision.portfolio import structural_key
 from megatron.core.recovery_decision.primitive_profiler import PrimitiveProfile
@@ -34,11 +40,6 @@ from megatron.core.recovery_decision.search import Certifier
 from megatron.core.recovery_decision.shape_rank import shape_count
 from megatron.core.recovery_decision.shape_space import shape_dims_ok, shapes
 from megatron.core.recovery_decision.skeleton_library import reconfigure_skeleton
-from recovery_decision_test_utils import (
-    layout_three_replicas,
-    layout_two_replicas_tp2_small,
-    single_node_topology,
-)
 
 _PROFILE = PrimitiveProfile.synthetic_default((1, 2))
 _BUDGET = ModelByteBudget(1024, num_layers=2)
@@ -124,7 +125,7 @@ def _assert_matches_naive(certifier, record):
     # implementation's check order.
     space = certifier.space_of(record)
     shrunk = len(record.entries) < record.walk_seen
-    if not shrunk and record.stream_terminal:
+    if not shrunk and certifier.is_walk_terminal(record):
         assert certifier.strongest_absent(record) is None
         return None
     got = certifier.strongest_absent(record)
@@ -187,7 +188,7 @@ def test_cursor_equals_naive_replay_under_randomized_sequences():
                 # then delete and re-walk. Certified records are skipped:
                 # their deletion pattern is pinned by the dedicated
                 # shrink test below.
-                if not record.stream_terminal:
+                if not certifier.is_walk_terminal(record):
                     _assert_matches_naive(certifier, record)
                     key = rng.choice(sorted(record.entries))
                     del record.entries[key]
@@ -227,8 +228,9 @@ def test_replay_steps_grow_linearly_on_a_deep_space(monkeypatch):
     # count*(count+1)/2 membership tests; the L=16 space makes the
     # quadratic/quadratic-free contrast unambiguous. (The member bounds are
     # the kernel's own — there is no Python bound seam left to pin.)
-    import megatron.core.recovery_decision.search as search_module
     from test_recovery_decision_bitexact import layout_two_small_l16
+
+    import megatron.core.recovery_decision.search as search_module
 
     monkeypatch.setattr(
         search_module,

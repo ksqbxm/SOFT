@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any, Collection, Mapping
 
 from megatron.core.nonuniform_parallel_layout import NonuniformParallelLayout
+from megatron.core.nonuniform_parallel_recovery_policy import RecoveryAction, RecoveryDecision
 from megatron.core.recovery_decision.engine import OnlineRecoveryEngine
 from megatron.core.recovery_decision.measurement import (
     MeasurementOutcome,
@@ -59,10 +60,6 @@ from megatron.core.recovery_decision.measurement import (
 )
 from megatron.core.recovery_decision.physical_topology import PhysicalTopology
 from megatron.core.recovery_decision.portfolio import CandidateEvaluation, structural_key
-from megatron.core.nonuniform_parallel_recovery_policy import (
-    RecoveryAction,
-    RecoveryDecision,
-)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -398,10 +395,7 @@ class MeasurementRecord:
         )
 
     def to_document(self) -> dict[str, Any]:
-        from megatron.core.recovery_decision.measurement import (
-            _placement_json,
-            _template_id_json,
-        )
+        from megatron.core.recovery_decision.measurement import _placement_json, _template_id_json
 
         return {
             "item_label": self.item_label,

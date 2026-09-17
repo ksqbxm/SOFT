@@ -117,7 +117,6 @@ class QuotientStream:
             total_microbatches,
             sizes,
             unit,
-            tables.measured_q_ceiling,
             list(grid_q),
             list(grid_f),
             float(tables.micro_batch_size),

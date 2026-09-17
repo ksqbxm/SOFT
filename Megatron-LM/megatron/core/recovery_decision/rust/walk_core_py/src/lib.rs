@@ -22,7 +22,7 @@ struct PyStream {
 #[pymethods]
 impl PyStream {
     #[new]
-    #[pyo3(signature = (num_ranks, num_layers, total_microbatches, allowed, unit, ceiling, erl_q, erl_f, micro_batch_size=1.0))]
+    #[pyo3(signature = (num_ranks, num_layers, total_microbatches, allowed, unit, erl_q, erl_f, micro_batch_size=1.0))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         num_ranks: usize,
@@ -30,7 +30,6 @@ impl PyStream {
         total_microbatches: usize,
         allowed: Option<Vec<usize>>,
         unit: Vec<f64>,
-        ceiling: f64,
         erl_q: Vec<f64>,
         erl_f: Vec<f64>,
         micro_batch_size: f64,
@@ -41,7 +40,7 @@ impl PyStream {
             ));
         }
         let sizes = allowed.unwrap_or_else(|| (1..=num_ranks).collect());
-        let tables = Tables { unit, ceiling, erl_q, erl_f, micro_batch_size };
+        let tables = Tables { unit, erl_q, erl_f, micro_batch_size };
         let inner = Stream::new(num_ranks, num_layers, total_microbatches, &sizes, tables);
         Ok(PyStream { inner })
     }

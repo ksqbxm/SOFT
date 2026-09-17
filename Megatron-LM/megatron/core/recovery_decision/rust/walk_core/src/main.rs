@@ -80,7 +80,6 @@ fn main() {
         let (erl_q, erl_f) = factor_grid(&document);
         let tables = Tables {
             unit,
-            ceiling: document.get_f64("ceiling"),
             erl_q,
             erl_f,
             micro_batch_size: document.get_f64_opt("micro_batch_size").unwrap_or(1.0),
@@ -150,10 +149,9 @@ fn main() {
         .into_iter()
         .map(|v| v.as_f64())
         .collect();
-    let ceiling = document.get_f64("ceiling");
     let (erl_q, erl_f) = factor_grid(&document);
     let micro_batch_size = document.get_f64_opt("micro_batch_size").unwrap_or(1.0);
-    let tables = Tables { unit, ceiling, erl_q, erl_f, micro_batch_size };
+    let tables = Tables { unit, erl_q, erl_f, micro_batch_size };
     let mut stream = Stream::new(num_ranks, num_layers, microbatches, &sizes, tables.clone());
     let stop = if theta.is_finite() { Some(theta) } else { None };
     // `threads` is accepted and inert: the intra-class parallel closure was
