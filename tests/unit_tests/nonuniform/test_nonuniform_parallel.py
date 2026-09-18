@@ -50,12 +50,6 @@ def _write_layout(tmp_path: Path, contents: str) -> str:
     return str(path)
 
 
-def _write_elastic(tmp_path: Path, contents: str) -> str:
-    path = tmp_path / "nonuniform_parallel_elastic.yaml"
-    path.write_text(contents, encoding="utf-8")
-    return str(path)
-
-
 def _layout_v2_yaml() -> str:
     return """
 version: 2
@@ -610,7 +604,7 @@ class TestNonuniformParallelLayout:
             }
         )
         runtime = _build_runtime_for_layout(layout, rank=1)
-        args = SimpleNamespace(nonuniform_parallel_prototype_elastic=None)
+        args = SimpleNamespace()
         config = SimpleNamespace(pipeline_model_parallel_layout=None, mtp_num_layers=None)
 
         monkeypatch.setattr(pretrain_gpt_nu, "get_args", lambda: args)
@@ -618,9 +612,6 @@ class TestNonuniformParallelLayout:
         monkeypatch.setattr(pretrain_gpt_nu, "get_active_nonuniform_parallel_runtime", lambda: runtime)
 
         assert pretrain_gpt_nu.is_dataset_built_on_rank() is False
-
-        args.nonuniform_parallel_prototype_elastic = object()
-        assert pretrain_gpt_nu.is_dataset_built_on_rank() is True
 
     def test_gpt_get_batch_does_not_advance_non_leader(self, monkeypatch):
         import pretrain_gpt_nu
@@ -2087,71 +2078,6 @@ class TestNonuniformParallelLayoutValidateArgs:
         assert args.nonuniform_parallel_layout is not None
         assert args.nonuniform_parallel_layout_path == args.tp_layout
 
-    def test_prototype_elastic_derives_uniform_layout_from_homogeneous_args(
-        self, monkeypatch, tmp_path
-    ):
-        args = _make_minimal_args(monkeypatch)
-        args.world_size = 8
-        args.rank = 4
-        args.tensor_model_parallel_size = 2
-        args.pipeline_model_parallel_size = 2
-        args.context_parallel_size = 1
-        args.global_batch_size = 16
-        args.nonuniform_parallel_layout_path = None
-        args.nonuniform_parallel_prototype_elastic_config = _write_elastic(
-            tmp_path,
-            """
-faults:
-  - iteration: 1
-    kill_ranks: [4]
-""",
-        )
-
-        validate_args(args)
-
-        layout = args.nonuniform_parallel_layout
-        assert layout is not None
-        assert layout.is_uniform
-        assert not args.is_nonuniform_parallel_layout
-        assert args.data_parallel_size == 2
-        assert args.tensor_model_parallel_size == 2
-        assert args.pipeline_model_parallel_size == 2
-        assert args.nonuniform_parallel_layout_path is None
-        assert layout.stage_pipeline_ranks(0) == ((0, 1), (4, 5))
-        assert layout.stage_pipeline_ranks(1) == ((2, 3), (6, 7))
-        assert layout.total_num_microbatches == 8
-        assert args.nonuniform_parallel_microbatch_plan == ReplicaMicrobatchPlan(
-            local_num_microbatches=4,
-            local_num_samples=8,
-            global_num_samples=16,
-            global_sample_offset=0,
-        )
-        assert args.nonuniform_parallel_prototype_elastic.faults[0].kill_ranks == (4,)
-
-    def test_prototype_elastic_derived_layout_honors_tp_pp_dp_mapping(self, monkeypatch, tmp_path):
-        args = _make_minimal_args(monkeypatch)
-        args.world_size = 8
-        args.tensor_model_parallel_size = 2
-        args.pipeline_model_parallel_size = 2
-        args.context_parallel_size = 1
-        args.global_batch_size = 16
-        args.use_tp_pp_dp_mapping = True
-        args.nonuniform_parallel_layout_path = None
-        args.nonuniform_parallel_prototype_elastic_config = _write_elastic(
-            tmp_path,
-            """
-faults:
-  - iteration: 1
-    kill_ranks: [2]
-""",
-        )
-
-        validate_args(args)
-
-        layout = args.nonuniform_parallel_layout
-        assert layout.stage_pipeline_ranks(0) == ((0, 1), (2, 3))
-        assert layout.stage_pipeline_ranks(1) == ((4, 5), (6, 7))
-
     def test_v2_layout_allows_world_size_larger_than_active_ranks(self, monkeypatch, tmp_path):
         args = _make_minimal_args(monkeypatch)
         args.world_size = 12
@@ -2389,20 +2315,6 @@ replicas:
 
         with pytest.raises(AssertionError, match="CUDA graph"):
             validate_args(args)
-
-    def test_elastic_config_rejects_external_dataloader(self, monkeypatch, tmp_path):
-        args = _make_minimal_args(monkeypatch)
-        args.world_size = 10
-        args.dataloader_type = "external"
-        args.nonuniform_parallel_layout_path = _write_layout(tmp_path, _layout_v2_yaml())
-        args.nonuniform_parallel_prototype_elastic_config = _write_elastic(
-            tmp_path,
-            "faults:\n  - iteration: 1\n    kill_ranks: [0]\n",
-        )
-
-        with pytest.raises(AssertionError, match="external"):
-            validate_args(args)
-
 
 class TestNonuniformOptimizerControlPlane:
     def test_mixed_precision_found_inf_uses_nonuniform_parallel_control_group(self, monkeypatch):

@@ -16,7 +16,6 @@ from megatron.core.nonuniform_parallel_migration import (
     ShardSegment,
     build_migration_plan,
 )
-from megatron.core.nonuniform_parallel_recovery_stub import StubRecoveryEngine
 
 
 def _make_layout(replicas_spec):
@@ -583,30 +582,25 @@ class TestRankGeometrySourceClass:
             # rank 2's old replica_id (1) collides with the target's new id (1)
             assert segment.source_class == DONOR
 
-    def test_engine_decided_reconfigure_keeps_launch_phase_invariant(self):
-        # The stub engine on an asymmetric layout: after kill(0,) only new
+    def test_shrink_reconfigure_keeps_launch_phase_invariant(self):
+        # An asymmetric reconfiguration that kills rank 0: only the new
         # replica 0 rebuilds (its stage shrinks to the survivor), so every
         # segment sourced by the untouched replica 1 must be DONOR (healthy
         # ranks launch the DONOR phase only).
-        layout = _make_layout([(2, [(0, 4, 2, [0, 1])]), (2, [(0, 2, 1, [2]), (2, 4, 1, [3])])])
+        source = _make_layout([(2, [(0, 4, 2, [0, 1])]), (2, [(0, 2, 1, [2]), (2, 4, 1, [3])])])
+        target = _make_layout([(2, [(0, 4, 1, [1])]), (2, [(0, 2, 1, [2]), (2, 4, 1, [3])])])
         schema = {_decoder_semantic(i): ParameterSpec(0, 1, (1024, 512)) for i in range(4)}
-        engine = StubRecoveryEngine()
-        decision = engine.decide(layout, [0])
+        failed_ranks = {0}
 
-        rebuild = rebuild_target_replica_ids(decision.source_layout, decision.target_layout)
+        rebuild = rebuild_target_replica_ids(source, target)
         rebuild_ranks = {
             rank
-            for replica in decision.target_layout.replicas
+            for replica in target.replicas
             if replica.replica_id in rebuild
             for rank in replica.ranks
         }
-        plan = build_migration_plan(
-            decision.source_layout,
-            decision.target_layout,
-            schema,
-            failed_ranks=decision.failed_ranks,
-        )
-        assert rebuild, "engine decision must rebuild something for this fault"
+        plan = build_migration_plan(source, target, schema, failed_ranks=failed_ranks)
+        assert rebuild, "reconfiguration must rebuild something for this fault"
         for segment in plan.segments:
             if segment.source_rank == segment.target_rank:
                 continue

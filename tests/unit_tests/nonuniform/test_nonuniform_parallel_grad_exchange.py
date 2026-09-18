@@ -1026,11 +1026,3 @@ class TestExchangeKnobs:
         )
         assert runtime._exchange_window_cap_bytes == 5 * 1024 * 1024
 
-    def test_recovery_rebuild_call_threads_knobs(self):
-        """The from_topology call inside the recovery rebuild keeps the
-        operator's exchange knobs (static contract on the training-loop source)."""
-        source = Path(
-            _REPO_ROOT, "hcu_megatron", "training", "training_nu.py"
-        ).read_text(encoding="utf-8")
-        assert "exchange_window_cap_bytes=getattr(\n            args, \"nonuniform_parallel_exchange_window_cap_mb\", None\n        )" in source
-        assert 'exchange_ring_depth=getattr(args, "nonuniform_parallel_exchange_ring_depth", None)' in source
