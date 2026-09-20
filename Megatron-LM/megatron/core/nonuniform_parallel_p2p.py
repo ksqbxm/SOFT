@@ -28,6 +28,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from megatron.core import nonuniform_parallel_profiling
 from megatron.core.nonuniform_parallel_reshard import (
     ReshardSegment,
     TensorPartition,
@@ -44,11 +45,12 @@ class _P2PWaitHandle:
     releases retained send storage with the same stream dependency.
     """
 
-    def __init__(self, works, tensors=()):
+    def __init__(self, works, tensors=(), *, profile_token: int = -1):
         self._works = tuple(work for work in works if work is not None)
         self._tensors = tuple(tensors)
         self._done = False
         self._completion = None
+        self._profile_token = profile_token
 
     def wait(self) -> None:
         if self._done:
@@ -60,8 +62,14 @@ class _P2PWaitHandle:
             if wait is not None:
                 wait()
         if torch.cuda.is_available():
-            self._completion = torch.cuda.Event()
+            self._completion = torch.cuda.Event(
+                enable_timing=self._profile_token >= 0
+            )
             self._completion.record()
+            if self._profile_token >= 0:
+                sink = nonuniform_parallel_profiling.get_sink()
+                if sink is not None:
+                    sink.note_reshard_event(self._profile_token, end=self._completion)
         # Work.wait orders the current stream, not every device stream.
         # Retain/record storage until that dependency has completed.
         for tensor in self._tensors:
@@ -406,10 +414,23 @@ class NonuniformPipelineCommunicator:
             grouped_ops = {}
             for op in ops:
                 grouped_ops.setdefault(op.group, []).append(op)
+            sink = nonuniform_parallel_profiling.get_sink()
+            profile_token = -1
+            if sink is not None and sink.recording:
+                nbytes = sum(
+                    op.tensor.nbytes for op in ops if op.tensor is not None
+                )
+                profile_token = sink.note_reshard_start(nbytes=nbytes, roles=roles)
+                if profile_token >= 0:
+                    start_event = torch.cuda.Event(enable_timing=True)
+                    start_event.record(torch.cuda.current_stream())
+                    sink.note_reshard_event(profile_token, start=start_event)
             requests = []
             for group_ops in grouped_ops.values():
                 requests.extend(dist.batch_isend_irecv(group_ops))
-            batch = _P2PWaitHandle(requests, send_buffers)
+            batch = _P2PWaitHandle(
+                requests, send_buffers, profile_token=profile_token
+            )
             handles = {role: batch for role in roles}
             for role, tensor in (("recv_prev", tensor_recv_prev), ("recv_next", tensor_recv_next)):
                 if tensor is not None:
@@ -446,6 +467,24 @@ class NonuniformPipelineCommunicator:
         while self._pending_sends:
             self._pending_sends.popleft().wait()
 
+    def _profile_stage_mark(self, phase: str) -> None:
+        """Record one stage-service boundary event (no-op unless profiling).
+
+        Boundary semantics per design doc §5: the interval "recv dependency
+        satisfied -> all local compute for that microbatch done" is bracketed
+        at this engine boundary — a mark after a recv-bearing method means the
+        dependency is satisfied (interval start); a mark at a send-bearing
+        method entry means the local compute just finished (interval end).
+        First/last stages skip the communicator call but still mark, so the
+        interval stays defined there too. Pairing is FIFO per phase.
+        """
+        sink = nonuniform_parallel_profiling.get_sink()
+        if sink is None or not sink.recording:
+            return
+        event = torch.cuda.Event(enable_timing=True)
+        event.record(torch.cuda.current_stream())
+        sink.note_stage_event(phase, event)
+
     # ------------------------------------------------------------------
     # Schedule-facing API (vanilla 1F1B contract)
     # ------------------------------------------------------------------
@@ -470,6 +509,7 @@ class NonuniformPipelineCommunicator:
                     tensor_shape=tensor_shape,
                 )
                 input_tensors.append(input_tensor)
+        self._profile_stage_mark("fwd")
         return input_tensors[0] if unwrap_tensor_shapes else input_tensors
 
     def recv_backward(self, tensor_shapes, is_last_stage: bool):
@@ -492,11 +532,13 @@ class NonuniformPipelineCommunicator:
                     tensor_shape=tensor_shape,
                 )
                 output_tensor_grads.append(output_tensor_grad)
+        self._profile_stage_mark("bwd")
         return output_tensor_grads[0] if unwrap_tensor_shapes else output_tensor_grads
 
     def send_forward(self, output_tensors, is_last_stage: bool) -> None:
         """Send forward activations to the next pipeline stage."""
 
+        self._profile_stage_mark("fwd")
         if not isinstance(output_tensors, list):
             output_tensors = [output_tensors]
         for output_tensor in output_tensors:
@@ -512,6 +554,7 @@ class NonuniformPipelineCommunicator:
     def send_backward(self, input_tensor_grads, is_first_stage: bool) -> None:
         """Send activation gradients to the previous pipeline stage."""
 
+        self._profile_stage_mark("bwd")
         if not isinstance(input_tensor_grads, list):
             input_tensor_grads = [input_tensor_grads]
         for input_tensor_grad in input_tensor_grads:
@@ -527,6 +570,7 @@ class NonuniformPipelineCommunicator:
     def send_forward_recv_backward(self, output_tensors, tensor_shapes, is_last_stage: bool):
         """Send forward activations and receive their gradients."""
 
+        self._profile_stage_mark("fwd")
         unwrap_output_tensors = False
         if not isinstance(output_tensors, list):
             unwrap_output_tensors = True
@@ -546,11 +590,13 @@ class NonuniformPipelineCommunicator:
                     tensor_shape=tensor_shape,
                 )
                 output_tensor_grads.append(output_tensor_grad)
+        self._profile_stage_mark("bwd")
         return output_tensor_grads[0] if unwrap_output_tensors else output_tensor_grads
 
     def send_backward_recv_forward(self, input_tensor_grads, tensor_shapes, is_first_stage: bool):
         """Send activation gradients and receive forward activations."""
 
+        self._profile_stage_mark("bwd")
         unwrap_input_tensor_grads = False
         if not isinstance(input_tensor_grads, list):
             unwrap_input_tensor_grads = True
@@ -570,6 +616,7 @@ class NonuniformPipelineCommunicator:
                     tensor_shape=tensor_shape,
                 )
                 input_tensors.append(input_tensor)
+        self._profile_stage_mark("fwd")
         return input_tensors[0] if unwrap_input_tensor_grads else input_tensors
 
     def send_forward_recv_forward(

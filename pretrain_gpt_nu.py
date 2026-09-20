@@ -1,7 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
-"""Pretrain GPT with the nonuniform parallel executor."""
+"""Pretrain GPT with the nonuniform parallel executor (destroy-rebuild recovery)."""
 
 # Capture the true program start time BEFORE any heavy imports.
 import time
@@ -58,8 +58,8 @@ from megatron.training import (
 )
 
 # Executor training path: training_nu owns pretrain/setup/train_step with the
-# soft signatures (pg_collection / p2p_communicator threading); the vanilla
-# (and hcu-patched) pretrain is intentionally not used.
+# soft signatures (pg_collection / p2p_communicator threading, recovery-step
+# state); the vanilla (and hcu-patched) pretrain is intentionally not used.
 from hcu_megatron.training.training_nu import pretrain as pretrain_nu
 from megatron.core.nonuniform_parallel import (
     NonuniformParallelRuntime,
@@ -322,6 +322,12 @@ def is_dataset_built_on_rank(vp_stage=None, is_packed_sequence=False):
     args = get_args()
     nonuniform_parallel_runtime = get_active_nonuniform_parallel_runtime()
     if nonuniform_parallel_runtime is not None:
+        if args.nonuniform_parallel_prototype_elastic is not None:
+            # Any survivor can become a TP leader or pipeline boundary after a
+            # recovery reconfiguration. Materialize the dataset once on every
+            # initial rank so recovery only needs to rebuild the rank-local
+            # sampler and never reruns the provider.
+            return True
         if nonuniform_parallel_runtime.metadata.stage_rank.tp_rank != 0:
             return False
         if is_packed_sequence:

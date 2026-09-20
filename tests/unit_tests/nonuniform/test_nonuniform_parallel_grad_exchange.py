@@ -36,23 +36,20 @@ if os.environ.get("NU_ORACLE_STRIP_EXT"):
     for _te_name in ("transformer_engine", "transformer_engine_torch"):
         sys.modules[_te_name] = None
 
+import megatron.core.nonuniform_parallel as nonuniform_parallel
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-
-import megatron.core.nonuniform_parallel as nonuniform_parallel
-from megatron.core.nonuniform_parallel import (
-    GradExchangeChunk,
-    GradExchangeMode,
-    GradExchangeWindow,
-    IntervalShardPlan,
-    LogicalPipelineGroup,
-    NonuniformParallelLayout,
-    NonuniformParallelProcessGroups,
-    NonuniformParallelRuntime,
-    _GradExchangeSlotPool,
-)
+from megatron.core.nonuniform_parallel import (GradExchangeChunk,
+                                               GradExchangeMode,
+                                               GradExchangeWindow,
+                                               IntervalShardPlan,
+                                               LogicalPipelineGroup,
+                                               NonuniformParallelLayout,
+                                               NonuniformParallelProcessGroups,
+                                               NonuniformParallelRuntime,
+                                               _GradExchangeSlotPool)
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -618,9 +615,8 @@ class TestGradExchangeProtocolNails:
         assert runtime._plan_dispatch[plan].post_done_event.name == "post_3"
 
 
-from torch.distributed import (
-    get_process_group_ranks as nonuniform_parallel_dist_get_process_group_ranks,
-)
+from torch.distributed import \
+    get_process_group_ranks as nonuniform_parallel_dist_get_process_group_ranks
 
 
 def _patch_a2a_for_gloo():
@@ -1026,3 +1022,11 @@ class TestExchangeKnobs:
         )
         assert runtime._exchange_window_cap_bytes == 5 * 1024 * 1024
 
+    def test_recovery_rebuild_call_threads_knobs(self):
+        """The from_topology call inside the recovery rebuild keeps the
+        operator's exchange knobs (static contract on the training-loop source)."""
+        source = Path(
+            _REPO_ROOT, "hcu_megatron", "training", "training_nu.py"
+        ).read_text(encoding="utf-8")
+        assert "exchange_window_cap_bytes=getattr(\n            args, \"nonuniform_parallel_exchange_window_cap_mb\", None\n        )" in source
+        assert 'exchange_ring_depth=getattr(args, "nonuniform_parallel_exchange_ring_depth", None)' in source

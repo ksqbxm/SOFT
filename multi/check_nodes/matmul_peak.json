@@ -1,0 +1,22 @@
+{
+  "probe": "matmul_peak",
+  "device": {
+    "name": "BW200, UBB BW1000",
+    "arch": "gfx936:sramecc+:xnack-",
+    "cu_count": 80,
+    "mem_gb": 64.0
+  },
+  "dtype": "bfloat16",
+  "tflops_per_shape": {
+    "4096x4096x4096": 314.77,
+    "8192x8192x8192": 306.37,
+    "16384x16384x2048": 361.17,
+    "8192x16384x8192": 305.55
+  },
+  "tflops_best": 361.17,
+  "anchor_reference_tflops": 149.7,
+  "anchor_efficiency_ratio": 2.413,
+  "mode_label": "no-floor",
+  "hy_smi_at_measure": "\n================================= System Management Interface ==================================\n================================================================================================\nHCU     Temp     AvgPwr     Perf     PwrCap     VRAM%      HCU%      Dec%      Enc%      Mode     \n0       43.0C    132.0W     auto     800.0W     0%         0.0%      0.0%      0.0%      Normal   \n1       65.0C    382.0W     auto     800.0W     41%        100.0%    0.0%      0.0%      Normal   \n2       57.0C    385.0W     auto     800.0W     41%        100.0%    0.0%      0.0%      Normal   \n3       47.0C    250.0W     auto     800.0W     0%         63.8%     0.0%      0.0%      Normal   \n4       58.0C    366.0W     auto     800.0W     41%        100.0%    0.0%      0.0%      Normal   \n5       51.0C    132.0W     auto     800.0W     37%        0.0%      0.0%      0.0%      Normal   \n6       49.0C    252.0W     auto     800.0W     0%         68.8%     0.0%      0.0%      Normal   \n7       58.0C    380.0W     auto     800.0W     41%        100.0%    0.0%      0.0%      Normal   \n================================================================================================\n======================================== End of SMI Log ========================================\n\n",
+  "timestamp": "2026-09-20T01:50:00"
+}

@@ -17,4 +17,5 @@ for _path in (_SUBMODULE_ROOT, _DCU_ROOT):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from hcu_megatron import megatron_adaptor  # noqa: F401,E402  (activates patches)
+from hcu_megatron import \
+    megatron_adaptor  # noqa: F401,E402  (activates patches)

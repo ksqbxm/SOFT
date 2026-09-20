@@ -14,7 +14,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from megatron.core import parallel_state
+from megatron.core import nonuniform_parallel_profiling, parallel_state
 from megatron.core.nonuniform_parallel_layout import LogicalPipelineGroup as LogicalPipelineGroup
 from megatron.core.nonuniform_parallel_layout import (
     NonuniformParallelLayout as NonuniformParallelLayout,
@@ -2872,7 +2872,12 @@ class NonuniformParallelRuntime:
             raise RuntimeError(
                 "nonuniform parallel bucket-ready hook received an unknown DDP bucket group"
             )
-        ready_event = self._record_current_stream_event()
+        _sink = nonuniform_parallel_profiling.get_sink()
+        _timing = _sink is not None and _sink.recording
+        if _timing:
+            ready_event = self._record_current_stream_event(enable_timing=True)
+        else:
+            ready_event = self._record_current_stream_event()
         ready_seq = self._bucket_ready_seq_counter
         self._bucket_ready_seq_counter += 1
         for plan in plans:
@@ -3002,6 +3007,12 @@ class NonuniformParallelRuntime:
         pre_stream = self._nonuniform_parallel_pre_reshard_stream
         sync_stream = self._nonuniform_parallel_grad_sync_stream
         post_stream = self._nonuniform_parallel_post_reshard_stream
+
+        _sink = nonuniform_parallel_profiling.get_sink()
+        _timing = _sink is not None and _sink.recording
+        _dispatch_event = (
+            self._record_current_stream_event(enable_timing=True) if _timing else None
+        )
 
         def _stage_whole_grad(plan: IntervalShardPlan, plan_layout: "_PlanExchangeLayout") -> None:
             grad = self._param_grad_tensor(self._param_for_plan(plan))
@@ -3162,24 +3173,48 @@ class NonuniformParallelRuntime:
                     )
                     if work is not None:
                         works.append(work)
-            post_done_event = self._record_stream_event(post_stream)
+            if _timing:
+                post_done_event = self._record_stream_event(
+                    post_stream, enable_timing=True
+                )
+            else:
+                post_done_event = self._record_stream_event(post_stream)
             _paranoid_sync("post")
 
         if window.slot_numel:
             pool.last_post_events[(window.dtype, residue)] = post_done_event
+        if (
+            _sink is not None
+            and _timing
+            and post_done_event is not None
+            and _dispatch_event is not None
+        ):
+            ready_events = tuple(
+                self._plan_dispatch[plan].ready_event
+                for plan in (*window.plans, *window.aux_plans)
+                if plan in self._plan_dispatch
+                and self._plan_dispatch[plan].ready_event is not None
+            )
+            _sink.note_sync_window(
+                window.window_id,
+                plan_count=len(window.plans) + len(window.aux_plans),
+                ready_events=ready_events,
+                dispatch_event=_dispatch_event,
+                post_event=post_done_event,
+            )
         return post_done_event, works
 
-    def _record_current_stream_event(self) -> Any:
+    def _record_current_stream_event(self, *, enable_timing: bool = False) -> Any:
         if not torch.cuda.is_available():
             return None
-        event = torch.cuda.Event()
+        event = torch.cuda.Event(enable_timing=enable_timing)
         event.record(torch.cuda.current_stream())
         return event
 
-    def _record_stream_event(self, stream: Any) -> Any:
+    def _record_stream_event(self, stream: Any, *, enable_timing: bool = False) -> Any:
         if not torch.cuda.is_available():
             return None
-        event = torch.cuda.Event()
+        event = torch.cuda.Event(enable_timing=enable_timing)
         event.record(stream if stream is not None else torch.cuda.current_stream())
         return event
 

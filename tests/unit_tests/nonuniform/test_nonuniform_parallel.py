@@ -4,48 +4,41 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import megatron.core.nonuniform_parallel as nonuniform_parallel
+import megatron.training.datasets.data_samplers as data_samplers
 import pytest
 import torch
 import torch.nn.functional as F
-
-import megatron.core.nonuniform_parallel as nonuniform_parallel
 from megatron.core.datasets.utils import Split
 from megatron.core.nonuniform_parallel import (
-    IntervalShardPlan,
-    LogicalPipelineGroup,
-    MembershipEpoch,
-    NonuniformParallelLayout,
-    NonuniformParallelProcessGroups,
-    NonuniformParallelRuntime,
-    NonuniformPipelineCommunicator,
-    RecoveryStepRole,
-    RecoveryStepState,
-    ReplicaMicrobatchPlan,
-    gather_partitioned_tensor,
-    initialize_nonuniform_distributed,
-    set_active_nonuniform_parallel_runtime,
-    split_partitioned_tensor,
-)
+    IntervalShardPlan, LogicalPipelineGroup, MembershipEpoch,
+    NonuniformParallelLayout, NonuniformParallelProcessGroups,
+    NonuniformParallelRuntime, NonuniformPipelineCommunicator,
+    RecoveryStepRole, RecoveryStepState, ReplicaMicrobatchPlan,
+    gather_partitioned_tensor, initialize_nonuniform_distributed,
+    set_active_nonuniform_parallel_runtime, split_partitioned_tensor)
 from megatron.core.pipeline_parallel.schedules import forward_step_calc_loss
-from megatron.core.pipeline_parallel.utils import (
-    get_pp_first_rank,
-    get_pp_last_rank,
-    get_pp_next_rank,
-    get_pp_prev_rank,
-)
-from megatron.core.tokenizers.utils.build_tokenizer import vocab_size_with_padding
+from megatron.core.pipeline_parallel.utils import (get_pp_first_rank,
+                                                   get_pp_last_rank,
+                                                   get_pp_next_rank,
+                                                   get_pp_prev_rank)
+from megatron.core.tokenizers.utils.build_tokenizer import \
+    vocab_size_with_padding
 from megatron.core.transformer.enums import LayerType
 from megatron.training.arguments import parse_args, validate_args
-import megatron.training.datasets.data_samplers as data_samplers
 from megatron.training.datasets.data_samplers import (
-    NonuniformPretrainingRandomSampler,
-    NonuniformPretrainingSampler,
-    build_pretraining_data_loader,
-)
+    NonuniformPretrainingRandomSampler, NonuniformPretrainingSampler,
+    build_pretraining_data_loader)
 
 
 def _write_layout(tmp_path: Path, contents: str) -> str:
     path = tmp_path / "nonuniform_parallel_layout.yaml"
+    path.write_text(contents, encoding="utf-8")
+    return str(path)
+
+
+def _write_elastic(tmp_path: Path, contents: str) -> str:
+    path = tmp_path / "nonuniform_parallel_elastic.yaml"
     path.write_text(contents, encoding="utf-8")
     return str(path)
 
@@ -604,7 +597,7 @@ class TestNonuniformParallelLayout:
             }
         )
         runtime = _build_runtime_for_layout(layout, rank=1)
-        args = SimpleNamespace()
+        args = SimpleNamespace(nonuniform_parallel_prototype_elastic=None)
         config = SimpleNamespace(pipeline_model_parallel_layout=None, mtp_num_layers=None)
 
         monkeypatch.setattr(pretrain_gpt_nu, "get_args", lambda: args)
@@ -612,6 +605,9 @@ class TestNonuniformParallelLayout:
         monkeypatch.setattr(pretrain_gpt_nu, "get_active_nonuniform_parallel_runtime", lambda: runtime)
 
         assert pretrain_gpt_nu.is_dataset_built_on_rank() is False
+
+        args.nonuniform_parallel_prototype_elastic = object()
+        assert pretrain_gpt_nu.is_dataset_built_on_rank() is True
 
     def test_gpt_get_batch_does_not_advance_non_leader(self, monkeypatch):
         import pretrain_gpt_nu
@@ -2078,6 +2074,71 @@ class TestNonuniformParallelLayoutValidateArgs:
         assert args.nonuniform_parallel_layout is not None
         assert args.nonuniform_parallel_layout_path == args.tp_layout
 
+    def test_prototype_elastic_derives_uniform_layout_from_homogeneous_args(
+        self, monkeypatch, tmp_path
+    ):
+        args = _make_minimal_args(monkeypatch)
+        args.world_size = 8
+        args.rank = 4
+        args.tensor_model_parallel_size = 2
+        args.pipeline_model_parallel_size = 2
+        args.context_parallel_size = 1
+        args.global_batch_size = 16
+        args.nonuniform_parallel_layout_path = None
+        args.nonuniform_parallel_prototype_elastic_config = _write_elastic(
+            tmp_path,
+            """
+faults:
+  - iteration: 1
+    kill_ranks: [4]
+""",
+        )
+
+        validate_args(args)
+
+        layout = args.nonuniform_parallel_layout
+        assert layout is not None
+        assert layout.is_uniform
+        assert not args.is_nonuniform_parallel_layout
+        assert args.data_parallel_size == 2
+        assert args.tensor_model_parallel_size == 2
+        assert args.pipeline_model_parallel_size == 2
+        assert args.nonuniform_parallel_layout_path is None
+        assert layout.stage_pipeline_ranks(0) == ((0, 1), (4, 5))
+        assert layout.stage_pipeline_ranks(1) == ((2, 3), (6, 7))
+        assert layout.total_num_microbatches == 8
+        assert args.nonuniform_parallel_microbatch_plan == ReplicaMicrobatchPlan(
+            local_num_microbatches=4,
+            local_num_samples=8,
+            global_num_samples=16,
+            global_sample_offset=0,
+        )
+        assert args.nonuniform_parallel_prototype_elastic.faults[0].kill_ranks == (4,)
+
+    def test_prototype_elastic_derived_layout_honors_tp_pp_dp_mapping(self, monkeypatch, tmp_path):
+        args = _make_minimal_args(monkeypatch)
+        args.world_size = 8
+        args.tensor_model_parallel_size = 2
+        args.pipeline_model_parallel_size = 2
+        args.context_parallel_size = 1
+        args.global_batch_size = 16
+        args.use_tp_pp_dp_mapping = True
+        args.nonuniform_parallel_layout_path = None
+        args.nonuniform_parallel_prototype_elastic_config = _write_elastic(
+            tmp_path,
+            """
+faults:
+  - iteration: 1
+    kill_ranks: [2]
+""",
+        )
+
+        validate_args(args)
+
+        layout = args.nonuniform_parallel_layout
+        assert layout.stage_pipeline_ranks(0) == ((0, 1), (2, 3))
+        assert layout.stage_pipeline_ranks(1) == ((4, 5), (6, 7))
+
     def test_v2_layout_allows_world_size_larger_than_active_ranks(self, monkeypatch, tmp_path):
         args = _make_minimal_args(monkeypatch)
         args.world_size = 12
@@ -2165,10 +2226,9 @@ replicas:
 
     def test_v2_layout_initializes_rank_local_microbatch_calculator(self, monkeypatch, tmp_path):
         from megatron.core.num_microbatches_calculator import (
-            get_current_running_global_batch_size,
-            get_num_microbatches,
-        )
-        from megatron.training.global_vars import set_global_variables, unset_global_variables
+            get_current_running_global_batch_size, get_num_microbatches)
+        from megatron.training.global_vars import (set_global_variables,
+                                                   unset_global_variables)
 
         args = _make_minimal_args(monkeypatch)
         args.world_size = 10
@@ -2315,6 +2375,20 @@ replicas:
 
         with pytest.raises(AssertionError, match="CUDA graph"):
             validate_args(args)
+
+    def test_elastic_config_rejects_external_dataloader(self, monkeypatch, tmp_path):
+        args = _make_minimal_args(monkeypatch)
+        args.world_size = 10
+        args.dataloader_type = "external"
+        args.nonuniform_parallel_layout_path = _write_layout(tmp_path, _layout_v2_yaml())
+        args.nonuniform_parallel_prototype_elastic_config = _write_elastic(
+            tmp_path,
+            "faults:\n  - iteration: 1\n    kill_ranks: [0]\n",
+        )
+
+        with pytest.raises(AssertionError, match="external"):
+            validate_args(args)
+
 
 class TestNonuniformOptimizerControlPlane:
     def test_mixed_precision_found_inf_uses_nonuniform_parallel_control_group(self, monkeypatch):

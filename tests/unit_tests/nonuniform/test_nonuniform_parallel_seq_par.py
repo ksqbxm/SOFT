@@ -32,21 +32,16 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-
-from megatron.core.nonuniform_parallel import (
-    IntervalShardPlan,
-    NonuniformParallelLayout,
-    NonuniformParallelProcessGroups,
-    NonuniformParallelRuntime,
-)
+from megatron.core.nonuniform_parallel import (IntervalShardPlan,
+                                               NonuniformParallelLayout,
+                                               NonuniformParallelProcessGroups,
+                                               NonuniformParallelRuntime)
 from megatron.core.nonuniform_parallel_layout import LogicalPipelineGroup
-from megatron.core.nonuniform_parallel_p2p import NonuniformPipelineCommunicator
+from megatron.core.nonuniform_parallel_p2p import \
+    NonuniformPipelineCommunicator
 from megatron.core.nonuniform_parallel_reshard import (
-    TensorPartition,
-    build_reshard_segments,
-    rank_logical_range,
-    segments_all_to_all_splits,
-)
+    TensorPartition, build_reshard_segments, rank_logical_range,
+    segments_all_to_all_splits)
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 # Every outer pytest rank spawns a complete oracle world of its own, so the
@@ -148,7 +143,8 @@ class TestC5ReshardPrimitiveOracle:
 
 @pytest.mark.parametrize("overlap", [False, True])
 def test_schedule_send_retains_storage_until_completion(monkeypatch, overlap):
-    from test_nonuniform_parallel_grad_exchange import _build_runtime_for_layout
+    from test_nonuniform_parallel_grad_exchange import \
+        _build_runtime_for_layout
 
     monkeypatch.setattr(
         "megatron.core.nonuniform_parallel.nonuniform_parallel_distributed_rank", lambda rank: rank
@@ -195,7 +191,8 @@ def test_schedule_send_retains_storage_until_completion(monkeypatch, overlap):
 
 def _boundary_worker(rank, port, result_queue, src_degree=2, dst_degree=4,
                      sharded=True, overlap=False):
-    from test_nonuniform_parallel_grad_exchange import _build_runtime_for_layout
+    from test_nonuniform_parallel_grad_exchange import \
+        _build_runtime_for_layout
 
     _init_gloo(rank, src_degree + dst_degree, port)
     try:
@@ -306,7 +303,8 @@ class TestBoundaryReshardGlooOracle:
 
 
 def _activation_sharded_worker(rank, port, result_queue, widths):
-    from test_nonuniform_parallel_grad_exchange import _build_runtime_for_layout, _layout_dict
+    from test_nonuniform_parallel_grad_exchange import (
+        _build_runtime_for_layout, _layout_dict)
 
     _init_gloo(rank, sum(widths), port)
     try:
@@ -383,11 +381,11 @@ def _multi_interval_worker(rank, port, result_queue):
     """Two replicas x two stages x tp2, cross-replica family sums on both
     intervals (production uniform-layout geometry)."""
 
-    from test_nonuniform_parallel_grad_exchange import (
-        _FakeModel,
-    )
-    from test_nonuniform_parallel_grad_exchange import _init_gloo as _gx_init_gloo
-    from test_nonuniform_parallel_grad_exchange import _patch_a2a_for_gloo, _sync_model
+    from test_nonuniform_parallel_grad_exchange import _FakeModel
+    from test_nonuniform_parallel_grad_exchange import \
+        _init_gloo as _gx_init_gloo
+    from test_nonuniform_parallel_grad_exchange import (_patch_a2a_for_gloo,
+                                                        _sync_model)
 
     _gx_init_gloo(rank, 8, port)
     try:

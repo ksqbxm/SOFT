@@ -1,0 +1,218 @@
+"""Recovery-target constraint checker (design doc §9-4).
+
+One checker instance holds the fault context (source layout, failed ranks,
+model dims, batch accounting, memory budget) and validates candidate target
+layouts against every constraint the search must respect:
+
+1. equal decoder-layer count with the source (also ``build_migration_plan``'s
+   first precondition);
+2. stage-local TP divisibility — ``validate_stage_local_model_dims``;
+3. exact global-batch accounting: ``micro_batch_size * sum(b_i) == GBS`` with
+   every ``b_i >= 1`` (fact C: the sampler alignment guarantees no integer
+   holes once the sum is exact);
+4. **all surviving ranks placed** — the migration planner only requires the
+   target's rank set to be a subset of survivors, but at runtime every world
+   member needs a stage identity, so spectator survivors are illegal here;
+5. no foreign ranks, no failed ranks placed;
+6. the coverage gate ``migration_is_feasible(source, failed)`` — exactly
+   ``build_migration_plan``'s coverage condition, i.e. COVERAGE_GAP faults are
+   physically unrecoverable and must never reach candidate enumeration;
+7. optional per-stage memory budget via an injectable estimator (the E1
+   ``mem(l, tp)`` table plugs in here once calibrated).
+
+Structural guarantees (per-replica contiguous coverage of ``[0, L)``, unique
+ranks, ``len(tp_ranks) == tp_size``) are enforced by ``ReplicaPlan`` /
+``NonuniformParallelLayout`` construction itself; any target that exists as a
+layout object already satisfies them.
+"""
+
+from dataclasses import dataclass
+from typing import Callable
+
+from megatron.core.nonuniform_parallel_layout import (
+    NonuniformParallelLayout,
+    ReplicaStage,
+    migration_is_feasible,
+)
+
+LAYER_COUNT_MISMATCH = "LAYER_COUNT_MISMATCH"
+TP_DIVISIBILITY = "TP_DIVISIBILITY"
+MICROBATCH_POSITIVE = "MICROBATCH_POSITIVE"
+MICROBATCH_SUM = "MICROBATCH_SUM"
+ALL_RANKS_PLACED = "ALL_RANKS_PLACED"
+TARGET_NOT_SUBSET = "TARGET_NOT_SUBSET"
+FAILED_RANK_PLACED = "FAILED_RANK_PLACED"
+COVERAGE_GAP = "COVERAGE_GAP"
+HBM_EXCEEDED = "HBM_EXCEEDED"
+
+
+@dataclass(frozen=True)
+class ModelDims:
+    """Model dimensions that constrain stage-local TP sharding."""
+
+    hidden_size: int
+    num_attention_heads: int
+    ffn_hidden_size: int
+    num_query_groups: int | None = None
+    padded_vocab_size: int | None = None
+
+
+@dataclass(frozen=True)
+class Violation:
+    code: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class ConstraintReport:
+    violations: tuple[Violation, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not self.violations
+
+    @property
+    def violation_codes(self) -> frozenset[str]:
+        return frozenset(v.code for v in self.violations)
+
+    def __str__(self) -> str:  # pragma: no cover - debugging aid
+        if self.ok:
+            return "ConstraintReport(ok)"
+        return "ConstraintReport(" + "; ".join(f"{v.code}: {v.detail}" for v in self.violations) + ")"
+
+
+class RecoveryConstraintChecker:
+    """Validates recovery target layouts against one fault context."""
+
+    def __init__(
+        self,
+        *,
+        source: NonuniformParallelLayout,
+        failed_ranks: frozenset[int],
+        model_dims: ModelDims,
+        global_batch_size: int,
+        micro_batch_size: int,
+        hbm_bytes_per_gpu: float | None = None,
+        stage_memory_bytes: Callable[[ReplicaStage], float] | None = None,
+    ) -> None:
+        if global_batch_size <= 0:
+            raise ValueError(f"global_batch_size must be positive, got {global_batch_size}")
+        if micro_batch_size <= 0:
+            raise ValueError(f"micro_batch_size must be positive, got {micro_batch_size}")
+        self.source = source
+        self.failed_ranks = frozenset(failed_ranks)
+        self.model_dims = model_dims
+        self.global_batch_size = global_batch_size
+        self.micro_batch_size = micro_batch_size
+        self.hbm_bytes_per_gpu = hbm_bytes_per_gpu
+        self.stage_memory_bytes = stage_memory_bytes
+
+    @property
+    def survivors(self) -> frozenset[int]:
+        return frozenset(self.source.active_ranks) - self.failed_ranks
+
+    def context_report(self) -> ConstraintReport:
+        """Fault-level gate: can this fault be recovered at all?"""
+        violations: list[Violation] = []
+        if not migration_is_feasible(self.source, self.failed_ranks):
+            violations.append(
+                Violation(
+                    COVERAGE_GAP,
+                    f"failed ranks {sorted(self.failed_ranks)} leave some layer's "
+                    "parameter slices without a surviving owner; physically "
+                    "unrecoverable",
+                )
+            )
+        return ConstraintReport(tuple(violations))
+
+    def check(self, target: NonuniformParallelLayout) -> ConstraintReport:
+        """Full validation of one candidate target (context included)."""
+        violations: list[Violation] = list(self.context_report().violations)
+
+        if target.num_layers != self.source.num_layers:
+            violations.append(
+                Violation(
+                    LAYER_COUNT_MISMATCH,
+                    f"target covers {target.num_layers} decoder layers, "
+                    f"source has {self.source.num_layers}",
+                )
+            )
+
+        try:
+            target.validate_stage_local_model_dims(
+                hidden_size=self.model_dims.hidden_size,
+                num_attention_heads=self.model_dims.num_attention_heads,
+                ffn_hidden_size=self.model_dims.ffn_hidden_size,
+                num_query_groups=self.model_dims.num_query_groups,
+                padded_vocab_size=self.model_dims.padded_vocab_size,
+            )
+        except ValueError as err:
+            violations.append(Violation(TP_DIVISIBILITY, str(err)))
+
+        for replica in target.replicas:
+            if replica.num_microbatches < 1:
+                violations.append(
+                    Violation(
+                        MICROBATCH_POSITIVE,
+                        f"replica {replica.replica_id} has num_microbatches="
+                        f"{replica.num_microbatches}, must be >= 1",
+                    )
+                )
+        placed_bytes = (
+            self.micro_batch_size * target.total_num_microbatches
+        )
+        if placed_bytes != self.global_batch_size:
+            violations.append(
+                Violation(
+                    MICROBATCH_SUM,
+                    f"micro_batch_size({self.micro_batch_size}) * "
+                    f"sum(num_microbatches={target.total_num_microbatches}) = "
+                    f"{placed_bytes} != global_batch_size({self.global_batch_size})",
+                )
+            )
+
+        source_ranks = frozenset(self.source.active_ranks)
+        placed = frozenset(target.active_ranks)
+        foreign = sorted(placed - source_ranks)
+        if foreign:
+            violations.append(
+                Violation(
+                    TARGET_NOT_SUBSET,
+                    f"target places ranks {foreign} that never existed in the source",
+                )
+            )
+        resurrected = sorted(placed & self.failed_ranks)
+        if resurrected:
+            violations.append(
+                Violation(
+                    FAILED_RANK_PLACED,
+                    f"target places failed ranks {resurrected}",
+                )
+            )
+        unplaced = sorted(self.survivors - placed)
+        if unplaced:
+            violations.append(
+                Violation(
+                    ALL_RANKS_PLACED,
+                    f"surviving ranks {unplaced} are placed nowhere; every world "
+                    "member needs a stage identity at runtime",
+                )
+            )
+
+        if self.stage_memory_bytes is not None and self.hbm_bytes_per_gpu is not None:
+            for replica in target.replicas:
+                for stage in replica.stages:
+                    estimate = self.stage_memory_bytes(stage)
+                    if estimate > self.hbm_bytes_per_gpu:
+                        violations.append(
+                            Violation(
+                                HBM_EXCEEDED,
+                                f"replica {replica.replica_id} stage "
+                                f"{stage.local_stage_id} (layers "
+                                f"[{stage.layer_start}, {stage.layer_end}) tp="
+                                f"{stage.tp_size}) estimates {estimate:.3g} bytes > "
+                                f"HBM budget {self.hbm_bytes_per_gpu:.3g}",
+                            )
+                        )
+
+        return ConstraintReport(tuple(violations))
