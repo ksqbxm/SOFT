@@ -50,6 +50,18 @@ def spec_of(layout):
     ]
 
 
+def canonical_spec(spec):
+    """Fully-tupled hashable form of any spec (``spec_of`` yields nested lists).
+
+    The search keys candidate specs by set membership; the list form raises
+    TypeError there. Canonicalization is idempotent and layout-preserving.
+    """
+    return tuple(
+        (replica_id, mb, tuple((l0, l1, tp, tuple(ranks)) for l0, l1, tp, ranks in stages))
+        for replica_id, mb, stages in spec
+    )
+
+
 def _clone(base):
     return [[rid, mb, [[l0, l1, tp, list(ranks)] for l0, l1, tp, ranks in stages]]
             for rid, mb, stages in base]

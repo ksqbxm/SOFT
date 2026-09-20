@@ -171,15 +171,6 @@ def _param_schema_from_model(source_layout, rank, model):
     return _derive_param_schema(source_layout, rank, records)
 
 
-def _spec_key(spec):
-    """Hashable canonical form of a ``spec_of`` layout spec (nested lists)."""
-
-    return tuple(
-        (replica_id, mb, tuple((s[0], s[1], s[2], tuple(s[3])) for s in stages))
-        for replica_id, mb, stages in spec
-    )
-
-
 def decide_recovery(
     source_layout,
     failed_ranks,
@@ -223,7 +214,8 @@ def decide_recovery(
     from megatron.core.recovery_decision.layout_gen import \
         enumerate_candidate_layouts
     from megatron.core.recovery_decision.search import SearchConfig
-    from megatron.core.recovery_decision.templates import (spec_of,
+    from megatron.core.recovery_decision.templates import (canonical_spec,
+                                                           spec_of,
                                                            surgical_candidates)
 
     stack = _cold_start_stack(args, survivors=len(source_layout.active_ranks) - len(failed))
@@ -235,7 +227,7 @@ def decide_recovery(
             source_layout, failed, legal_tps=stack.legal_tps
         )
     ]
-    seen = {_spec_key(spec) for spec in universe}
+    seen = {canonical_spec(spec) for spec in universe}
     for layout in enumerate_candidate_layouts(
         num_ranks=len(source_layout.active_ranks) - len(failed),
         num_layers=source_layout.num_layers,
@@ -246,8 +238,8 @@ def decide_recovery(
         model_shape=stack.workload.model_shape,
     ):
         spec = spec_of(layout)
-        if _spec_key(spec) not in seen:
-            seen.add(_spec_key(spec))
+        if canonical_spec(spec) not in seen:
+            seen.add(canonical_spec(spec))
             universe.append(spec)
 
     decision = decide(

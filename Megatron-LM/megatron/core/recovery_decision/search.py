@@ -46,7 +46,8 @@ from megatron.core.recovery_decision.rmodel import (
     t_rec_capcheck,
     t_tr_cut,
 )
-from megatron.core.recovery_decision.templates import spec_of, surgical_candidates
+from megatron.core.recovery_decision.templates import (
+    canonical_spec, spec_of, surgical_candidates)
 
 
 @dataclass
@@ -372,9 +373,15 @@ class RecoverySearch:
         outcome.warm_start_incumbent_j = best.j if best else None
 
         # ④ ladder over the cheap-bound universe
-        specs = list(universe) if universe is not None else None
-        if specs is None:
-            specs = list(self.enumerate_all_layouts())
+        # A caller-supplied universe may carry ``spec_of``'s nested-list form
+        # (unhashable); the ladder keys specs by set membership, so ingest in
+        # the canonical tupled form. ``enumerate_all_layouts`` already yields
+        # tuples; canonical_spec is idempotent and keeps one ingestion shape.
+        specs = (
+            [canonical_spec(s) for s in universe]
+            if universe is not None
+            else [canonical_spec(s) for s in self.enumerate_all_layouts()]
+        )
         lb_records = []
         for spec in specs:
             rec = self._lb_components(spec)
