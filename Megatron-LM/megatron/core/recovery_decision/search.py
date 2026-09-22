@@ -7,11 +7,13 @@ Flow per one fault context:
    healthy contributor set H (ownership-identical replicas);
 3. warm start — surgical templates score the first incumbent in
    milliseconds (plus the historical-incumbent cache hook);
-4. anytime ladder — geometric throughput rungs; a rung whose regional upper
-   bound ``U = q_bar * H(m_low(a))`` (log-linear in the exponential case,
-   W canceled on both sides) cannot beat the incumbent is skipped without
-   evaluating its members; otherwise members get the full exact evaluation
-   (migration plan + simulator + cap-check microbatch split + credited R);
+4. anytime ladder — geometric throughput rungs over the members' ``q_ub``;
+   a rung whose upper bound ``U = max(saturation_q * H(0), q_bar *
+   H(m_low(q_bar)))`` (the two-branch supremum: membership certifies
+   ``q <= q_ub <= q_bar`` only, never ``q >= a``) cannot beat the incumbent
+   is skipped without evaluating its members; otherwise members get the
+   full exact evaluation (migration plan + simulator + cap-check
+   microbatch split + credited R);
 5. LNS polish while budget remains; near-tie stop when the top-two gap sits
    inside the residual bootstrap interval.
 
@@ -37,7 +39,8 @@ from megatron.core.nonuniform_parallel_layout import (
 )
 from megatron.core.nonuniform_parallel_migration import build_migration_plan
 from megatron.core.recovery_decision.bounds import CreditBounds
-from megatron.core.recovery_decision.capcheck import allocate_microbatches
+from megatron.core.recovery_decision.capcheck import (
+    ReplicaTimeModel, allocate_microbatches)
 from megatron.core.recovery_decision.layout_gen import layout_from_spec
 from megatron.core.recovery_decision.objective import ExponentialHazard
 from megatron.core.recovery_decision.rmodel import (
@@ -47,7 +50,7 @@ from megatron.core.recovery_decision.rmodel import (
     t_tr_cut,
 )
 from megatron.core.recovery_decision.templates import (
-    canonical_spec, spec_of, surgical_candidates)
+    canonical_spec, surgical_candidates)
 
 
 @dataclass
@@ -55,6 +58,11 @@ class SearchConfig:
     budget_ms: float = 500.0
     ladder_rungs: int = 6
     near_tie_sigma: float = 0.0  # residual sigma; 0 disables the near-tie stop
+    # Deterministic work cap (cheap-bound ingestion + ladder evaluations):
+    # with every survivor deciding independently, the incumbent must not
+    # depend on wall-clock cutoffs. The count binds first; budget_ms stays
+    # the safety net.
+    max_evaluations: int | None = None
 
 
 @dataclass(frozen=True)
@@ -257,7 +265,6 @@ class RecoverySearch:
         ]
         if healthy_models:
             _alloc_h, t_rec = t_rec_capcheck(healthy_models, total)
-            t_rec += self.rmodel.z_i_s
         else:
             t_rec = 0.0
         t_tr = t_tr_cut(plan, self.bw_lb) if self.mode == "certified" else max(
@@ -325,9 +332,17 @@ class RecoverySearch:
         else:
             t_rec_lb = 0.0
         t_tr_lb = t_tr_cut(plan, self.bw_lb)
-        # Q upper bound: optimal-split physical lower bound (outlet 1 + 2 with
-        # the cap-check steady-state split, §3-3 call point 1).
-        _alloc_all, t_phys_opt = t_rec_capcheck(models_lb, self.gbs // self.mbs)
+        # Q upper bound: optimal-split physical lower bound in ZERO-FILL form.
+        # The fill term is not a valid component of a SIMULATOR lower bound
+        # (the 1F1B schedule overlaps the pipeline fill/drain that the linear
+        # model charges for, so the evaluated q can exceed a fill-form q_ub).
+        # Every stage processes all b microbatches in both directions, so the
+        # simulator makespan is at least b * max_s(lb_f + lb_b) at ANY split;
+        # the zero-fill cap-check optimum therefore strictly lower-bounds the
+        # evaluated T_hat, i.e. q <= q_ub for every candidate (the rung
+        # membership and the two-branch rung upper both rely on this).
+        zero_fill = [ReplicaTimeModel(fill=0.0, per=m.per) for m in models_lb]
+        _alloc_all, t_phys_opt = t_rec_capcheck(zero_fill, self.gbs // self.mbs)
         q_ub = self.gbs / t_phys_opt
         return {"spec": spec, "t_rec_lb": t_rec_lb, "t_tr_lb": t_tr_lb,
                 "q_ub": q_ub, "healthy": bool(healthy)}
@@ -336,8 +351,10 @@ class RecoverySearch:
 
     def brute_force_best(self, *, universe=None):
         """Enumeration ground truth (E_S (c); oracle for the completeness test)."""
-        specs = list(universe) if universe is not None else list(
-            self.enumerate_all_layouts()
+        specs = (
+            [canonical_spec(s) for s in universe]
+            if universe is not None
+            else [canonical_spec(s) for s in self.enumerate_all_layouts()]
         )
         best = None
         cache = {}
@@ -361,11 +378,15 @@ class RecoverySearch:
         if not self.checker.context_report().ok:
             return outcome
 
-        # ③ warm start from surgical templates
+        # ③ warm start from surgical templates. The first feasible
+        # incumbent is always evaluated (the anytime contract); the clock
+        # bounds the rest.
         best = None
         for kind, spec in surgical_candidates(
             self.source, self.failed_ranks, legal_tps=self.legal_tps
         ):
+            if best is not None and (time.perf_counter() - start) * 1e3 > config.budget_ms:
+                break
             ev = self.evaluate(spec)
             if ev is not None and (best is None or ev.j > best.j):
                 best = ev
@@ -377,6 +398,9 @@ class RecoverySearch:
         # (unhashable); the ladder keys specs by set membership, so ingest in
         # the canonical tupled form. ``enumerate_all_layouts`` already yields
         # tuples; canonical_spec is idempotent and keeps one ingestion shape.
+        # The ingestion loop runs the cheap-bound pipeline per spec (checker +
+        # migration plan) — the budget bounds it too, keeping whatever bounds
+        # were ingested when it expires.
         specs = (
             [canonical_spec(s) for s in universe]
             if universe is not None
@@ -384,6 +408,13 @@ class RecoverySearch:
         )
         lb_records = []
         for spec in specs:
+            if (time.perf_counter() - start) * 1e3 > config.budget_ms:
+                break
+            if (
+                config.max_evaluations is not None
+                and len(lb_records) >= config.max_evaluations
+            ):
+                break
             rec = self._lb_components(spec)
             if rec is not None:
                 lb_records.append(rec)
@@ -407,15 +438,36 @@ class RecoverySearch:
         for a, q_bar in reversed(rung_edges):
             if (time.perf_counter() - start) * 1e3 > config.budget_ms:
                 break
+            if (
+                config.max_evaluations is not None
+                and outcome.evaluated >= config.max_evaluations
+            ):
+                break
             members = [rec for rec in lb_records if a <= rec["q_ub"] <= q_bar + 1e-12]
             if not members:
                 continue
             t_rec_lb = min(rec["t_rec_lb"] for rec in members)
             t_tr_lb = min(rec["t_tr_lb"] for rec in members)
-            m_low = self.bounds.region_m_low(
-                t_rec_lb=t_rec_lb, t_tr_lb=t_tr_lb, a=a
+            wall_lb = max(t_rec_lb, t_tr_lb)
+            # Membership certifies only q <= q_ub <= q_bar, never q >= a:
+            # a member's evaluated q can sit arbitrarily below its own q_ub
+            # (the FLOPs bound ignores tau deltas, link latency and sync),
+            # and J = q*h(r) is NOT monotone in q around the credit
+            # saturation point (B/q >= R_wall => r = 0 => J = q*h(0)). The
+            # sound rung upper is therefore the two-branch supremum: the
+            # saturated branch caps J by the largest throughput that can
+            # still saturate the credit at the wall lower bound; the
+            # unsaturated branch is the region bound evaluated at the only
+            # membership-certified ceiling, q_bar (credit B/q_bar).
+            saturation_q = min(q_bar, self.gbs / wall_lb) if wall_lb > 0.0 else q_bar
+            upper = max(
+                saturation_q * self.hazard.h(0.0),
+                q_bar * self.hazard.h(
+                    self.bounds.region_m_low(
+                        t_rec_lb=t_rec_lb, t_tr_lb=t_tr_lb, a=q_bar
+                    )
+                ),
             )
-            upper = q_bar * self.hazard.h(m_low)
             if incumbent is not None and upper <= incumbent.j:
                 outcome.rungs_pruned += 1
                 outcome.skipped_by_pruning += sum(
@@ -425,6 +477,11 @@ class RecoverySearch:
             for rec in members:
                 if rec["spec"] in evaluated_keys:
                     continue
+                if (
+                    config.max_evaluations is not None
+                    and outcome.evaluated >= config.max_evaluations
+                ):
+                    break
                 ev = self.evaluate(rec["spec"])
                 outcome.evaluated += 1
                 if ev is not None and (incumbent is None or ev.j > incumbent.j):

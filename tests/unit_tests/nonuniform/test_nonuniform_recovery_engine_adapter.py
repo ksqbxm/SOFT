@@ -244,3 +244,74 @@ faults:
 
     with pytest.raises(ValueError, match="live model"):
         decide_recovery(layout, (5,), model=None, args=args)
+
+
+class _FakeDist:
+    """Two-rank stand-in: every rank holds `own`; ranks disagree iff `own`
+    differs from the peer digest installed on the class."""
+
+    peer_digest = None
+
+    @staticmethod
+    def is_initialized():
+        return True
+
+    @staticmethod
+    def get_world_size(group=None):
+        return 2
+
+    @staticmethod
+    def all_gather_object(out_list, obj, group=None):
+        out_list[0] = obj
+        out_list[1] = _FakeDist.peer_digest if _FakeDist.peer_digest else obj
+
+
+class TestDecisionAgreement:
+    def test_no_op_without_distributed(self):
+        # dist not initialized in CPU tests: returns immediately.
+        import types
+
+        from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine \
+            import verify_recovery_decision_agreement
+        verify_recovery_decision_agreement(
+            types.SimpleNamespace(target_layout=_six_rank_layout()))
+
+    def test_divergent_decisions_fail_loudly(self, monkeypatch, tmp_path):
+        from hcu_megatron.features_manager.nonuniform import \
+            nonuniform_recovery_engine as engine_mod
+        from megatron.core.nonuniform_parallel import NonuniformParallelLayout
+
+        other = NonuniformParallelLayout.from_dict(
+            {
+                "version": 2,
+                "replicas": [
+                    {
+                        "replica_id": 0,
+                        "num_microbatches": 4,
+                        "stages": [
+                            {"layers": [0, 4], "tp_size": 2, "ranks": [0, 1]},
+                        ],
+                    },
+                    {
+                        "replica_id": 1,
+                        "num_microbatches": 4,
+                        "stages": [
+                            {"layers": [0, 4], "tp_size": 2, "ranks": [2, 3]},
+                        ],
+                    },
+                ],
+            }
+        )
+        _FakeDist.peer_digest = None
+        monkeypatch.setattr(engine_mod, "dist", _FakeDist)
+
+        mine = __import__("types").SimpleNamespace(target_layout=_six_rank_layout())
+        # peer agrees: no raise
+        engine_mod.verify_recovery_decision_agreement(mine)
+
+        # peer derived a different target: loud RuntimeError, never a hang
+        import hashlib, json
+        payload = json.dumps(other.to_dict(), sort_keys=True)
+        _FakeDist.peer_digest = hashlib.sha256(payload.encode()).hexdigest()
+        with pytest.raises(RuntimeError, match="diverged"):
+            engine_mod.verify_recovery_decision_agreement(mine)

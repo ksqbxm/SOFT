@@ -121,7 +121,16 @@ def _validate_survivor_grad_ready_baseline(
         else torch.device("cpu")
     )
     invalid = torch.tensor([int(local_invalid)], dtype=torch.int32, device=device)
-    if dist.is_initialized() and recovery_group is not None:
+    if dist.is_initialized():
+        # Skipping the all-reduce on a None group would let ranks disagree
+        # (one raises here, its peers hang in the next collective), and
+        # gathering over the default world after a fault is never sound.
+        if recovery_group is None:
+            raise ValueError(
+                "the grad-ready baseline check requires the rebuilt recovery "
+                "group when torch.distributed is initialized "
+                "(recovery_group is None)"
+            )
         dist.all_reduce(invalid, op=dist.ReduceOp.MAX, group=recovery_group)
     if invalid.item():
         raise RuntimeError(
@@ -767,19 +776,23 @@ def _gather_optimizer_state_metadata(
 ) -> dict[ParameterSemanticId, dict[str, Any]]:
     """Require replica-consistent scalar/non-tensor optimizer state before recovery."""
 
+    if dist.is_initialized() and context.recovery_group is None:
+        # A default-world gather after a fault either hangs on the dead rank
+        # or yields group-relative indices that are not logical ranks — the
+        # retired dead-rank filter indexed them as logical ranks. Never
+        # supportable; fail loudly instead.
+        raise ValueError(
+            "optimizer-state metadata gather requires the rebuilt recovery "
+            "group when torch.distributed is initialized "
+            "(recovery_group is None)"
+        )
     gathered = (
         _all_gather_objects(dict(local_metadata), group=context.recovery_group)
         if dist.is_initialized()
         else [dict(local_metadata)]
     )
     merged: dict[ParameterSemanticId, dict[str, Any]] = {}
-    for rank, rank_metadata in enumerate(gathered):
-        if (
-            dist.is_initialized()
-            and context.recovery_group is None
-            and rank in context.failed_ranks
-        ):
-            continue
+    for rank_metadata in gathered:
         for semantic_id, states in rank_metadata.items():
             target_states = merged.setdefault(semantic_id, {})
             for state_name, value in states.items():

@@ -15,10 +15,18 @@ this single function, so the module is reborn as a thin adapter:
   while the budget lasts);
 - translate to the policy contract the executor consumes.
 
-Process groups are never touched here; this is pure CPU decision making.
+Distributed agreement (planner engine): every survivor calls
+``decide_recovery`` independently, so the executor rebuilds the survivor
+world FIRST and the adapter (a) merges the per-rank param schemas on that
+world (:func:`_param_schema_from_model`) and (b) exposes
+:func:`verify_recovery_decision_agreement` for the caller to refuse a
+divergent decision loudly. Outside those two collectives this module is
+pure CPU decision making; process groups are never created or destroyed here.
 """
 
 from dataclasses import dataclass
+
+import torch.distributed as dist
 
 from megatron.core.nonuniform_parallel_layout import migration_is_feasible
 from megatron.core.nonuniform_parallel_recovery_policy import (
@@ -32,6 +40,11 @@ DEFAULT_MTTI_SECONDS = 3600.0
 # Optimistic per-GPU p2p capacity for the L1 transfer cut; refined by E5.
 DEFAULT_P2P_SPEC_BYTES_PER_S = 25.6e9
 DEFAULT_BUDGET_MS = 500.0
+# Deterministic evaluation cap: every survivor runs the search independently,
+# so the incumbent must not depend on wall-clock cutoffs. The count cap binds
+# first on uniform hardware; the wall-clock budget remains a safety net, and
+# verify_recovery_decision_agreement catches any residual divergence.
+DEFAULT_MAX_EVALUATIONS = 256
 
 # Engine selection constants consumed by the feature's argument validation
 # (the old engine module's names, reborn over the two live implementations).
@@ -162,13 +175,49 @@ def _cold_start_stack(args, *, survivors: int) -> _ColdStartStack:
 
 def _param_schema_from_model(source_layout, rank, model):
     from megatron.core.nonuniform_parallel_recovery_landing import (
-        _collect_local_parameter_records, _derive_param_schema)
+        _collect_local_parameter_records, _derive_param_schema, _gather_param_schema)
 
     chunks = model if isinstance(model, (list, tuple)) else [model]
     records = _collect_local_parameter_records(
         chunks, semantic_id_for_param_name=None
     )
-    return _derive_param_schema(source_layout, rank, records)
+    local_schema = _derive_param_schema(source_layout, rank, records)
+    if dist.is_initialized():
+        # Every survivor decides INDEPENDENTLY; a rank-local schema prices
+        # only this rank's semantics and the decisions would diverge. Merge
+        # the per-rank schemas on the (already rebuilt) survivor world so the
+        # search sees identical inputs everywhere. No distributed context
+        # (pure-CPU tests) keeps the rank-local schema.
+        return _gather_param_schema(local_schema)
+    return local_schema
+
+
+def verify_recovery_decision_agreement(decision, *, group=None) -> None:
+    """Fail loudly unless every survivor derived the identical target layout.
+
+    The planner's decision must be a distributed agreement: each survivor
+    runs the search locally, and any divergence (timing, inputs) that reached
+    the world rebuild would surface as a subgroup hang. This check turns that
+    into a startup-loud RuntimeError: hash the canonical target layout,
+    all-gather the digests, and refuse to continue on mismatch.
+    """
+    if not dist.is_initialized():
+        return
+    import hashlib
+    import json
+
+    payload = json.dumps(decision.target_layout.to_dict(), sort_keys=True)
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    gathered = [None] * dist.get_world_size(group)
+    dist.all_gather_object(gathered, digest)
+    distinct = sorted(set(gathered))
+    if len(distinct) > 1:
+        raise RuntimeError(
+            "recovery planner decisions diverged across survivors "
+            f"({len(distinct)} distinct target layouts); refusing to rebuild "
+            "a world on disagreement instead of hanging in subgroup "
+            "construction"
+        )
 
 
 def decide_recovery(
@@ -254,7 +303,9 @@ def decide_recovery(
         hazard=stack.hazard,
         bw_lb=stack.bw_lb,
         legal_tps=stack.legal_tps,
-        config=SearchConfig(budget_ms=budget_ms),
+        config=SearchConfig(
+            budget_ms=budget_ms, max_evaluations=DEFAULT_MAX_EVALUATIONS
+        ),
         universe=universe,
     )
     retired = tuple(
@@ -284,7 +335,7 @@ def _scheduled_faults(args) -> tuple:
     return tuple(getattr(elastic, "faults", ()) or ())
 
 
-def install_recovery_engine(*, args, runtime, forced_decision=None):
+def install_recovery_engine(*, args, runtime):
     """Startup seam: validate the scheduled fault chain, install the engine.
 
     Returns ``(engine, artifacts)`` mirroring the pre-rebuild contract the
@@ -295,17 +346,9 @@ def install_recovery_engine(*, args, runtime, forced_decision=None):
     more — the compile runs inline per fault in :func:`decide_recovery` — so
     it validates per-fault coverage plus a structural chain walk and returns
     ``(ENGINE_PLANNER, None)``; there are no startup compile artifacts.
-
-    ``forced_decision`` remains the calibration harness's test-only pinned
-    entry; the stub engine has no such entry and refuses it.
     """
     engine_name = str(getattr(args, "recovery_engine", ENGINE_STUB) or ENGINE_STUB)
     if engine_name == ENGINE_STUB:
-        if forced_decision is not None:
-            raise ValueError(
-                "--recovery-calibration-job requires --recovery-engine=planner "
-                "(the stub engine ignores the pinned decision)"
-            )
         from megatron.core.nonuniform_parallel_recovery_stub import (
             set_active_recovery_engine, validate_stub_fault_table)
 

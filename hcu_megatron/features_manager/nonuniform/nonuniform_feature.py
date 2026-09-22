@@ -6,9 +6,9 @@ The whole validation block is ported from soft_v0.2 arguments.py
 ``_validate_nonuniform_parallel_prototype_elastic_args``) without picking and
 choosing, with the porting-mandated deltas only:
 
-* the 17 planner arguments (``--recovery-*``) are gone — the deterministic
-  stub engine replaces the planner, and its startup chain replay replaces the
-  compiled-coverage bounds checks;
+* the old planner's 17 ``--recovery-*`` knobs are gone: the decision layer
+  is cold-start (``MEASURED_BEST_TFLOPS`` anchors in the engine adapter) and
+  only ``--recovery-engine {stub,planner}`` selects the engine;
 * the CUDA-graph ban is enforced as soon as ``--nonuniform-parallel-layout``
   is set (upstream only banned it on the elastic path);
 * the elastic-path numeric constraints (pure BF16, no FP8/FP4/MXFP8
@@ -72,7 +72,7 @@ class NonuniformParallelFeature(AbstractFeature):
             action='store_true',
             default=False,
             help=(
-                'Record the three recovery-calibration timers (stage service / '
+                'Record the three recovery timers (stage service / '
                 'family sync / reshard) as microsecond device events into a '
                 'per-rank jsonl file. Off by default; the disabled path costs '
                 'one attribute test per hook site and creates no device events.'
@@ -131,136 +131,10 @@ class NonuniformParallelFeature(AbstractFeature):
             help=(
                 'Which recovery decision engine to install: "stub" (the default) '
                 'serves the YAML-driven deterministic directives, "planner" runs '
-                'the exact offline compile and serves its certified decision table.'
+                'the rebuilt decision layer inline per fault (cold-start until '
+                'calibration lands).'
             ),
         )
-        group.add_argument(
-            '--recovery-physical-topology',
-            dest='recovery_physical_topology',
-            type=str,
-            default=None,
-            help=(
-                'Physical topology (node/rack membership) for the planner: a YAML/JSON '
-                'document, or the MEGATRON_RECOVERY_PHYSICAL_TOPOLOGY env var. Absent, '
-                'the run is treated as a single node.'
-            ),
-        )
-        group.add_argument(
-            '--recovery-weibull-k',
-            dest='recovery_weibull_k',
-            type=float,
-            default=1.0,
-            help='Weibull shape k of the planner fault model (default 1.0 = exponential).',
-        )
-        group.add_argument(
-            '--recovery-weibull-eta',
-            dest='recovery_weibull_eta',
-            type=float,
-            default=3600.0,
-            help='Weibull scale eta (seconds) of the planner fault model.',
-        )
-        group.add_argument(
-            '--recovery-coverage-depth',
-            dest='recovery_coverage_depth',
-            type=int,
-            default=2,
-            help=(
-                'Sequential fault events the planner enumerates (default 2: the '
-                'consecutive-double-fault closure). Must reach the scheduled chain.'
-            ),
-        )
-        group.add_argument(
-            '--recovery-coverage-cardinality',
-            dest='recovery_coverage_cardinality',
-            type=int,
-            default=1,
-            help=(
-                'Ranks per fault event the planner enumerates (default 1). Must cover '
-                'the largest scheduled kill_ranks set.'
-            ),
-        )
-        group.add_argument(
-            '--recovery-representative-count',
-            dest='recovery_representative_count',
-            type=int,
-            default=3,
-            help='Distance-0 representative candidates materialized ahead of the search.',
-        )
-        group.add_argument(
-            '--recovery-primitive-profile',
-            dest='recovery_primitive_profile',
-            type=str,
-            default='real',
-            choices=('real', 'none'),
-            help=(
-                '"real" measures the DCU primitives (GEMM, collectives, p2p) at startup; '
-                '"none" uses the synthetic profile.'
-            ),
-        )
-        group.add_argument(
-            '--recovery-measurement-table',
-            dest='recovery_measurement_table',
-            type=str,
-            default=None,
-            help=(
-                'Frozen measured-results artifact: either the calibration job output '
-                '(fingerprint + measurements) or a bare measurement table. Its '
-                'fingerprint must match this run, and a table that recorded a '
-                'communication failure is refused.'
-            ),
-        )
-        group.add_argument(
-            '--recovery-fault-calibration',
-            dest='recovery_fault_calibration',
-            type=str,
-            default=None,
-            help=(
-                'JSON overlay of measured recovery constants (communicator/restart/'
-                'warmup and the bound-side recovery_time_lb — the measured minimum '
-                'of the TRANSFER-FREE fixed parts; the bound adds the transfer '
-                'term itself) for the planner.'
-            ),
-        )
-        group.add_argument(
-            '--recovery-precompile-store',
-            dest='recovery_precompile_store',
-            type=str,
-            default=None,
-            help=(
-                'Decision-table cache path for the planner. An exact-input hit is served '
-                'directly; any drift, corruption or old-format file recompiles and rewrites.'
-            ),
-        )
-        group.add_argument(
-            '--recovery-session-store',
-            dest='recovery_session_store',
-            type=str,
-            default=None,
-            help=(
-                'Session directory for the planner compile: checkpoints the search so a '
-                'killed compile resumes from its last committed step instead of restarting. '
-                'Opt-in; without it the compile runs the identical in-memory path.'
-            ),
-        )
-        group.add_argument(
-            '--recovery-software-stack',
-            dest='recovery_software_stack',
-            type=str,
-            default='unspecified',
-            help='Software-stack label recorded in the calibration fingerprint.',
-        )
-        group.add_argument(
-            '--recovery-calibration-job',
-            dest='recovery_calibration_job',
-            type=str,
-            default=None,
-            help=(
-                'Measurement-job spec (one manifest item) for the calibration harness. '
-                'The job installs the planner with a PINNED decision for that item, runs '
-                'the window, writes its record and exits. Test-only: never a production path.'
-            ),
-        )
-
     def pre_validate_args(self, args):
         """Derive the layout-backed sizes and assert all executor constraints.
 
@@ -586,77 +460,15 @@ class NonuniformParallelFeature(AbstractFeature):
         self._validate_recovery_planner_args(args, config)
 
     def _validate_recovery_planner_args(self, args, config) -> None:
-        """Validate the planner's own configuration and its coverage of the schedule.
+        """Gate the planner engine: coverage of the scheduled fault chain.
 
         Unlike the stub — whose directives are read straight off the fault
-        table — the planner's strategy is an OUTPUT of the search, so the
-        table here is only a fault-injection schedule and a coverage
-        obligation. The obligation is checked now, before the compile: a chain
-        that the configured depth/cardinality cannot reach would otherwise
-        abort mid-flight with UNSEEN_RECOVERY_CONTEXT.
+        table — the planner's strategy is an OUTPUT of the inline search, so
+        the table here is only a fault-injection schedule and a coverage
+        obligation, checked now rather than mid-flight.
         """
-        from .nonuniform_recovery_engine import (ENGINE_PLANNER,
-                                                 validate_planner_coverage)
+        from .nonuniform_recovery_engine import validate_planner_coverage
 
-        calibration_job = getattr(args, "recovery_calibration_job", None)
-        if calibration_job is not None:
-            # A calibration job pins ONE transition through the planner's
-            # forced-decision entry and prices its record against the
-            # table-free analytical compile. The stub engine silently ignores
-            # the pin (the measurement would price the WRONG transition), and
-            # a frozen table or precompile store contaminates the analytical
-            # baseline with measured data — or skips the compile that derives
-            # it. Refuse the combination by name, before anything launches.
-            assert getattr(args, "recovery_engine", "stub") == ENGINE_PLANNER, (
-                '--recovery-calibration-job requires --recovery-engine=planner: '
-                'the stub engine ignores the pinned decision and would measure '
-                'the wrong transition'
-            )
-            assert getattr(args, "recovery_measurement_table", None) is None, (
-                '--recovery-calibration-job cannot run with '
-                '--recovery-measurement-table: the analytical baseline must be '
-                'measured by the table-free compile'
-            )
-            assert getattr(args, "recovery_precompile_store", None) is None, (
-                '--recovery-calibration-job cannot run with '
-                '--recovery-precompile-store: a store hit carries no compile '
-                'artifacts, so no analytical baseline exists to price against'
-            )
-        if getattr(args, "recovery_engine", "stub") != ENGINE_PLANNER:
+        if getattr(args, "recovery_engine", "stub") != "planner":
             return
-        assert int(getattr(args, "recovery_coverage_depth", 1)) >= 1, (
-            '--recovery-coverage-depth must be >= 1'
-        )
-        assert int(getattr(args, "recovery_coverage_cardinality", 1)) >= 1, (
-            '--recovery-coverage-cardinality must be >= 1'
-        )
-        assert int(getattr(args, "recovery_representative_count", 0)) >= 0, (
-            '--recovery-representative-count must be >= 0'
-        )
-        assert float(getattr(args, "recovery_weibull_k", 1.0)) > 0.0, (
-            '--recovery-weibull-k must be > 0'
-        )
-        assert float(getattr(args, "recovery_weibull_eta", 1.0)) > 0.0, (
-            '--recovery-weibull-eta must be > 0'
-        )
-        topology_path = getattr(args, "recovery_physical_topology", None)
-        if topology_path is not None:
-            assert os.path.isfile(topology_path), (
-                f'--recovery-physical-topology {topology_path!r} is not a readable file'
-            )
-        table_path = getattr(args, "recovery_measurement_table", None)
-        if table_path is not None:
-            assert os.path.isfile(table_path), (
-                f'--recovery-measurement-table {table_path!r} is not a readable file'
-            )
-        calibration_path = getattr(args, "recovery_fault_calibration", None)
-        if calibration_path is not None:
-            assert os.path.isfile(calibration_path), (
-                f'--recovery-fault-calibration {calibration_path!r} is not a readable file'
-            )
-        calibration_job = getattr(args, "recovery_calibration_job", None)
-        if calibration_job is not None:
-            assert os.path.isfile(calibration_job), (
-                f'--recovery-calibration-job {calibration_job!r} is not a readable file'
-            )
         validate_planner_coverage(args, config.faults)

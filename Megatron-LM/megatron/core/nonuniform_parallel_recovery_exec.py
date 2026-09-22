@@ -6,11 +6,10 @@ the decision layer's ``RecoveryDecision`` describes:
 - world rebuild: ``reinitialize_nonuniform_distributed_world`` (destroy +
   rebuild over a PrefixStore rendezvous; the E3 abort ordering and the
   ``global_ranks_in_group`` seeding live inside that function);
-- **Part 2 parameter transfer**: the ``MigrationPlan``'s exact per-pair
-  segments executed as pure D2D ``batch_isend_irecv`` exchanges on the
-  rebuilt survivor default world (phases: self copies, then INTRA_REPLICA,
-  barrier, then DONOR — summed only because the phases barrier, matching the
-  T_tr lower bound's phase model);
+- **Part 2 parameter transfer** lives in
+  ``nonuniform_parallel_recovery_transfer`` (``build_recovery_transfer_handle``
+  + chunked ``launch_async_segments``); this module only compiles the plan
+  into pure-CPU per-segment instructions (``build_transfer_specs``);
 - recovery-step assembly: ``RecoveryStepState`` with roles from the decision
   (HEALTHY_CONTRIBUTOR runs the same-global-window plan; ZERO_GRADIENT
   participants contribute nothing), plus ``timings_ns`` backfill — the first
@@ -20,12 +19,8 @@ Process groups come from the caller (the rebuilt default world carries the
 point-to-point ops); no ``parallel_state`` globals are read.
 """
 
-import time
 from dataclasses import dataclass
-from typing import Any
 
-import torch
-import torch.distributed as dist
 from megatron.core.nonuniform_parallel import (RecoveryStepRole,
                                                RecoveryStepState)
 from megatron.core.nonuniform_parallel_layout import (NonuniformParallelLayout,
@@ -53,29 +48,6 @@ class SegmentTransferSpec:
     @property
     def is_local(self) -> bool:
         return self.source_rank == self.target_rank
-
-
-@dataclass(frozen=True)
-class TransferPhaseStats:
-    phase: str
-    segments: int
-    bytes_moved: int
-    duration_s: float
-
-
-@dataclass(frozen=True)
-class RecoveryExecReport:
-    transfer_phases: tuple[TransferPhaseStats, ...]
-    recovery_step_s: float
-    timings_ns: dict
-
-    @property
-    def transfer_seconds_total(self) -> float:
-        return sum(phase.duration_s for phase in self.transfer_phases)
-
-    @property
-    def bytes_moved_total(self) -> int:
-        return sum(phase.bytes_moved for phase in self.transfer_phases)
 
 
 def semantic_key(semantic_id) -> tuple:
@@ -115,111 +87,6 @@ def build_transfer_specs(
             )
         )
     return tuple(specs)
-
-
-def _element_size(shards: dict) -> int:
-    for tensor in shards.values():
-        return tensor.element_size()
-    return 1
-
-
-def execute_parameter_transfer(
-    specs: tuple[SegmentTransferSpec, ...],
-    *,
-    logical_rank: int,
-    mapping,
-    local_shards: dict,
-    new_shard_shapes: dict,
-    group: Any = None,
-) -> tuple[dict, tuple[TransferPhaseStats, ...]]:
-    """Run one rank's side of the migration; returns the new local shards.
-
-    ``local_shards`` maps semantic keys to this rank's OLD flat shard tensors
-    (only for semantics it owns under the old layout); ``new_shard_shapes``
-    maps the semantics it owns under the NEW layout to their local numel.
-    Exchanges ride the rebuilt survivor default world via one
-    ``batch_isend_irecv`` per phase (multi-pair concurrent — the same shape
-    the per-resource cut lower bound models).
-    """
-    outgoing = [s for s in specs if s.source_rank == logical_rank and not s.is_local]
-    incoming = [s for s in specs if s.target_rank == logical_rank and not s.is_local]
-    local_copies = [s for s in specs if s.is_local and s.target_rank == logical_rank]
-
-    new_shards = {
-        key: torch.zeros(numel, dtype=next(iter(local_shards.values())).dtype)
-        if local_shards
-        else torch.zeros(numel)
-        for key, numel in new_shard_shapes.items()
-    }
-
-    stats: list[TransferPhaseStats] = []
-
-    def run_phase(phase: str, sends: list, recvs: list) -> None:
-        if not sends and not recvs and phase != SELF_PHASE:
-            stats.append(TransferPhaseStats(phase, 0, 0, 0.0))
-            return
-        started = time.perf_counter()
-        ops = []
-        for spec in sends:
-            buffer = local_shards[spec.semantic_key].view(-1)
-            ops.append(
-                dist.P2POp(
-                    dist.isend,
-                    buffer.narrow(0, spec.source_offset, spec.length),
-                    mapping.distributed_rank(spec.target_rank),
-                    group,
-                )
-            )
-        for spec in recvs:
-            buffer = new_shards[spec.semantic_key].view(-1)
-            ops.append(
-                dist.P2POp(
-                    dist.irecv,
-                    buffer.narrow(0, spec.target_offset, spec.length),
-                    mapping.distributed_rank(spec.source_rank),
-                    group,
-                )
-            )
-        moved = sum(spec.length for spec in sends) * _element_size(local_shards)
-        if ops:
-            for work in dist.batch_isend_irecv(ops):
-                work.wait()
-        stats.append(
-            TransferPhaseStats(
-                phase=phase,
-                segments=len(sends) + len(recvs),
-                bytes_moved=moved,
-                duration_s=time.perf_counter() - started,
-            )
-        )
-
-    # SELF phase: no wire, direct local copies into the new shards.
-    started = time.perf_counter()
-    for spec in local_copies:
-        src = local_shards[spec.semantic_key].view(-1)
-        dst = new_shards[spec.semantic_key].view(-1)
-        dst.narrow(0, spec.target_offset, spec.length).copy_(
-            src.narrow(0, spec.source_offset, spec.length)
-        )
-    stats.append(
-        TransferPhaseStats(
-            phase=SELF_PHASE,
-            segments=len(local_copies),
-            bytes_moved=sum(s.length for s in local_copies) * _element_size(local_shards),
-            duration_s=time.perf_counter() - started,
-        )
-    )
-
-    run_phase(INTRA_PHASE, [s for s in outgoing if s.phase == INTRA_PHASE],
-              [s for s in incoming if s.phase == INTRA_PHASE])
-    if group is not None:
-        dist.barrier(group)
-    else:
-        dist.barrier()
-    run_phase(DONOR_PHASE, [s for s in outgoing if s.phase == DONOR_PHASE],
-              [s for s in incoming if s.phase == DONOR_PHASE])
-    dist.barrier(group) if group is not None else dist.barrier()
-    return new_shards, tuple(stats)
 
 
 def build_recovery_step_state(

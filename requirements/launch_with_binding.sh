@@ -1,11 +1,15 @@
 #!/bin/bash
 
 # These variables should be modified according to the environment of the machine you are using.
-# Please choose one from [wz, 508-shca, 508-mlnx, 811-shca].
+# Please choose one from [local, wz, 508-shca, 508-mlnx, 811-shca]. (local = this machine, measured)
+
+# local (this machine: 2x Hygon C86-4G 7495, 8x BW200; card->NUMA measured 2026-09-21: 0->3 1->1 2->1 3->0 4->7 5->5 6->5 7->4)
+export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+numa_map=(3 1 1 0 7 5 5 4)
 
 # wz
-export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-numa_map=(0 1 2 3 4 5 6 7)
+# export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+# numa_map=(0 1 2 3 4 5 6 7)
 
 # 508-shca
 # export HIP_VISIBLE_DEVICES=0,1,2,3,5,4,7,6

@@ -202,8 +202,6 @@ faults:
         dataloader_type="single",
         cuda_graph_impl="none",
         bf16=True,
-        recovery_coverage_depth=1,
-        recovery_coverage_cardinality=1,
     )
 
     NonuniformParallelFeature()._validate_nonuniform_parallel_prototype_elastic_args(args)

@@ -13,7 +13,8 @@ stage only the rearrange template applies):
      its current one; evicted survivors land by widening another stage
      (same or another replica) to a legal TP width that absorbs all of them.
   B. ``boundary_recut`` — drop the failed stage and hand its layer range to
-     one neighbour; its surviving ranks land exactly as in A.
+     one neighbour; the stage no longer exists, so ALL of its surviving
+     ranks are evicted and land by widening a stage as in A.
   C. ``replica_rearrange`` — re-pipeline the failed replica's survivors into
      a fresh bounded set of shapes.
 
@@ -67,13 +68,6 @@ def _clone(base):
             for rid, mb, stages in base]
 
 
-def _finalize(replicas):
-    return tuple(
-        (rid, mb, tuple((s[0], s[1], s[2], tuple(s[3])) for s in stages))
-        for rid, mb, stages in replicas
-    )
-
-
 def _landing_placements(evicted, base, legal_tps, forbid):
     """Yield mutated copies of ``base`` with all evicted ranks in one widened stage."""
     for rep_idx in range(len(base)):
@@ -101,14 +95,21 @@ def _rearranged_specs(base, rep_idx, survivors, legal_tps, num_layers, budget=8)
         if clone:
             yield clone
         return
-    shapes = _replica_shapes(
-        layer_choices=_divisors(num_layers),
-        legal_tps=legal_tps,
-        num_layers=num_layers,
-        rank_budget=len(survivors),
-        model_shape=_UNBOUNDED_SHAPE,
-        hbm_bytes=float("inf"),
-    )
+    # Exact rank budget: a rearranged replica must place EVERY survivor, so
+    # shapes that leave ranks unspent are dead-on-arrival (ALL_RANKS_PLACED)
+    # and are filtered here rather than emitted for the checker to reject.
+    shapes = [
+        shape
+        for shape in _replica_shapes(
+            layer_choices=_divisors(num_layers),
+            legal_tps=legal_tps,
+            num_layers=num_layers,
+            rank_budget=len(survivors),
+            model_shape=_UNBOUNDED_SHAPE,
+            hbm_bytes=float("inf"),
+        )
+        if shape.rank_cost == len(survivors)
+    ]
     rank_order = sorted(survivors)
     for shape in shapes[:budget]:
         stages = []
@@ -121,6 +122,20 @@ def _rearranged_specs(base, rep_idx, survivors, legal_tps, num_layers, budget=8)
         clone = _clone(base)
         clone[rep_idx][2] = stages
         yield clone
+
+
+def _yield_landed(kind, variant, evicted, legal_tps, forbid):
+    """Yield one surgical variant; evicted ranks land by widening a stage.
+
+    With no evicted ranks the variant is complete as-is. A widened stage may
+    belong to any replica (docstring: "same or another") except those in
+    ``forbid`` — the stages this variant already mutated.
+    """
+    if not evicted:
+        yield (kind, canonical_spec(variant))
+        return
+    for landed in _landing_placements(evicted, variant, legal_tps, forbid):
+        yield (kind, canonical_spec(landed))
 
 
 def surgical_candidates(source, failed_ranks, *, legal_tps, max_rearrangements=8):
@@ -145,54 +160,50 @@ def surgical_candidates(source, failed_ranks, *, legal_tps, max_rearrangements=8
             stage_idx = lost_stages[0]
             l0, l1, tp, ranks = stages[stage_idx]
             stage_survivors = [r for r in ranks if r not in failed]
+
+            # A: shrink the failed stage in place to a legal smaller width.
+            # The first new_tp survivors stay; the rest are evicted and land
+            # by widening a stage (any replica except the shrunk one itself).
             for new_tp in sorted(t for t in legal_tps if t < tp):
                 if new_tp > len(stage_survivors) or new_tp == 0:
                     continue
-                evicted = sorted(stage_survivors[new_tp:])
-                shrunk_variants = []
-                # A: shrink in place.
                 clone = _clone(base)
                 clone[rep_idx][2][stage_idx][2] = new_tp
                 clone[rep_idx][2][stage_idx][3] = stage_survivors[:new_tp]
-                shrunk_variants.append(clone)
-                # B: drop the stage, neighbour absorbs its layers.
-                for neighbour in (stage_idx - 1, stage_idx + 1):
-                    if not 0 <= neighbour < len(stages):
-                        continue
-                    clone = _clone(base)
-                    rep_stages = clone[rep_idx][2]
-                    n_l0, n_l1, n_tp, n_ranks = rep_stages[neighbour]
-                    if neighbour < stage_idx:
-                        rep_stages[neighbour][1] = l1
-                    else:
-                        rep_stages[neighbour][0] = l0
-                    del rep_stages[stage_idx]
-                    shrunk_variants.append(clone)
-                    # undo for the other neighbour iteration
-                    clone = _clone(base)
-                for variant in shrunk_variants:
-                    if not evicted:
-                        yield ("tp_shrink" if variant[rep_idx][2] and len(variant[rep_idx][2]) == len(base[rep_idx][2]) else "boundary_recut", _finalize(variant))
-                    else:
-                        forbid = {
-                            (r, s)
-                            for r, (_rid2, _mb2, st2) in enumerate(base)
-                            for s in range(len(st2))
-                            if _rid2 == rid
-                        }
-                        for landed in _landing_placements(
-                            evicted, variant, legal_tps, forbid
-                        ):
-                            kind = (
-                                "tp_shrink"
-                                if len(landed[rep_idx][2]) == len(base[rep_idx][2])
-                                else "boundary_recut"
-                            )
-                            yield (kind, _finalize(landed))
+                yield from _yield_landed(
+                    "tp_shrink",
+                    clone,
+                    sorted(stage_survivors[new_tp:]),
+                    legal_tps,
+                    forbid={(rep_idx, stage_idx)},
+                )
+
+            # B: drop the failed stage; one neighbour absorbs its layer
+            # range. The stage no longer exists, so EVERY one of its
+            # survivors is evicted and lands by widening a stage (any
+            # replica except the neighbour that just absorbed the layers).
+            # With no stage survivors the variant is complete as-is.
+            for neighbour in (stage_idx - 1, stage_idx + 1):
+                if not 0 <= neighbour < len(stages):
+                    continue
+                clone = _clone(base)
+                rep_stages = clone[rep_idx][2]
+                if neighbour < stage_idx:
+                    rep_stages[neighbour][1] = l1
+                else:
+                    rep_stages[neighbour][0] = l0
+                del rep_stages[stage_idx]
+                yield from _yield_landed(
+                    "boundary_recut",
+                    clone,
+                    sorted(stage_survivors),
+                    legal_tps,
+                    forbid={(rep_idx, neighbour)},
+                )
 
         # C: whole-replica rearrange (always available).
         for clone in _rearranged_specs(
             base, rep_idx, survivors, legal_tps, num_layers,
             budget=max_rearrangements,
         ):
-            yield ("replica_rearrange", _finalize(clone))
+            yield ("replica_rearrange", canonical_spec(clone))

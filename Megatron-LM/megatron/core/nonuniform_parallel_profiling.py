@@ -277,6 +277,12 @@ def configure_from_args(
         # per rank so ranks never share one file.
         root, ext = os.path.splitext(output)
         output = f"{root}_rank{rank}{ext or '.jsonl'}"
+    if _SINK is not None and _SINK._output_path == output:
+        # Damaged ranks re-run setup_model_and_optimizer after a recovery;
+        # rebuilding the sink would truncate the jsonl (mode "w") and reset
+        # the warmup — losing exactly the pre-fault records on the ranks
+        # that rebuilt. Keep the live handle and its step counter.
+        return _SINK
     directory = os.path.dirname(os.path.abspath(output))
     os.makedirs(directory, exist_ok=True)
     sink = ProfileSink(

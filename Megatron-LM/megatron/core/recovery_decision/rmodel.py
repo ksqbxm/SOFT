@@ -4,7 +4,8 @@
 with ``T_tr`` derived from the migration plan's exact per-pair bytes via the
 per-resource cut ``max_r B_r / C_r^ub`` (per INTRA/DONOR phase, summed only
 because the phases barrier), ``T_rec`` the cap-check min-max over the healthy
-replicas plus the fixed recovery overhead ``z_i``, and the credited form
+replicas (the fixed recovery overhead ``z_i`` is applied exactly once, at
+composition inside ``RModel.credited_r`` — callers must not pre-add it), and the credited form
 ``R = [R_wall - B / Q]+`` closing the loop with the objective (§2-1).
 
 Bandwidth dual track (§4-3): bounds consume optimistic capacities

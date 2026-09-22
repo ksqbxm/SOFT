@@ -40,7 +40,14 @@ class CreditBounds:
         return max(max(t_rec_lb, t_tr_lb) - self.gbs / q_lb, 0.0)
 
     def region_m_low(self, *, t_rec_lb: float, t_tr_lb: float, a: float) -> float:
-        """Region [a, q_bar]: the most optimistic branch's credit is B / a."""
+        """Region [a, q_bar] over candidates whose ACTUAL q >= a: the most
+        optimistic branch's credit is B / a.
+
+        Callers that key region membership on a throughput UPPER bound
+        (``a <= q_ub <= q_bar`` certifies only ``q <= q_bar``) must evaluate
+        this at ``a=q_bar`` and pair it with the credit-saturated branch —
+        see the two-branch rung upper in ``search.RecoverySearch.search``.
+        """
         return max(max(t_rec_lb, t_tr_lb) - self.gbs / a, 0.0)
 
     def branch_m_low(
