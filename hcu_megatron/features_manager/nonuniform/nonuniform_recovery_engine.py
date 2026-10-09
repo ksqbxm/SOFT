@@ -24,6 +24,7 @@ divergent decision loudly. Outside those two collectives this module is
 pure CPU decision making; process groups are never created or destroyed here.
 """
 
+import os
 from dataclasses import dataclass
 
 import torch.distributed as dist
@@ -50,6 +51,181 @@ DEFAULT_MAX_EVALUATIONS = 256
 # (the old engine module's names, reborn over the two live implementations).
 ENGINE_STUB = "stub"
 ENGINE_PLANNER = "planner"
+
+# Calibration library (design §8): the offline profiling seed lands here
+# (scripts/offline_profile.sh -> scripts/build_calibration_library.py) and
+# decide_recovery consumes it. Missing or malformed file -> analytic
+# cold-start (calibration is a quality switch, not a functional one).
+DEFAULT_CALIBRATION_ROOT = "exp/calibration"
+
+
+def _model_fingerprint(args) -> str:
+    """Architecture fingerprint keying the library filename (param part).
+
+    The landing-derived param schema is not reproducible offline (it needs
+    the live model plus the survivor-world merge), so the library name keys
+    on the architecture dims instead; the offline builder imports this
+    exact helper, which keeps offline and online names bit-identical.
+    """
+    import hashlib
+
+    parts = [
+        str(getattr(args, "num_layers", 0) or 0),
+        str(getattr(args, "hidden_size", 0) or 0),
+        str(getattr(args, "ffn_hidden_size", 0) or 0),
+        str(getattr(args, "num_attention_heads", 0) or 0),
+        str(getattr(args, "num_query_groups", 0) or 0),
+        str(
+            getattr(args, "padded_vocab_size", None)
+            or getattr(args, "vocab_size", 0)
+            or 0
+        ),
+    ]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def calibration_library_path_for_args(args) -> str:
+    """Library file this training context consumes (may not exist yet)."""
+    from megatron.core.recovery_decision.calibration import hw_digest
+
+    seq = getattr(args, "decoder_seq_length", None) or args.seq_length
+    hw = hw_digest(
+        seq_length=seq,
+        micro_batch_size=args.micro_batch_size,
+        impl="local",
+    )
+    root = (
+        getattr(args, "recovery_calibration_root", None)
+        or DEFAULT_CALIBRATION_ROOT
+    )
+    filename = f"calibration_{_model_fingerprint(args)}_{hw}.json"
+    return os.path.join(root, filename)
+
+
+def _merge_tau(tau, fit):
+    """Fitted (theta, delta, role) values over a StageTau, per measured tp.
+
+    The E1 fit covers only the tp values the grid embedded; tp entries the
+    fit did not measure keep their analytic priors (mixed provenance,
+    design §3-3), and tp values outside the legal set are ignored.
+    """
+    if not fit:
+        return tau
+    from megatron.core.recovery_decision.qmodel import StageTau
+
+    theta = dict(tau.theta_us_per_layer)
+    delta = dict(tau.delta_us)
+    for key, table in (("theta_us_per_layer", theta), ("delta_us", delta)):
+        for tp_str, value in (fit.get(key) or {}).items():
+            tp = int(tp_str)
+            if tp in table and value is not None:
+                table[tp] = float(value)
+    return StageTau(
+        theta_us_per_layer=theta,
+        delta_us=delta,
+        delta_F_us=(
+            float(fit["delta_F_us"])
+            if fit.get("delta_F_us") is not None
+            else tau.delta_F_us
+        ),
+        delta_L_us=(
+            float(fit["delta_L_us"])
+            if fit.get("delta_L_us") is not None
+            else tau.delta_L_us
+        ),
+    )
+
+
+def _apply_calibration_overrides(stack, lib_data):
+    """Library values over the cold-start stack; absent fields keep priors.
+
+    Pure function of (stack, raw section dicts) -> (stack, provenance):
+    CPU-testable without distributed state, and every survivor applies the
+    identical overrides from the identical file, so the agreement contract
+    (verify_recovery_decision_agreement) still backstops divergence.
+    """
+    from megatron.core.recovery_decision.qmodel import QModel
+    from megatron.core.recovery_decision.rmodel import BwTrack, RModel
+
+    provenance = {
+        "compute": "cold-start",
+        "pipeline": "cold-start",
+        "comm": "cold-start",
+        "recovery": "cold-start",
+    }
+    qm = stack.qmodel
+
+    compute = lib_data.get("compute") or {}
+    tau_fwd = _merge_tau(qm.tau_fwd, compute.get("fwd"))
+    tau_bwd = _merge_tau(qm.tau_bwd, compute.get("bwd"))
+    if compute.get("fwd") or compute.get("bwd"):
+        provenance["compute"] = "library"
+
+    pipeline = lib_data.get("pipeline") or {}
+    rho_sync = qm.rho_sync
+    t_residual_s = qm.t_residual_s
+    delta_t_s = qm.delta_t_s
+    if pipeline.get("rho_sync") is not None:
+        rho_sync = float(pipeline["rho_sync"])
+        provenance["pipeline"] = "library"
+    if pipeline.get("t_residual_us") is not None:
+        t_residual_s = float(pipeline["t_residual_us"]) * 1e-6
+        provenance["pipeline"] = "library"
+    if pipeline.get("delta_t_s") is not None:
+        delta_t_s = float(pipeline["delta_t_s"])
+        provenance["pipeline"] = "library"
+    qmodel = QModel(
+        core=qm.core,
+        tau_fwd=tau_fwd,
+        tau_bwd=tau_bwd,
+        workload=qm.workload,
+        gbs=qm.gbs,
+        link_latency_us=qm.link_latency_us,
+        delta_t_s=delta_t_s,
+        rho_sync=rho_sync,
+        c_sync_s=qm.c_sync_s,
+        t_residual_s=t_residual_s,
+    )
+
+    rm = stack.rmodel
+    recovery = lib_data.get("recovery") or {}
+    w_const_s = rm.w_const_s
+    z_i_s = rm.z_i_s
+    rho_overlap = rm.rho_overlap
+    if recovery.get("w_const_s") is not None:
+        w_const_s = float(recovery["w_const_s"])
+        provenance["recovery"] = "library"
+    if recovery.get("z_i_s") is not None:
+        z_i_s = float(recovery["z_i_s"])
+        provenance["recovery"] = "library"
+    if recovery.get("rho_overlap") is not None:
+        rho_overlap = min(1.0, max(0.0, float(recovery["rho_overlap"])))
+        provenance["recovery"] = "library"
+    rmodel = RModel(w_const_s=w_const_s, rho_overlap=rho_overlap, z_i_s=z_i_s)
+
+    comm = lib_data.get("comm") or {}
+    bw_lb = stack.bw_lb
+    # The measured idle curve replaces the spec constant on the optimistic
+    # track (idle capacity >= contended capacity, so the bound stays
+    # admissible); the contended curve and the >30% decay verdict stay
+    # advisory in v1 (design §4-3 track switch is a human-reviewed change).
+    if comm.get("p2p_idle_bytes_per_s"):
+        bw_lb = BwTrack(
+            per_gpu_bytes_per_s=float(comm["p2p_idle_bytes_per_s"]),
+            name="idle",
+        )
+        provenance["comm"] = "library"
+
+    calibrated = _ColdStartStack(
+        qmodel=qmodel,
+        rmodel=rmodel,
+        hazard=stack.hazard,
+        bw_lb=bw_lb,
+        model_dims=stack.model_dims,
+        workload=stack.workload,
+        legal_tps=stack.legal_tps,
+    )
+    return calibrated, provenance
 
 
 @dataclass(frozen=True)
@@ -268,6 +444,19 @@ def decide_recovery(
                                                            surgical_candidates)
 
     stack = _cold_start_stack(args, survivors=len(source_layout.active_ranks) - len(failed))
+    lib_path = calibration_library_path_for_args(args)
+    try:
+        from megatron.core.recovery_decision.calibration import CalibrationLibrary
+
+        library_data = CalibrationLibrary.load(lib_path).data
+    except (OSError, ValueError):
+        calibration_note = "calibration=miss"
+    else:
+        stack, provenance = _apply_calibration_overrides(stack, library_data)
+        calibration_note = "calibration=" + ",".join(
+            f"{section}:{source}"
+            for section, source in sorted(provenance.items())
+        )
 
     # Universe: surgical templates first (fast first solution), then the
     # E1-grid structures; the anytime budget bounds total work.
@@ -325,7 +514,7 @@ def decide_recovery(
             f"recovery_decision v1 [{decision.mode_label}] "
             f"evaluated={decision.outcome.evaluated} "
             f"pruned={decision.outcome.skipped_by_pruning} "
-            f"budget_ms={budget_ms}"
+            f"budget_ms={budget_ms} {calibration_note}"
         ),
     )
 

@@ -131,8 +131,21 @@ class NonuniformParallelFeature(AbstractFeature):
             help=(
                 'Which recovery decision engine to install: "stub" (the default) '
                 'serves the YAML-driven deterministic directives, "planner" runs '
-                'the rebuilt decision layer inline per fault (cold-start until '
-                'calibration lands).'
+                'the rebuilt decision layer inline per fault (calibration '
+                'library when present, analytic cold-start otherwise).'
+            ),
+        )
+        group.add_argument(
+            '--recovery-calibration-root',
+            dest='recovery_calibration_root',
+            type=str,
+            default='exp/calibration',
+            help=(
+                'Directory searched for the offline-profiling seed '
+                'calibration_<model>_<hw>.json consumed by '
+                '--recovery-engine=planner (produced by '
+                'scripts/offline_profile.sh). A missing or fingerprint-'
+                'mismatched file falls back to the analytic cold-start stack.'
             ),
         )
     def pre_validate_args(self, args):
