@@ -918,19 +918,25 @@ def stage_local_model_dims(args: Any) -> dict[str, int | None]:
     }
 
 
-def rank_ownership(layout: NonuniformParallelLayout, global_rank: int) -> tuple[int, int, int]:
-    """Return the logical ownership key ``(layer_start, layer_end, tp_size)`` of one rank.
+def rank_ownership(
+    layout: NonuniformParallelLayout, global_rank: int
+) -> tuple[int, int, int, int]:
+    """Return the logical ownership key ``(layer_start, layer_end, tp_size, tp_index)`` of a rank.
 
     Two ranks with equal ownership hold the same reduced parameter shards; a change in this key is
-    exactly the condition under which a rank's local state must be migrated or rebuilt. The key is
-    replica-id agnostic: data-parallel replicas are homogeneous, so a rank that keeps its layer
-    range and TP size while moving to a different replica already holds the correct shards.
+    exactly the condition under which a rank's local state must be migrated or rebuilt. The TP
+    group position is part of the key: the same layer range and TP size at another position is a
+    different shard. The key is replica-id agnostic: data-parallel replicas are homogeneous, so a
+    rank that keeps its layer range, TP size and TP position while moving to a different replica
+    already holds the correct shards.
     """
 
     return rank_ownership_index(layout)[global_rank]
 
 
-def rank_ownership_index(layout: NonuniformParallelLayout) -> dict[int, tuple[int, int, int]]:
+def rank_ownership_index(
+    layout: NonuniformParallelLayout,
+) -> dict[int, tuple[int, int, int, int]]:
     """Return ``{global_rank: rank_ownership(layout, rank)}`` for every active rank.
 
     The single definition of the ownership key: one pass over the stages
@@ -939,10 +945,10 @@ def rank_ownership_index(layout: NonuniformParallelLayout) -> dict[int, tuple[in
     """
 
     return {
-        rank: (stage.layer_start, stage.layer_end, stage.tp_size)
+        rank: (stage.layer_start, stage.layer_end, stage.tp_size, tp_index)
         for replica in layout.replicas
         for stage in replica.stages
-        for rank in stage.tp_ranks
+        for tp_index, rank in enumerate(stage.tp_ranks)
     }
 
 
