@@ -40,11 +40,11 @@ ANCHOR_TFLOPS = 149.7  # vanilla-path anchor efficiency reference
 DEFAULT_MTTI_SECONDS = 3600.0
 # Optimistic per-GPU p2p capacity for the L1 transfer cut; refined by E5.
 DEFAULT_P2P_SPEC_BYTES_PER_S = 25.6e9
-DEFAULT_BUDGET_MS = 500.0
-# Deterministic evaluation cap: every survivor runs the search independently,
-# so the incumbent must not depend on wall-clock cutoffs. The count cap binds
-# first on uniform hardware; the wall-clock budget remains a safety net, and
-# verify_recovery_decision_agreement catches any residual divergence.
+# No wall-clock cutoff: every survivor runs the search independently, so the
+# incumbent must not depend on timing. The deterministic evaluation cap below
+# is the only truncation; verify_recovery_decision_agreement catches any
+# residual divergence.
+DEFAULT_BUDGET_MS = float("inf")
 DEFAULT_MAX_EVALUATIONS = 256
 
 # Engine selection constants consumed by the feature's argument validation
@@ -436,12 +436,8 @@ def decide_recovery(
         param_schema = _param_schema_from_model(source_layout, args.rank, model)
 
     from megatron.core.recovery_decision.compiler import decide
-    from megatron.core.recovery_decision.layout_gen import \
-        enumerate_candidate_layouts
     from megatron.core.recovery_decision.search import SearchConfig
-    from megatron.core.recovery_decision.templates import (canonical_spec,
-                                                           spec_of,
-                                                           surgical_candidates)
+    from megatron.core.recovery_decision.templates import surgical_candidates
 
     stack = _cold_start_stack(args, survivors=len(source_layout.active_ranks) - len(failed))
     lib_path = calibration_library_path_for_args(args)
@@ -458,27 +454,14 @@ def decide_recovery(
             for section, source in sorted(provenance.items())
         )
 
-    # Universe: surgical templates first (fast first solution), then the
-    # E1-grid structures; the anytime budget bounds total work.
+    # Universe: the surgical templates only. The E1 grid enumeration grows
+    # combinatorially with the survivor count (it never returns past ~16
+    # survivors), so it is not part of the online universe.
     universe = [
         spec for _kind, spec in surgical_candidates(
             source_layout, failed, legal_tps=stack.legal_tps
         )
     ]
-    seen = {canonical_spec(spec) for spec in universe}
-    for layout in enumerate_candidate_layouts(
-        num_ranks=len(source_layout.active_ranks) - len(failed),
-        num_layers=source_layout.num_layers,
-        model_dims=stack.model_dims,
-        gbs=args.global_batch_size,
-        mbs=args.micro_batch_size,
-        hbm_bytes=float("inf"),
-        model_shape=stack.workload.model_shape,
-    ):
-        spec = spec_of(layout)
-        if canonical_spec(spec) not in seen:
-            seen.add(canonical_spec(spec))
-            universe.append(spec)
 
     decision = decide(
         source=source_layout,
