@@ -24,6 +24,14 @@ from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import 
     ENGINE_PLANNER, ENGINE_STUB, decide_recovery, install_recovery_engine)
 
 
+@pytest.fixture(autouse=True)
+def _single_node_launch(monkeypatch):
+    # This suite runs under torch.distributed.run on one node, where every
+    # rank is on node0 and install's launch check refuses any kill set;
+    # these tests exercise the engine, not the launch topology.
+    monkeypatch.delenv("TORCHELASTIC_RUN_ID", raising=False)
+
+
 def _six_rank_layout():
     return NonuniformParallelLayout.from_dict(
         {

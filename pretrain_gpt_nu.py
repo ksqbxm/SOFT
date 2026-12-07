@@ -68,6 +68,7 @@ from megatron.core.nonuniform_parallel import (
     nonuniform_parallel_boundary_logical_shape,
     set_active_nonuniform_parallel_runtime,
 )
+from megatron.core.nonuniform_parallel_recovery_policy import validate_launch_backend
 from megatron.training.argument_utils import pretrain_cfg_container_from_args
 from megatron.training.arguments import core_transformer_config_from_args, parse_and_validate_args
 from megatron.training.datasets.fim_dataset import GPTFIMDataset, GPTFIMDatasetConfig
@@ -472,6 +473,9 @@ def get_embedding_ranks(pp_ranks: List[int]):
 if __name__ == "__main__":
     # Timestamp right after entering __main__ block (after all imports/library setup)
     _MAIN_ENTRY_TIME = time.time()
+
+    # Before argument parsing: the hcu parser's mpirun branch poisons RANK.
+    validate_launch_backend()
 
     # Register startup timestamps for timing report in pretrain()
     set_startup_timestamps(program_start=_PROGRAM_START_TIME, main_entry=_MAIN_ENTRY_TIME)

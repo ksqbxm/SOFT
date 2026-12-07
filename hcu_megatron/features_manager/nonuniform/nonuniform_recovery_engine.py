@@ -32,7 +32,8 @@ import torch.distributed as dist
 
 from megatron.core.nonuniform_parallel_layout import migration_is_feasible
 from megatron.core.nonuniform_parallel_recovery_policy import (
-    RecoveryAction, RecoveryDecision)
+    RecoveryAction, RecoveryDecision, validate_fault_schedule,
+    validate_first_fault_fits_hbm, validate_vocab_padding)
 
 # Step-0 measured best (multi/check_nodes/probe_matmul_peak.py, 2026-09-20);
 # no credible vendor spec offline -> no-floor label until calibration lands.
@@ -61,6 +62,42 @@ ENGINE_PLANNER = "planner"
 # decide_recovery consumes it. Missing or malformed file -> analytic
 # cold-start (calibration is a quality switch, not a functional one).
 DEFAULT_CALIBRATION_ROOT = "exp/calibration"
+
+# Tokenizer types the hcu build_tokenizer wrapper pads with the rank's LOCAL
+# TP (hcu_megatron/core/tokenizers/utils/build_tokenizer.py). Megatron core
+# pads with the layout's TP lcm instead, which agrees on every rank.
+_LOCAL_TP_PADDED_TOKENIZERS = ("Llama3Tokenizer", "QwenTokenizer")
+
+
+def _recovery_hbm_bytes_per_gpu() -> float:
+    """Per-card HBM budget for recovered stages (same card model everywhere,
+    so every survivor computes the same budget)."""
+    total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+    return total * RECOVERY_HBM_FRACTION
+
+
+def _validate_vocab_padding(args, layout) -> None:
+    if getattr(args, "tokenizer_type", None) not in _LOCAL_TP_PADDED_TOKENIZERS:
+        return
+    from types import SimpleNamespace
+
+    from hcu_megatron.core.tokenizers.utils.build_tokenizer import \
+        _vocab_size_with_padding
+    from megatron.training.global_vars import get_tokenizer
+
+    orig_vocab_size = get_tokenizer().vocab_size
+    validate_vocab_padding(
+        layout,
+        lambda tp: _vocab_size_with_padding(
+            orig_vocab_size,
+            SimpleNamespace(
+                make_vocab_size_divisible_by=args.make_vocab_size_divisible_by,
+                tensor_model_parallel_size=tp,
+                rank=-1,
+            ),
+            logging_enabled=False,
+        ),
+    )
 
 
 def _model_fingerprint(args) -> str:
@@ -481,10 +518,7 @@ def decide_recovery(
         hazard=stack.hazard,
         bw_lb=stack.bw_lb,
         legal_tps=stack.legal_tps,
-        # Same card model everywhere -> the same budget on every survivor.
-        hbm_bytes_per_gpu=torch.cuda.get_device_properties(
-            torch.cuda.current_device()
-        ).total_memory * RECOVERY_HBM_FRACTION,
+        hbm_bytes_per_gpu=_recovery_hbm_bytes_per_gpu(),
         stage_memory_bytes=replica_stage_memory_estimator(
             stack.workload.model_shape, source_layout.num_layers
         ),
@@ -531,8 +565,19 @@ def install_recovery_engine(*, args, runtime):
     more — the compile runs inline per fault in :func:`decide_recovery` — so
     it validates per-fault coverage plus a structural chain walk and returns
     ``(ENGINE_PLANNER, None)``; there are no startup compile artifacts.
+    Both engines first run the launch fail-fast checks (fault schedule,
+    vocab padding); the planner also checks the first fault against the
+    recovery HBM budget.
     """
     engine_name = str(getattr(args, "recovery_engine", ENGINE_STUB) or ENGINE_STUB)
+    # Launch-configuration fail-fast, both engines (checks only).
+    validate_fault_schedule(
+        _scheduled_faults(args),
+        iterations_to_skip=getattr(args, "iterations_to_skip", None),
+        eval_iters=getattr(args, "eval_iters", 0),
+        eval_interval=getattr(args, "eval_interval", None),
+    )
+    _validate_vocab_padding(args, runtime.topology.layout)
     if engine_name == ENGINE_STUB:
         from megatron.core.nonuniform_parallel_recovery_stub import (
             set_active_recovery_engine, validate_stub_fault_table)
@@ -551,6 +596,17 @@ def install_recovery_engine(*, args, runtime):
         )
     faults = _scheduled_faults(args)
     validate_planner_coverage(args, faults)
+    from megatron.core.recovery_decision.model_shape import \
+        replica_stage_memory_estimator
+
+    validate_first_fault_fits_hbm(
+        runtime.topology.layout,
+        faults,
+        stage_memory_bytes=replica_stage_memory_estimator(
+            _gpt_model_shape(args), runtime.topology.layout.num_layers
+        ),
+        hbm_bytes_per_gpu=_recovery_hbm_bytes_per_gpu(),
+    )
     # Structural chain walk (permissive by construction): every scheduled
     # kill set must live among the survivors of the previous fault. This is
     # a necessary condition under ANY legal recovery, so it never rejects a

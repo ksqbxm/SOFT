@@ -8,10 +8,11 @@ This module retains the executor contract and recovery-step microbatch allocatio
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Collection, Mapping
+from typing import Any, Callable, Collection, Iterable, Mapping
 
 import yaml
 
@@ -29,6 +30,10 @@ __all__ = [
     "build_recovery_microbatch_plans",
     "load_nonuniform_parallel_prototype_elastic_config",
     "required_coverage_bounds",
+    "validate_fault_schedule",
+    "validate_first_fault_fits_hbm",
+    "validate_launch_backend",
+    "validate_vocab_padding",
 ]
 
 
@@ -292,3 +297,127 @@ def required_coverage_bounds(
     if not faults:
         return (1, 1)
     return (len(faults), max(len(event.kill_ranks) for event in faults))
+
+
+def validate_launch_backend() -> None:
+    """Refuse a torchrun launch that did not export ``LAUNCH_BACKEND=torchrun``.
+
+    Without it the hcu argument parser takes the mpirun branch and writes
+    ``RANK=-1`` back into the environment, which hangs process-group init.
+    Check only: the environment is never modified here.
+    """
+
+    if os.environ.get("TORCHELASTIC_RUN_ID") and os.environ.get("LAUNCH_BACKEND") != "torchrun":
+        raise RuntimeError(
+            "launched by torchrun (TORCHELASTIC_RUN_ID is set) but LAUNCH_BACKEND is "
+            f"{os.environ.get('LAUNCH_BACKEND')!r}; export LAUNCH_BACKEND=torchrun"
+        )
+
+
+def validate_fault_schedule(
+    faults: Iterable[NonuniformParallelPrototypeFaultEvent],
+    *,
+    iterations_to_skip: Iterable[int] | None,
+    eval_iters: int | None,
+    eval_interval: int | None,
+) -> None:
+    """Refuse fault schedules the recovery experiment cannot run.
+
+    - No fault may kill rank 0; under torchrun no rank on node0 either (the
+      c10d store lives there).
+    - A fault fires after ``iteration`` completed steps, so ``iteration >= 1``;
+      the last completed step ``iteration`` and the recovery step
+      ``iteration + 1`` must not be skipped iterations.
+    - Evaluation must be off when faults are scheduled.
+    """
+
+    faults = tuple(faults)
+    if not faults:
+        return
+    skipped = frozenset(iterations_to_skip or ())
+    torchrun = bool(os.environ.get("TORCHELASTIC_RUN_ID"))
+    local_world_size = int(os.environ["LOCAL_WORLD_SIZE"]) if torchrun else None
+    for index, event in enumerate(faults):
+        if 0 in event.kill_ranks:
+            raise ValueError(f"faults[{index}].kill_ranks must not contain rank 0")
+        if torchrun:
+            node0 = sorted(rank for rank in event.kill_ranks if rank // local_world_size == 0)
+            if node0:
+                raise ValueError(
+                    f"faults[{index}].kill_ranks {node0} are on node0, which hosts the "
+                    "torchrun c10d store; kill ranks on other nodes only"
+                )
+        if event.iteration < 1:
+            raise ValueError(f"faults[{index}].iteration must be >= 1, got {event.iteration}")
+        clash = sorted(skipped & {event.iteration, event.iteration + 1})
+        if clash:
+            raise ValueError(
+                f"faults[{index}] at iteration {event.iteration}: steps {clash} are in "
+                "iterations_to_skip (the last step before the fault and the recovery "
+                "step must both run)"
+            )
+    if eval_iters and eval_interval is not None:
+        raise ValueError(
+            f"scheduled faults require evaluation off (eval_iters=0 or no eval_interval), "
+            f"got eval_iters={eval_iters} eval_interval={eval_interval}"
+        )
+
+
+def validate_vocab_padding(
+    layout: NonuniformParallelLayout, padded_vocab_for_tp: Callable[[int], int]
+) -> None:
+    """Refuse layouts whose embedding/output stages pad the vocabulary differently.
+
+    ``padded_vocab_for_tp`` is the run's padding function at a given TP. When
+    it depends on the rank's local TP, ranks of first/last stages with
+    different TP widths would build different vocab sizes.
+    """
+
+    tps = sorted(
+        {
+            stage.tp_size
+            for replica in layout.replicas
+            for stage in (replica.stages[0], replica.stages[-1])
+        }
+    )
+    padded = {tp: padded_vocab_for_tp(tp) for tp in tps}
+    if len(set(padded.values())) > 1:
+        raise ValueError(
+            f"first/last stage TP widths pad the vocab differently: padded vocab by TP "
+            f"{padded}; every rank must build the same vocab size"
+        )
+
+
+def validate_first_fault_fits_hbm(
+    layout: NonuniformParallelLayout,
+    faults: Iterable[NonuniformParallelPrototypeFaultEvent],
+    *,
+    stage_memory_bytes: Callable[[Any], float],
+    hbm_bytes_per_gpu: float,
+) -> None:
+    """Refuse a first fault whose damaged replica cannot fit its survivors' HBM.
+
+    Every recovery template keeps a partly damaged replica on a subset of its
+    own survivors, so each of them holds at least ``replica state /
+    survivors``; above the budget no candidate can pass the HBM check and the
+    decision would fail mid-run. Only the first fault is checked: later
+    faults act on a layout decided at run time.
+    """
+
+    faults = tuple(faults)
+    if not faults:
+        return
+    failed = frozenset(faults[0].kill_ranks)
+    for replica in layout.replicas:
+        survivors = [rank for rank in replica.ranks if rank not in failed]
+        if not survivors or len(survivors) == len(replica.ranks):
+            continue
+        state = sum(stage_memory_bytes(stage) * stage.tp_size for stage in replica.stages)
+        per_rank = state / len(survivors)
+        if per_rank > hbm_bytes_per_gpu:
+            raise ValueError(
+                f"faults[0] leaves replica {replica.replica_id} with {len(survivors)} "
+                f"survivors holding {state / 1e9:.1f} GB of parameter state, at least "
+                f"{per_rank / 1e9:.1f} GB each > the {hbm_bytes_per_gpu / 1e9:.1f} GB "
+                "recovery HBM budget; no recovery candidate can fit"
+            )
