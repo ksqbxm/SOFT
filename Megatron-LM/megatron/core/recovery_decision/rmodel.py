@@ -50,11 +50,13 @@ def segment_bytes(segment, *, dtype_bytes: int = 2) -> float:
 
 def migration_bytes_by_phase(
     plan: MigrationPlan,
+    weights: dict | None = None,
 ) -> dict[str, dict[int, dict[str, float]]]:
     """``{phase: {rank: {"in": bytes, "out": bytes}}}``; SELF segments omitted.
 
     SELF is a no-op self migration — nothing moves — so it contributes no
-    bytes to any resource.
+    bytes to any resource. ``weights`` (semantic id -> multiplicity, default
+    1) prices one representative segment for every layer it stands for.
     """
     per_phase: dict[str, dict[int, dict[str, float]]] = {}
     for segment in plan.segments:
@@ -64,6 +66,8 @@ def migration_bytes_by_phase(
         phase = INTRA_PHASE if name == "intra_replica" else DONOR_PHASE
         bucket = per_phase.setdefault(phase, {})
         nbytes = segment_bytes(segment)
+        if weights is not None:
+            nbytes *= weights.get(segment.semantic_id, 1)
         source = bucket.setdefault(int(segment.source_rank), {"in": 0.0, "out": 0.0})
         target = bucket.setdefault(int(segment.target_rank), {"in": 0.0, "out": 0.0})
         source["out"] += nbytes
@@ -71,14 +75,15 @@ def migration_bytes_by_phase(
     return per_phase
 
 
-def t_tr_cut(plan: MigrationPlan, track: BwTrack) -> float:
+def t_tr_cut(plan: MigrationPlan, track: BwTrack, weights: dict | None = None) -> float:
     """L1 transfer lower bound: per-resource cut, phases summed (§4-1).
 
     Per phase, ``T >= max_r max(bytes_in_r, bytes_out_r) / C_r`` — the
     per-direction maximum is the admissible form under independent duplex
-    engines; serializing both directions only ever takes longer.
+    engines; serializing both directions only ever takes longer. ``weights``
+    as in :func:`migration_bytes_by_phase`.
     """
-    per_phase = migration_bytes_by_phase(plan)
+    per_phase = migration_bytes_by_phase(plan, weights)
     capacity = track.per_gpu_bytes_per_s
     total = 0.0
     for _phase, ranks in per_phase.items():

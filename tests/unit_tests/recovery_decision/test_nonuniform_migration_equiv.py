@@ -9,10 +9,11 @@ on the same inputs.
 import random
 
 from megatron.core.nonuniform_parallel_migration import (
-    DONOR, MigrationPlan, ParameterSemanticId, ParameterSpec, ShardSegment,
+    DONOR, MigrationPlan, ShardSegment,
     _build_ownership, _select_source, _source_class, build_migration_plan,
     layout_digest, param_schema_digest)
-from recovery_decision_test_utils import layout_from_spec, param_schema_for_layers
+from recovery_decision_test_utils import (mixed_param_schema_for_layers,
+                                          random_layout)
 
 NUM_LAYERS = 6
 
@@ -126,43 +127,6 @@ def _ref_build_migration_plan(old_layout, new_layout, param_schema, failed_ranks
     )
 
 
-def _schema():
-    schema = param_schema_for_layers(NUM_LAYERS)
-    for layer in range(NUM_LAYERS):
-        # strided (fused gate/up style) and replicated decoder parameters
-        schema[ParameterSemanticId("decoder", layer, f"layers.{layer}.fc1")] = ParameterSpec(
-            0, 2, (480, 120)
-        )
-        schema[ParameterSemanticId("decoder", layer, f"layers.{layer}.norm")] = ParameterSpec(
-            None, 1, (120,)
-        )
-    return schema
-
-
-def _random_layout(rng, ranks):
-    ranks = list(ranks)
-    rng.shuffle(ranks)
-    groups = []
-    while ranks:
-        tp = rng.choice([t for t in (1, 2, 4) if t <= len(ranks)])
-        groups.append(ranks[:tp])
-        ranks = ranks[tp:]
-    spec = []
-    idx = 0
-    while idx < len(groups):
-        count = rng.randint(1, min(3, len(groups) - idx))
-        stage_groups = groups[idx:idx + count]
-        idx += count
-        cuts = sorted(rng.sample(range(1, NUM_LAYERS), count - 1))
-        bounds = [0] + cuts + [NUM_LAYERS]
-        spec.append((
-            len(spec),
-            1,
-            [(bounds[j], bounds[j + 1], len(g), g) for j, g in enumerate(stage_groups)],
-        ))
-    return layout_from_spec(spec)
-
-
 def _outcome(fn, *args):
     try:
         plan = fn(*args)
@@ -180,19 +144,19 @@ def _outcome(fn, *args):
 
 def test_migration_plan_matches_reference_on_random_layouts():
     rng = random.Random(20261207)
-    schema = _schema()
+    schema = mixed_param_schema_for_layers(NUM_LAYERS)
     planned = errors = 0
     for case in range(200):
         world = rng.randint(4, 16)
-        old = _random_layout(rng, range(world))
+        old = random_layout(rng, range(world), NUM_LAYERS)
         failed = set(rng.sample(range(world), rng.randint(0, min(3, world - 1))))
         if case % 2 == 0:
             failed.add(0)  # the lowest-numbered rank dies
         survivors = [r for r in range(world) if r not in failed]
         if case % 10 == 9:
-            new = _random_layout(rng, range(world))  # resurrects failed ranks
+            new = random_layout(rng, range(world), NUM_LAYERS)  # resurrects failed ranks
         else:
-            new = _random_layout(rng, survivors)
+            new = random_layout(rng, survivors, NUM_LAYERS)
         expected = _outcome(_ref_build_migration_plan, old, new, schema, frozenset(failed))
         actual = _outcome(build_migration_plan, old, new, schema, frozenset(failed))
         assert actual == expected, (case, sorted(failed))

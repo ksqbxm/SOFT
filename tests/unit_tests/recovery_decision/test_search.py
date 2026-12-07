@@ -266,7 +266,9 @@ class TestAdmissiblePruning:
         assert mixed.best.j == pytest.approx(truth.j)
         # canonical dedup: both forms are one candidate, evaluated at most
         # once in the ladder (0 when the warm start already covered it).
-        assert mixed.evaluated <= 1
+        # Warm-start evaluations count too; an empty universe measures them.
+        warm = search.search(SearchConfig(budget_ms=1e9), universe=[]).evaluated
+        assert mixed.evaluated <= warm + 1
 
     def test_max_evaluations_caps_the_ladder_deterministically(self):
         # The count cap must bind before wall-clock: capping at 3 evaluates

@@ -56,3 +56,41 @@ def param_schema_for_layers(num_layers):
             ParameterSemanticId("decoder", layer, f"layers.{layer}.weight")
         ] = ParameterSpec(0, 1, (240, 120))
     return schema
+
+
+def mixed_param_schema_for_layers(num_layers):
+    """``param_schema_for_layers`` plus strided and replicated decoder params."""
+    schema = param_schema_for_layers(num_layers)
+    for layer in range(num_layers):
+        schema[ParameterSemanticId("decoder", layer, f"layers.{layer}.fc1")] = ParameterSpec(
+            0, 2, (480, 120)
+        )
+        schema[ParameterSemanticId("decoder", layer, f"layers.{layer}.norm")] = ParameterSpec(
+            None, 1, (120,)
+        )
+    return schema
+
+
+def random_layout(rng, ranks, num_layers):
+    """Random legal-shaped layout over ``ranks``: tp in {1, 2, 4}, 1-3 stages."""
+    ranks = list(ranks)
+    rng.shuffle(ranks)
+    groups = []
+    while ranks:
+        tp = rng.choice([t for t in (1, 2, 4) if t <= len(ranks)])
+        groups.append(ranks[:tp])
+        ranks = ranks[tp:]
+    spec = []
+    idx = 0
+    while idx < len(groups):
+        count = rng.randint(1, min(3, len(groups) - idx))
+        stage_groups = groups[idx:idx + count]
+        idx += count
+        cuts = sorted(rng.sample(range(1, num_layers), count - 1))
+        bounds = [0] + cuts + [num_layers]
+        spec.append((
+            len(spec),
+            1,
+            [(bounds[j], bounds[j + 1], len(g), g) for j, g in enumerate(stage_groups)],
+        ))
+    return layout_from_spec(spec)

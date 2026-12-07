@@ -37,7 +37,11 @@ from megatron.core.nonuniform_parallel_layout import (
     rank_ownership_index,
     rebuild_target_replica_ids,
 )
-from megatron.core.nonuniform_parallel_migration import build_migration_plan
+from megatron.core.nonuniform_parallel_migration import (
+    MigrationPlan,
+    _alive_old_owners,
+    _plan_segments,
+)
 from megatron.core.recovery_decision.bounds import CreditBounds
 from megatron.core.recovery_decision.capcheck import (
     ReplicaTimeModel, allocate_microbatches)
@@ -76,6 +80,8 @@ class CandidateEval:
     t_tr: float
     microbatches: tuple
     healthy_ids: frozenset
+    # Search-internal plan over the layer-folded schema (segments only);
+    # compiler.decide builds the full MigrationPlan for the winner.
     migration_plan: object = None
 
     @property
@@ -124,6 +130,27 @@ class RecoverySearch:
         self.gbs = checker.global_batch_size
         self.mbs = checker.micro_batch_size
         self.bounds = CreditBounds(gbs=self.gbs)
+        # Migration-plan inputs shared by every candidate: the surviving old
+        # owners (indexed once), and the decoder semantics grouped per layer
+        # by (layer-free path, spec) for layer folding.
+        self._alive_old = _alive_old_owners(source, param_schema, self.failed_ranks)
+        self._plans = {}
+        self._unfolded_schema = {}
+        self._decoder_by_layer = {}
+        for semantic, spec in param_schema.items():
+            if semantic.component != "decoder":
+                self._unfolded_schema[semantic] = spec
+                continue
+            path = semantic.parameter_path.replace(f"layers.{semantic.layer_id}.", "", 1)
+            self._decoder_by_layer.setdefault(semantic.layer_id, []).append(
+                ((path, spec), semantic)
+            )
+        self._source_cuts = frozenset(
+            cut
+            for replica in source.replicas
+            for stage in replica.stages
+            for cut in (stage.layer_start, stage.layer_end)
+        )
 
     # -- universe -----------------------------------------------------------
 
@@ -213,6 +240,86 @@ class RecoverySearch:
 
     # -- evaluation ---------------------------------------------------------
 
+    def _folded_schema(self, layout):
+        """Layer-folded schema and per-representative weights for ``layout``.
+
+        Between consecutive stage boundaries of the source and ``layout``,
+        every decoder layer has the same owners on both sides, so layers
+        whose parameters share (layer-free path, spec) route identically;
+        the lowest such layer stands for all of them with weight = count.
+        The transfer cut has no per-segment constant, so the weighted bytes
+        are exact. Non-decoder semantics are never folded.
+        """
+        cuts = sorted(
+            self._source_cuts
+            | {
+                cut
+                for replica in layout.replicas
+                for stage in replica.stages
+                for cut in (stage.layer_start, stage.layer_end)
+            }
+        )
+        schema = dict(self._unfolded_schema)
+        weights = {}
+        for lo, hi in zip(cuts, cuts[1:]):
+            representative = {}
+            for layer in range(lo, hi):
+                for key, semantic in self._decoder_by_layer.get(layer, ()):
+                    if key in representative:
+                        weights[representative[key]] += 1
+                    else:
+                        representative[key] = semantic
+                        schema[semantic] = self.param_schema[semantic]
+                        weights[semantic] = 1
+        return schema, weights
+
+    def _plan_for(self, layout):
+        """``(folded plan, weights)`` for ``layout``, or None if unplannable.
+
+        Cached per stage structure: routing does not depend on microbatches,
+        so the cheap-bound skeleton and the evaluated layout share one entry.
+        Unplannable results (build_migration_plan's ValueError cases) are
+        cached too.
+        """
+        key = tuple(
+            (
+                replica.replica_id,
+                tuple(
+                    (s.layer_start, s.layer_end, s.tp_size, tuple(s.tp_ranks))
+                    for s in replica.stages
+                ),
+            )
+            for replica in layout.replicas
+        )
+        if key not in self._plans:
+            self._plans[key] = self._build_plan(layout)
+        return self._plans[key]
+
+    def _build_plan(self, layout):
+        # build_migration_plan's preconditions (each would raise ValueError).
+        ranks = frozenset(layout.active_ranks)
+        if (
+            layout.num_layers != self.source.num_layers
+            or ranks - frozenset(self.source.active_ranks)
+            or ranks & self.failed_ranks
+        ):
+            return None
+        schema, weights = self._folded_schema(layout)
+        try:
+            segments = tuple(_plan_segments(self._alive_old, layout, schema))
+        except ValueError:
+            return None
+        plan = MigrationPlan(
+            segments=segments,
+            source_pairs=frozenset(
+                (s.source_rank, s.target_rank) for s in segments if s.source_rank != s.target_rank
+            ),
+            old_layout_digest="",
+            new_layout_digest="",
+            param_schema_digest="",
+        )
+        return plan, weights
+
     def _healthy_ids(self, layout):
         rebuild = rebuild_target_replica_ids(self.source, layout)
         return frozenset(
@@ -251,12 +358,10 @@ class RecoverySearch:
         report = self.checker.check(layout)
         if not report.ok:
             return None
-        try:
-            plan = build_migration_plan(
-                self.source, layout, self.param_schema, self.failed_ranks
-            )
-        except ValueError:
+        planned = self._plan_for(layout)
+        if planned is None:
             return None
+        plan, weights = planned
         healthy = self._healthy_ids(layout)
         healthy_models = [
             models[idx]
@@ -267,8 +372,8 @@ class RecoverySearch:
             _alloc_h, t_rec = t_rec_capcheck(healthy_models, total)
         else:
             t_rec = 0.0
-        t_tr = t_tr_cut(plan, self.bw_lb) if self.mode == "certified" else max(
-            t_tr_cut(plan, self.bw_lb), 0.0
+        t_tr = t_tr_cut(plan, self.bw_lb, weights) if self.mode == "certified" else max(
+            t_tr_cut(plan, self.bw_lb, weights), 0.0
         )
         q = self.gbs / self.qmodel.t_hat(layout)
         r = self.rmodel.credited_r(
@@ -301,12 +406,10 @@ class RecoverySearch:
         report = self.checker.check(skeleton)
         if not report.ok:
             return None
-        try:
-            plan = build_migration_plan(
-                self.source, skeleton, self.param_schema, self.failed_ranks
-            )
-        except ValueError:
+        planned = self._plan_for(skeleton)
+        if planned is None:
             return None
+        plan, weights = planned
         healthy = self._healthy_ids(skeleton)
         # T_rec lower bound: stage lower bounds linearized, optimistic cap-check.
         models_lb = []
@@ -331,7 +434,7 @@ class RecoverySearch:
             _alloc, t_rec_lb = t_rec_capcheck(healthy_lb, self.gbs // self.mbs)
         else:
             t_rec_lb = 0.0
-        t_tr_lb = t_tr_cut(plan, self.bw_lb)
+        t_tr_lb = t_tr_cut(plan, self.bw_lb, weights)
         # Q upper bound: optimal-split physical lower bound in ZERO-FILL form.
         # The fill term is not a valid component of a SIMULATOR lower bound
         # (the 1F1B schedule overlaps the pipeline fill/drain that the linear
@@ -380,14 +483,26 @@ class RecoverySearch:
 
         # ③ warm start from surgical templates. The first feasible
         # incumbent is always evaluated (the anytime contract); the clock
-        # bounds the rest.
+        # and the evaluation cap bound the rest. Every warm-start evaluation
+        # counts and is remembered, so the ladder never re-evaluates it.
         best = None
+        evaluated_keys = set()
         for kind, spec in surgical_candidates(
             self.source, self.failed_ranks, legal_tps=self.legal_tps
         ):
             if best is not None and (time.perf_counter() - start) * 1e3 > config.budget_ms:
                 break
+            if (
+                best is not None
+                and config.max_evaluations is not None
+                and outcome.evaluated >= config.max_evaluations
+            ):
+                break
+            if spec in evaluated_keys:
+                continue
             ev = self.evaluate(spec)
+            outcome.evaluated += 1
+            evaluated_keys.add(spec)
             if ev is not None and (best is None or ev.j > best.j):
                 best = ev
         outcome.best = best
@@ -434,7 +549,6 @@ class RecoverySearch:
             rung_edges = list(zip(edges, edges[1:]))
 
         incumbent = best
-        evaluated_keys = {ev.key for ev in [best] if best is not None}
         for a, q_bar in reversed(rung_edges):
             if (time.perf_counter() - start) * 1e3 > config.budget_ms:
                 break
