@@ -46,6 +46,18 @@ class TestLibrary:
         c = hw_digest(seq_length=2048, micro_batch_size=1)
         assert a == b and a != c and len(a) == 16
 
+    def test_library_path_is_host_independent(self, monkeypatch):
+        # Every survivor decides independently; nodes must read the SAME
+        # library file or their decisions diverge.
+        schema = param_schema_for_layers(4)
+        paths = []
+        for host in ("node-a", "node-b"):
+            monkeypatch.setattr("platform.node", lambda host=host: host)
+            paths.append(
+                library_filename(schema, hw_digest(seq_length=4096, micro_batch_size=1))
+            )
+        assert paths[0] == paths[1]
+
 
 class TestBackfillDiscipline:
     def test_ewma_updates_l2_sections(self, tmp_path):

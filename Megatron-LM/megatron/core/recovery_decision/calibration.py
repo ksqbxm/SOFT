@@ -6,7 +6,8 @@ reshard pricing), ``pipeline`` (rho_sync, t_residual, simulator params),
 ``recovery`` (W_const samples, W_var slope, rho_overlap, z_i, Delta_R
 accumulation), ``bounds`` (physical-track spec entries + versioned margin
 entries). The param-schema digest reuses the migration planner's function;
-the hardware digest covers node/card/DTK/env/impl/seq/mbs.
+the hardware digest covers card/DTK/env/impl/seq/mbs (no hostname: every
+node must resolve the same file).
 
 Online backfill (EWMA) touches only the L2-ish sections (compute/comm/
 pipeline/recovery samples); ``bounds`` margins update by explicit versioned
@@ -15,7 +16,6 @@ writes after human review, never silently.
 
 import json
 import os
-import platform
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -33,11 +33,14 @@ def hw_digest(
     impl: str = "local",
     extra_env: tuple = (),
 ) -> str:
-    """Stable short digest of the hardware + workload context (§8)."""
+    """Stable short digest of the hardware + workload context (§8).
+
+    Host-independent: every survivor must load the same library file, or
+    the independently computed decisions diverge.
+    """
     from hashlib import sha256
 
     parts = [
-        platform.node(),
         os.environ.get("HSA_OVERRIDE_GFX_VERSION", ""),
         os.environ.get("DTK_VERSION", ""),
         impl,
