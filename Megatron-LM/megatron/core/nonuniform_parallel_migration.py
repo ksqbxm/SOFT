@@ -275,12 +275,36 @@ def _plan_semantic_for_target(
     target: OwnershipEntry,
     old_owners: tuple[OwnershipEntry, ...],
     target_replica_ranks: frozenset[int],
+    self_entry: OwnershipEntry | None = None,
 ) -> list[ShardSegment]:
-    """Cover one target's reduced range exactly once from the best old owners."""
+    """Cover one target's reduced range exactly once from the best old owners.
+
+    ``self_entry`` is the target rank's own surviving old entry, if any. When
+    it covers the whole target range the result is a single SELF segment:
+    SELF outranks every other source on each elementary interval, so the
+    full scan would pick it everywhere and merge the runs into one segment.
+    """
 
     target_lo, target_hi = target.reduced_range()
     if target_hi <= target_lo:
         return []
+
+    if self_entry is not None:
+        self_lo, self_hi = self_entry.reduced_range()
+        if self_lo <= target_lo and target_hi <= self_hi:
+            return [
+                ShardSegment(
+                    semantic_id=target.semantic_id,
+                    source_rank=target.global_rank,
+                    target_rank=target.global_rank,
+                    source_class=SELF,
+                    logical_shape=target.logical_shape,
+                    partition_dim=target.partition_dim,
+                    partition_stride=target.partition_stride,
+                    reduced_axis_offset=target_lo,
+                    reduced_axis_length=target_hi - target_lo,
+                )
+            ]
 
     overlaps: list[tuple[OwnershipEntry, int, int]] = []
     for source in old_owners:
@@ -350,6 +374,58 @@ def param_schema_digest(schema: Mapping[ParameterSemanticId, ParameterSpec]) -> 
     return sha256("\n".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
+def _alive_old_owners(
+    old_layout: NonuniformParallelLayout,
+    param_schema: Mapping[ParameterSemanticId, ParameterSpec],
+    failed: frozenset[int],
+) -> dict[ParameterSemanticId, tuple[tuple[OwnershipEntry, ...], dict[int, OwnershipEntry]]]:
+    """Per semantic: the surviving old owners and the same entries keyed by rank."""
+
+    alive = {}
+    for semantic, entries in _build_ownership(old_layout, param_schema).items():
+        owners = tuple(entry for entry in entries if entry.global_rank not in failed)
+        alive[semantic] = (owners, {entry.global_rank: entry for entry in owners})
+    return alive
+
+
+def _plan_segments(
+    alive_old: Mapping[
+        ParameterSemanticId, tuple[tuple[OwnershipEntry, ...], dict[int, OwnershipEntry]]
+    ],
+    new_layout: NonuniformParallelLayout,
+    param_schema: Mapping[ParameterSemanticId, ParameterSpec],
+) -> list[ShardSegment]:
+    """Sorted segments delivering every ``param_schema`` semantic of ``new_layout``."""
+
+    new_ownership = _build_ownership(new_layout, param_schema)
+    new_replica_ranks = {
+        replica.replica_id: frozenset(replica.ranks) for replica in new_layout.replicas
+    }
+
+    segments: list[ShardSegment] = []
+    for semantic, targets in new_ownership.items():
+        old_owners, old_by_rank = alive_old[semantic]
+        for target in targets:
+            segments.extend(
+                _plan_semantic_for_target(
+                    target,
+                    old_owners,
+                    new_replica_ranks[target.replica_id],
+                    self_entry=old_by_rank.get(target.global_rank),
+                )
+            )
+
+    segments.sort(
+        key=lambda segment: (
+            segment.semantic_id,
+            segment.target_rank,
+            segment.reduced_axis_offset,
+            segment.source_rank,
+        )
+    )
+    return segments
+
+
 def build_migration_plan(
     old_layout: NonuniformParallelLayout,
     new_layout: NonuniformParallelLayout,
@@ -393,31 +469,11 @@ def build_migration_plan(
             f"failed ranks {sorted(resurrected)} must not appear as targets in the new layout"
         )
 
-    old_ownership = _build_ownership(old_layout, param_schema)
-    new_ownership = _build_ownership(new_layout, param_schema)
-    new_replica_ranks = {
-        replica.replica_id: frozenset(replica.ranks) for replica in new_layout.replicas
-    }
-
-    segments: list[ShardSegment] = []
-    for semantic, targets in new_ownership.items():
-        old_owners = tuple(
-            entry for entry in old_ownership[semantic] if entry.global_rank not in failed
-        )
-        for target in targets:
-            segments.extend(
-                _plan_semantic_for_target(target, old_owners, new_replica_ranks[target.replica_id])
-            )
-
-    segments.sort(
-        key=lambda segment: (
-            segment.semantic_id,
-            segment.target_rank,
-            segment.reduced_axis_offset,
-            segment.source_rank,
+    ordered = tuple(
+        _plan_segments(
+            _alive_old_owners(old_layout, param_schema, failed), new_layout, param_schema
         )
     )
-    ordered = tuple(segments)
     source_pairs = frozenset(
         (segment.source_rank, segment.target_rank)
         for segment in ordered
@@ -427,7 +483,7 @@ def build_migration_plan(
         "num_segments": len(ordered),
         "num_source_pairs": len(source_pairs),
         "num_donor_segments": sum(1 for s in ordered if s.source_class == DONOR),
-        "num_semantics": len(new_ownership),
+        "num_semantics": len(param_schema),
     }
     return MigrationPlan(
         segments=ordered,
