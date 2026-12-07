@@ -11,6 +11,7 @@ exactly there. These tests keep that regression class dead on CPU, end to
 end: fake args + fake model chunks -> install -> decide -> policy contract.
 """
 
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -235,6 +236,9 @@ faults:
     # The schema was derived from the live fake model (rank 0 owns layers
     # 0-1): the decision could only price through that non-empty schema.
     assert decision.reason.startswith("recovery_decision v1")
+    assert re.search(
+        r" decide_ms=\d+ cross_node_tp_groups=(\d+|unknown)$", decision.reason
+    ), decision.reason
 
 
 def test_adapter_planner_path_refuses_modelless_schema_derivation(tmp_path):

@@ -30,7 +30,8 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 
-from megatron.core.nonuniform_parallel_layout import migration_is_feasible
+from megatron.core.nonuniform_parallel_layout import (
+    cross_node_tp_group_count, migration_is_feasible)
 from megatron.core.nonuniform_parallel_recovery_policy import (
     RecoveryAction, RecoveryDecision, validate_fault_schedule,
     validate_first_fault_fits_hbm, validate_vocab_padding)
@@ -534,6 +535,14 @@ def decide_recovery(
             if not (set(replica.ranks) - failed)
         )
     )
+    # Logged only (no node rule yet): TP groups the decision spreads over
+    # nodes. Unknown when the launcher does not export LOCAL_WORLD_SIZE.
+    ranks_per_node = os.environ.get("LOCAL_WORLD_SIZE")
+    cross_node = (
+        cross_node_tp_group_count(decision.new_layout, int(ranks_per_node))
+        if ranks_per_node
+        else "unknown"
+    )
     return RecoveryDecision(
         action=RecoveryAction.RECONFIGURE,
         source_layout=source_layout,
@@ -544,7 +553,9 @@ def decide_recovery(
             f"recovery_decision v1 [{decision.mode_label}] "
             f"evaluated={decision.outcome.evaluated} "
             f"pruned={decision.outcome.skipped_by_pruning} "
-            f"budget_ms={budget_ms} {calibration_note}"
+            f"budget_ms={budget_ms} {calibration_note} "
+            f"decide_ms={decision.outcome.elapsed_ms:.0f} "
+            f"cross_node_tp_groups={cross_node}"
         ),
     )
 

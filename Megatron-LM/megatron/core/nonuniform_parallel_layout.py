@@ -952,6 +952,17 @@ def rank_ownership_index(
     }
 
 
+def cross_node_tp_group_count(layout: NonuniformParallelLayout, ranks_per_node: int) -> int:
+    """Number of stages whose TP ranks span more than one node (``rank // ranks_per_node``)."""
+
+    return sum(
+        1
+        for replica in layout.replicas
+        for stage in replica.stages
+        if len({rank // ranks_per_node for rank in stage.tp_ranks}) > 1
+    )
+
+
 def rebuild_target_replica_ids(
     source: NonuniformParallelLayout, target: NonuniformParallelLayout
 ) -> frozenset[int]:

@@ -2242,18 +2242,36 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
         # survivors). The adapter then merges the per-rank schemas on the
         # fresh world and the digests below refuse a divergent decision
         # loudly instead of letting subgroup construction hang.
+        start = time.perf_counter()
         reinitialize_nonuniform_distributed_world(
             tuple(sorted(set(source_layout.active_ranks) - set(fault_event.kill_ranks))),
             rendezvous_id=rendezvous_id,
             logical_rank=args.rank,
         )
+        world_rebuilt = time.perf_counter()
         decision = decide_recovery(source_layout, fault_event.kill_ranks, model, args)
+        decided = time.perf_counter()
         verify_recovery_decision_agreement(decision)
+        decision_timing_ms = {
+            "world_rebuild_ms": (world_rebuilt - start) * 1e3,
+            "decide_ms": (decided - world_rebuilt) * 1e3,
+            "agreement_ms": (time.perf_counter() - decided) * 1e3,
+        }
     else:
         # The stub engine is deterministic from the shared YAML table, and its
         # decision may retire replicas, so the world membership comes from the
         # decision itself.
+        start = time.perf_counter()
         decision = decide_recovery(source_layout, fault_event.kill_ranks, model, args)
+        decision_timing_ms = {"decide_ms": (time.perf_counter() - start) * 1e3}
+    if args.rank == 0:
+        print(
+            json.dumps(
+                {"event": "recovery_decision_timing", "iteration": iteration, **decision_timing_ms},
+                sort_keys=True,
+            ),
+            flush=True,
+        )
     # Stable machine-readable output: functional-test AFTER_SCRIPT scripts grep this
     # exact JSON. Do not reformat, localize, or downgrade to logging — that breaks e2e.
     print(
@@ -2924,6 +2942,7 @@ def train(
     nonuniform_parallel_prototype_events = ()
     nonuniform_parallel_prototype_event_index = 0
     recovery_step_state = None
+    recovery_peak_memory_pending = False
     recovery_train_dataset = None
     if getattr(args, "nonuniform_parallel_prototype_elastic", None) is not None:
         if args.cuda_graph_impl != "none" or args.optimizer_cuda_graph:
@@ -3088,6 +3107,8 @@ def train(
             _maybe_setup_nonuniform_parallel_prototype_fault_injection(
                 nonuniform_parallel_fault_event
             )
+            # Peak from here through the first complete post-recovery iteration.
+            torch.cuda.reset_peak_memory_stats()
             recovery_result = _run_nonuniform_parallel_prototype_elastic_recovery(
                 args=args,
                 fault_event=nonuniform_parallel_fault_event,
@@ -3314,6 +3335,19 @@ def train(
         # Update consumed samples (always means sequences now)
         args.consumed_train_samples += iteration_sequences
 
+        if recovery_peak_memory_pending and recovery_step_state is None:
+            # First complete iteration after the recovery step: peak since the
+            # reset before recovery, max over the surviving world.
+            peak = torch.tensor(
+                [torch.cuda.max_memory_allocated()], dtype=torch.int64,
+                device=torch.cuda.current_device())
+            torch.distributed.all_reduce(peak, op=torch.distributed.ReduceOp.MAX)
+            if args.rank == 0:
+                print(json.dumps({"event": "recovery_peak_memory", "iteration": iteration,
+                                  "max_allocated_bytes": int(peak.item())},
+                                 sort_keys=True), flush=True)
+            recovery_peak_memory_pending = False
+
         if recovery_step_state is not None:
             if recovery_step_state.role in (
                 RecoveryStepRole.HEALTHY_CONTRIBUTOR,
@@ -3326,6 +3360,7 @@ def train(
                 )
                 num_microbatches = get_num_microbatches()
             recovery_step_state = None
+            recovery_peak_memory_pending = True
 
         # Use iteration_sequences as batch_size for floating point operations
         batch_size = iteration_sequences
