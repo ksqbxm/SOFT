@@ -74,3 +74,22 @@ def stage_memory_bytes(
         / tp
         * model.bytes_factor
     )
+
+
+def replica_stage_memory_estimator(model: ModelShape, num_layers: int):
+    """``stage_memory_bytes`` for the constraint checker: ``ReplicaStage`` -> per-rank bytes.
+
+    The stage's roles follow from its position: local stage 0 holds the
+    embedding, and the stage ending at ``num_layers`` holds the output head.
+    """
+
+    def estimate(stage) -> float:
+        return stage_memory_bytes(
+            stage.num_layers,
+            stage.tp_size,
+            first=stage.local_stage_id == 0,
+            last=stage.layer_end == num_layers,
+            model=model,
+        )
+
+    return estimate

@@ -19,6 +19,8 @@ from megatron.core.recovery_decision.constraints import (
     LAYER_COUNT_MISMATCH, MICROBATCH_SUM, TARGET_NOT_SUBSET, TP_DIVISIBILITY,
     ModelDims, RecoveryConstraintChecker)
 from megatron.core.recovery_decision.legal_tp import legal_tp_sizes
+from megatron.core.recovery_decision.model_shape import (
+    QWEN3_8B_SHAPE, replica_stage_memory_estimator)
 from recovery_decision_test_utils import (QWEN3_8B_DIMS, SMALL_DIMS,
                                           layout_from_spec,
                                           param_schema_for_layers)
@@ -361,3 +363,44 @@ class TestExhaustiveSmallUniverse:
         # The universe must genuinely discriminate both violation flavors.
         assert illegal_tp_seen and illegal_mb_seen
         assert accepted > 50 and rejected > 50, (accepted, rejected)
+
+
+class TestRecoveryHbmBudget:
+    # Qwen3-8B TP2PP2: a first stage holds 18 layers + embedding, ~37 GB of
+    # parameter state per rank at TP2. A TP1 shrink doubles it, which must
+    # not fit a 64 GiB card under the 0.7 recovery fraction.
+    BUDGET = 64 * 2**30 * 0.7
+    SOURCE = [
+        (0, 4, [(0, 18, 2, [0, 1]), (18, 36, 2, [2, 3])]),
+        (1, 4, [(0, 18, 2, [4, 5]), (18, 36, 2, [6, 7])]),
+    ]
+
+    def _checker(self, estimate):
+        return RecoveryConstraintChecker(
+            source=layout_from_spec(self.SOURCE),
+            failed_ranks=frozenset({1}),
+            model_dims=QWEN3_8B_DIMS,
+            global_batch_size=8,
+            micro_batch_size=1,
+            hbm_bytes_per_gpu=self.BUDGET,
+            stage_memory_bytes=estimate,
+        )
+
+    def test_tp1_shrink_of_a_37gb_stage_exceeds_the_budget(self):
+        estimate = replica_stage_memory_estimator(QWEN3_8B_SHAPE, 36)
+        source = layout_from_spec(self.SOURCE)
+        assert 36e9 < estimate(source.replicas[0].stages[0]) < 38e9
+        checker = self._checker(estimate)
+        assert HBM_EXCEEDED not in checker.check(source).violation_codes
+        shrunk = layout_from_spec([
+            (0, 4, [(0, 18, 1, [0]), (18, 36, 2, [2, 3])]),
+            (1, 4, [(0, 18, 2, [4, 5]), (18, 36, 2, [6, 7])]),
+        ])
+        assert HBM_EXCEEDED in checker.check(shrunk).violation_codes
+
+    def test_last_stage_carries_the_output_head(self):
+        estimate = replica_stage_memory_estimator(QWEN3_8B_SHAPE, 36)
+        first, last = layout_from_spec(self.SOURCE).replicas[0].stages
+        # Same 18 layers either way; embedding vs output head + final norm.
+        delta = QWEN3_8B_SHAPE.final_norm_params / 2 * QWEN3_8B_SHAPE.bytes_factor
+        assert estimate(last) - estimate(first) == pytest.approx(delta)

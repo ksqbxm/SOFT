@@ -27,6 +27,7 @@ pure CPU decision making; process groups are never created or destroyed here.
 import os
 from dataclasses import dataclass
 
+import torch
 import torch.distributed as dist
 
 from megatron.core.nonuniform_parallel_layout import migration_is_feasible
@@ -46,6 +47,9 @@ DEFAULT_P2P_SPEC_BYTES_PER_S = 25.6e9
 # residual divergence.
 DEFAULT_BUDGET_MS = float("inf")
 DEFAULT_MAX_EVALUATIONS = 256
+# Share of per-card HBM a recovered stage's parameter state may use; the rest
+# is headroom for activations.
+RECOVERY_HBM_FRACTION = 0.7
 
 # Engine selection constants consumed by the feature's argument validation
 # (the old engine module's names, reborn over the two live implementations).
@@ -436,6 +440,8 @@ def decide_recovery(
         param_schema = _param_schema_from_model(source_layout, args.rank, model)
 
     from megatron.core.recovery_decision.compiler import decide
+    from megatron.core.recovery_decision.model_shape import \
+        replica_stage_memory_estimator
     from megatron.core.recovery_decision.search import SearchConfig
     from megatron.core.recovery_decision.templates import surgical_candidates
 
@@ -475,6 +481,13 @@ def decide_recovery(
         hazard=stack.hazard,
         bw_lb=stack.bw_lb,
         legal_tps=stack.legal_tps,
+        # Same card model everywhere -> the same budget on every survivor.
+        hbm_bytes_per_gpu=torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).total_memory * RECOVERY_HBM_FRACTION,
+        stage_memory_bytes=replica_stage_memory_estimator(
+            stack.workload.model_shape, source_layout.num_layers
+        ),
         config=SearchConfig(
             budget_ms=budget_ms, max_evaluations=DEFAULT_MAX_EVALUATIONS
         ),
