@@ -9,6 +9,7 @@ not inspect or rebuild model, optimizer, or DDP objects.
 
 from __future__ import annotations
 
+import os
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
@@ -37,6 +38,7 @@ from megatron.core.nonuniform_parallel_recovery_policy import RecoveryAction, Re
 
 __all__ = [
     "RECOVERY_CHUNK_NUMEL",
+    "RECOVERY_WAVE_MAX_OPS",
     "RecoveryContext",
     "RecoveryReport",
     "RecoveryStateKey",
@@ -62,6 +64,14 @@ class RecoveryStateKind(str, Enum):
 
 
 RECOVERY_CHUNK_NUMEL = 16 * 1024 * 1024
+# One wave is one batch_isend_irecv. RCCL 2.22 never completed a whole-replica
+# intra transfer submitted as one group (64 cards: up to 1380 ops / 15 GB per
+# rank, mixed intra/inter-node peers), while 60-80-op donor groups on the
+# same communicator did. Waves are cut on global (plan-derived) boundaries so
+# every rank agrees on them; each chunk is one send/recv pair, i.e. at most
+# one op on any rank, so the global chunk cap also caps every rank's wave.
+RECOVERY_WAVE_MAX_OPS = 64
+_DEFAULT_RECOVERY_WAVE_MB = 256
 
 
 @dataclass(frozen=True)
@@ -307,6 +317,7 @@ def launch_async_segments(
         raise RuntimeError(f"recovery source classes already launched: {sorted(duplicate)}")
     if not requested:
         return
+    wave_max_bytes, sync_waves = _recovery_wave_settings()
     rank = handle.rank
     stream_context = (
         torch.cuda.stream(handle.recovery_stream)
@@ -319,18 +330,33 @@ def launch_async_segments(
             indexed.setdefault((segment.semantic_id, segment.source_class), []).append(segment)
         handle._segment_index = {key_: tuple(value) for key_, value in indexed.items()}
     with stream_context:
-        # B3: one batched submission for every P2P op of the requested
-        # classes instead of per-chunk blocking isend/irecv calls.
-        p2p_ops: list[Any] = []
+        # Batched submission in waves (see RECOVERY_WAVE_MAX_OPS). Every rank
+        # walks the same global (key, segment) order and accounts every
+        # non-SELF segment, endpoint or not, so all ranks cut identical waves.
+        ops_by_wave: dict[int, list[Any]] = {}
+        wave = wave_bytes = wave_chunks = 0
         for key in handle.state_keys:
+            element_size = torch.empty((), dtype=key.dtype).element_size()
             segments_here: list[ShardSegment] = []
             for source_class in sorted(requested):
                 segments_here.extend(
                     handle._segment_index.get((key.semantic_id, source_class), ())
                 )
             for segment in segments_here:
+                if segment.source_rank != segment.target_rank:
+                    numel = _shape_numel(_segment_payload_shape(segment))
+                    nbytes = numel * element_size
+                    chunks = _ceil_div(numel, RECOVERY_CHUNK_NUMEL)
+                    if wave_chunks and (
+                        wave_bytes + nbytes > wave_max_bytes
+                        or wave_chunks + chunks > RECOVERY_WAVE_MAX_OPS
+                    ):
+                        wave, wave_bytes, wave_chunks = wave + 1, 0, 0
+                    wave_bytes += nbytes
+                    wave_chunks += chunks
                 if rank != segment.source_rank and rank != segment.target_rank:
                     continue
+                p2p_ops = ops_by_wave.setdefault(wave, [])
                 source_entry = handle.old_ownership_index[
                     (segment.semantic_id, segment.source_rank)
                 ]
@@ -388,9 +414,38 @@ def launch_async_segments(
                                 handle.context.recovery_group,
                             )
                         )
-        if p2p_ops:
-            handle.requests.extend(dist.batch_isend_irecv(p2p_ops))
+        for p2p_ops in ops_by_wave.values():
+            if not p2p_ops:
+                continue
+            requests = dist.batch_isend_irecv(p2p_ops)
+            handle.requests.extend(requests)
+            if sync_waves:
+                for request in requests:
+                    request.wait()
+                if handle.recovery_stream is not None:
+                    handle.recovery_stream.synchronize()
     handle.launched_source_classes.update(requested)
+
+
+def _recovery_wave_settings() -> tuple[int, bool]:
+    """``(max bytes per wave, host-wait after each wave)`` from the environment.
+
+    ``NU_RECOVERY_WAVE_MB`` (positive int, default 256) caps a wave's global
+    payload bytes; ``NU_RECOVERY_SYNC_WAVES=1`` waits for each wave before
+    submitting the next, to bisect a hang on the cluster without code edits.
+    """
+
+    raw_mb = os.environ.get("NU_RECOVERY_WAVE_MB", str(_DEFAULT_RECOVERY_WAVE_MB))
+    try:
+        wave_mb = int(raw_mb)
+    except ValueError:
+        wave_mb = 0
+    if wave_mb <= 0:
+        raise ValueError(f"NU_RECOVERY_WAVE_MB must be a positive integer, got {raw_mb!r}")
+    raw_sync = os.environ.get("NU_RECOVERY_SYNC_WAVES", "0")
+    if raw_sync not in ("0", "1"):
+        raise ValueError(f"NU_RECOVERY_SYNC_WAVES must be 0 or 1, got {raw_sync!r}")
+    return wave_mb * 1024 * 1024, raw_sync == "1"
 
 
 def _direct_target_view(
