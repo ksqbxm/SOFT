@@ -13,6 +13,7 @@ import json
 import math
 import runpy
 import sys
+import time
 import types
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -291,6 +292,7 @@ def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind):
                 "get_active_nonuniform_parallel_runtime": lambda: old_runtime,
                 "decide_recovery": lambda *a: decision,
                 "json": json,
+                "time": time,
                 "get_nonuniform_parallel_logical_rank": lambda: rank,
                 "_log_nonuniform_parallel_recovery_event": Mock(),
                 "stage_local_model_dims": lambda args: {},
