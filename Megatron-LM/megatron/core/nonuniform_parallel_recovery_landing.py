@@ -37,6 +37,7 @@ from megatron.core.nonuniform_parallel_recovery_transfer import (
     RecoveryStateKind,
     RecoveryTransferHandle,
     build_recovery_transfer_handle,
+    connect_recovery_peers,
     local_shard_shape,
     prepare_topology_reconfiguration_plan,
     validate_recovery_context,
@@ -158,8 +159,9 @@ def prepare_recovery_transfer(
 
     The caller supplies only the deterministic recovery decision and live source
     objects.  Schema gathering, migration-plan construction, context validation,
-    and optimizer metadata collection all happen here, before any transfer is
-    enqueued.  This keeps every survivor on the same prepare/launch boundary.
+    optimizer metadata collection, and opening every P2P connection of the
+    transfer all happen here, before any transfer is enqueued.  This keeps
+    every survivor on the same prepare/launch boundary.
     """
 
     if decision.action is not RecoveryAction.RECONFIGURE:
@@ -204,7 +206,7 @@ def prepare_recovery_transfer(
     optimizer_state_metadata = _gather_optimizer_state_metadata(
         local_optimizer_state_metadata, context=context
     )
-    return build_recovery_transfer_handle(
+    handle = build_recovery_transfer_handle(
         context=context,
         param_schema=param_schema,
         state_keys=state_keys,
@@ -214,6 +216,8 @@ def prepare_recovery_transfer(
         device=device,
         allocate_local_targets=allocate_local_targets,
     )
+    connect_recovery_peers(handle)
+    return handle
 
 
 def land_recovered_model_optimizer(

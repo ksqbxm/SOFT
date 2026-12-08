@@ -2,11 +2,12 @@
 
 """Recovery P2P after a middle-rank failure: pairing, peer mapping and waves.
 
-Every survivor builds its real transfer handle and runs the real
-``launch_async_segments`` on meta tensors; ``batch_isend_irecv`` only records.
-The recorded batches must pair up exactly, address peers by their rebuilt
-(distributed) rank, stay within the per-wave caps, and complete under
-grouped-P2P semantics (no batch waits on a peer batch queued behind it).
+Every survivor builds its real transfer handle, opens its connections with the
+real ``connect_recovery_peers`` and runs the real ``launch_async_segments`` on
+meta tensors; ``batch_isend_irecv`` only records. The recorded batches must
+pair up exactly, address peers by their rebuilt (distributed) rank, stay within
+the per-wave caps, and complete under grouped-P2P semantics (no batch waits on
+a peer batch queued behind it); no wave may open a connection.
 """
 
 import collections
@@ -35,6 +36,7 @@ from megatron.core.nonuniform_parallel_recovery_transfer import (
     RecoveryStateKey,
     RecoveryStateKind,
     build_recovery_transfer_handle,
+    connect_recovery_peers,
     launch_async_segments,
     local_shard_shape,
 )
@@ -107,7 +109,7 @@ def _scenario_16_kill_5():
 
 
 def _record_recovery_p2p(monkeypatch, source, target, failed, num_layers):
-    """Launch every survivor's transfer; return per-rank batches and the mapping."""
+    """Connect and launch every survivor's transfer; return per-rank batches."""
 
     schema = _schema(num_layers)
     plan = build_migration_plan(source, target, schema, failed_ranks={failed})
@@ -146,7 +148,7 @@ def _record_recovery_p2p(monkeypatch, source, target, failed, num_layers):
     rebuild = rebuild_target_replica_ids(source, target)
     replica_of = {rank: replica.replica_id for replica in target.replicas for rank in replica.ranks}
 
-    per_rank = {}
+    connects, per_rank = {}, {}
     for rank in sorted(target.active_ranks):
         sources = {
             key: torch.empty(
@@ -163,13 +165,16 @@ def _record_recovery_p2p(monkeypatch, source, target, failed, num_layers):
             device=torch.device("meta"), allocate_local_targets=rebuilds,
         )
         batches.clear()
+        connect_recovery_peers(handle)
+        connects[rank] = list(batches)
+        batches.clear()
         # Same phase rule as the training loop: DONOR on every survivor, then
         # SELF + INTRA_REPLICA only on ranks of a rebuilt target replica.
         launch_async_segments(handle, {DONOR})
         if rebuilds:
             launch_async_segments(handle, {SELF, INTRA_REPLICA})
         per_rank[rank] = [list(batch) for batch in batches]
-    return per_rank, mapping, plan, rebuild, replica_of, group
+    return connects, per_rank, mapping, plan, rebuild, replica_of, group
 
 
 def _assert_pairs_match_and_complete(per_rank, mapping, group, max_ops, max_bytes):
@@ -244,11 +249,17 @@ def test_recovery_p2p_pairing_after_middle_rank_failure(monkeypatch, scenario, s
         monkeypatch.setenv("NU_RECOVERY_WAVE_MB", "1")
         max_ops, max_bytes = 16, 1024 * 1024
 
-    per_rank, mapping, plan, rebuild, replica_of, group = _record_recovery_p2p(
+    connects, per_rank, mapping, plan, rebuild, replica_of, group = _record_recovery_p2p(
         monkeypatch, source, target, failed, num_layers
     )
 
-    _assert_pairs_match_and_complete(per_rank, mapping, group, max_ops, max_bytes)
+    _assert_pairs_match_and_complete(
+        {rank: connects[rank] + per_rank[rank] for rank in per_rank},
+        mapping,
+        group,
+        max_ops,
+        max_bytes,
+    )
     if small_waves:
         assert max(len(batches) for batches in per_rank.values()) > 4
 
@@ -261,6 +272,23 @@ def test_recovery_p2p_pairing_after_middle_rank_failure(monkeypatch, scenario, s
     }
     assert (failed + 1, failed) in peers_seen and (failed + 2, failed + 1) in peers_seen
     assert all(peer == logical - (logical > failed) for logical, peer in peers_seen)
+
+    # Each rank opens exactly the connections its waves use, one 1-byte pair
+    # per batch in the global (sorted) pair order, so no wave opens one. 64
+    # cards hung in ncclIbConnect at the first node0<->node1 wave, opened while
+    # node 0 still had ~50 waves in flight.
+    def directed_pairs(rank, batches):
+        return [
+            (rank, mapping.logical_rank(peer)) if is_send else (mapping.logical_rank(peer), rank)
+            for batch in batches
+            for is_send, peer, _, _ in batch
+        ]
+
+    for rank in per_rank:
+        assert all(len(batch) == 1 and batch[0][2] == 1 for batch in connects[rank])
+        connected = directed_pairs(rank, connects[rank])
+        assert connected == sorted(set(connected))
+        assert set(connected) == set(directed_pairs(rank, per_rank[rank]))
 
     # INTRA_REPLICA traffic stays inside rebuilt replicas; healthy ranks only
     # ever act as DONOR sources.
@@ -295,25 +323,38 @@ def test_recovery_wave_env_defaults(monkeypatch):
     assert recovery_transfer._recovery_wave_settings() == (256 * 1024 * 1024, False)
 
 
-def test_recovery_sync_waves_wait_each_wave_before_the_next(monkeypatch):
-    source, target, failed, num_layers = _scenario_16_kill_5()
-    monkeypatch.setattr(recovery_transfer, "RECOVERY_WAVE_MAX_OPS", 2)
-    monkeypatch.setenv("NU_RECOVERY_SYNC_WAVES", "1")
+def _record_host_waits(monkeypatch):
+    """Fake ``batch_isend_irecv`` logging each batch and each request wait."""
+
     events = []
 
     class _Request:
-        def __init__(self, wave):
-            self.wave = wave
+        def __init__(self, index):
+            self.index = index
 
         def wait(self):
-            events.append(("wait", self.wave))
+            events.append(("wait", self.index))
 
     def batch(ops):
-        wave = sum(1 for kind, _ in events if kind == "batch")
-        events.append(("batch", wave))
-        return [_Request(wave)]
+        index = sum(1 for entry in events if entry[0] == "batch")
+        events.append(("batch", index, len(ops)))
+        return [_Request(index)]
 
     monkeypatch.setattr(recovery_transfer.dist, "batch_isend_irecv", batch)
+    return events
+
+
+def _assert_each_batch_waited_before_the_next(events):
+    batches = [entry for entry in events if entry[0] == "batch"]
+    assert len(batches) >= 2
+    assert events == [entry for batch in batches for entry in (batch, ("wait", batch[1]))]
+    return batches
+
+
+def _rank_4_handle_after_rank_5_failure(monkeypatch):
+    """Rebuilt TP2 stage of the 16-card case: receives layers 5-6, sends 4 and 7."""
+
+    source, target, failed, num_layers = _scenario_16_kill_5()
     schema = _schema(num_layers)
     plan = build_migration_plan(source, target, schema, failed_ranks={failed})
     monkeypatch.setattr(
@@ -327,10 +368,10 @@ def test_recovery_sync_waves_wait_each_wave_before_the_next(monkeypatch):
         sorted(RecoveryStateKey(semantic, RecoveryStateKind.MODEL, torch.float32)
                for semantic in schema)
     )
-    rank = 4  # rebuilt TP2 stage: receives layers 5-6, sends layers 4 and 7
+    rank = 4
     old_index = build_ownership_index(source, schema)
     context = RecoveryContext(source, target, plan, frozenset({failed}), 1, 3, recovery_group=object())
-    handle = build_recovery_transfer_handle(
+    return build_recovery_transfer_handle(
         context, schema, keys,
         {
             key: torch.empty(local_shard_shape(schema[key.semantic_id],
@@ -341,9 +382,25 @@ def test_recovery_sync_waves_wait_each_wave_before_the_next(monkeypatch):
         },
         {}, rank=rank, device=torch.device("meta"), allocate_local_targets=True,
     )
+
+
+def test_recovery_sync_waves_wait_each_wave_before_the_next(monkeypatch):
+    monkeypatch.setattr(recovery_transfer, "RECOVERY_WAVE_MAX_OPS", 2)
+    monkeypatch.setenv("NU_RECOVERY_SYNC_WAVES", "1")
+    handle = _rank_4_handle_after_rank_5_failure(monkeypatch)
+    events = _record_host_waits(monkeypatch)
     launch_async_segments(handle, {DONOR})
     launch_async_segments(handle, {SELF, INTRA_REPLICA})
 
-    waves = [wave for kind, wave in events if kind == "batch"]
-    assert len(waves) >= 2
-    assert events == [entry for wave in waves for entry in (("batch", wave), ("wait", wave))]
+    _assert_each_batch_waited_before_the_next(events)
+
+
+def test_recovery_peer_connect_waits_each_pair_before_the_next(monkeypatch):
+    # A connection is opened only once the previous one is complete on the
+    # host, so no connect ever overlaps in-flight work of this rank.
+    handle = _rank_4_handle_after_rank_5_failure(monkeypatch)
+    events = _record_host_waits(monkeypatch)
+    connect_recovery_peers(handle)
+
+    batches = _assert_each_batch_waited_before_the_next(events)
+    assert all(num_ops == 1 for _, _, num_ops in batches)

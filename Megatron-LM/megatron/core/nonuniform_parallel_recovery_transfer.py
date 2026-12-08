@@ -46,6 +46,7 @@ __all__ = [
     "RecoveryTransferHandle",
     "TopologyReconfigurationPlan",
     "build_recovery_transfer_handle",
+    "connect_recovery_peers",
     "launch_async_segments",
     "local_shard_shape",
     "prepare_topology_reconfiguration_plan",
@@ -64,7 +65,7 @@ class RecoveryStateKind(str, Enum):
 
 
 RECOVERY_CHUNK_NUMEL = 16 * 1024 * 1024
-# One wave is one batch_isend_irecv. RCCL 2.22 never completed a whole-replica
+# One wave is one batch_isend_irecv. RCCL 2.27.7 never completed a whole-replica
 # intra transfer submitted as one group (64 cards: up to 1380 ops / 15 GB per
 # rank, mixed intra/inter-node peers), while 60-80-op donor groups on the
 # same communicator did. Waves are cut on global (plan-derived) boundaries so
@@ -300,6 +301,49 @@ def build_recovery_transfer_handle(
         recovery_stream=recovery_stream,
         completion_event=completion_event,
     )
+
+
+def connect_recovery_peers(handle: RecoveryTransferHandle) -> None:
+    """Open every P2P connection of the transfer before any wave is launched.
+
+    RCCL connects a peer lazily inside the first group that uses it. On 64
+    cards the first node0<->node1 wave opened 10 IB connections in one group
+    while the accepting ranks still had ~50 waves in flight on the same
+    communicator, and ncclIbConnect never completed (RCCL 2.27.7). Here each
+    directed pair of the plan gets a 1-byte group of its own, in the global
+    sorted pair order, completed on the host before the next one: every
+    connect has a single idle peer, and the waves only enqueue. NCCL connects
+    all P2P channels of a peer at its first op, whatever the op size.
+    """
+
+    pairs = sorted(
+        {
+            (segment.source_rank, segment.target_rank)
+            for segment in handle.context.plan.segments
+            if segment.source_rank != segment.target_rank
+        }
+    )
+    stream_context = (
+        torch.cuda.stream(handle.recovery_stream)
+        if handle.recovery_stream is not None
+        else nullcontext()
+    )
+    with stream_context:
+        probe = torch.empty(1, dtype=torch.uint8, device=handle.device)
+        for source_rank, target_rank in pairs:
+            if handle.rank == source_rank:
+                op, peer = dist.isend, target_rank
+            elif handle.rank == target_rank:
+                op, peer = dist.irecv, source_rank
+            else:
+                continue
+            p2p_op = dist.P2POp(
+                op, probe, nonuniform_parallel_distributed_rank(peer), handle.context.recovery_group
+            )
+            for request in dist.batch_isend_irecv([p2p_op]):
+                request.wait()
+            if handle.recovery_stream is not None:
+                handle.recovery_stream.synchronize()
 
 
 def launch_async_segments(

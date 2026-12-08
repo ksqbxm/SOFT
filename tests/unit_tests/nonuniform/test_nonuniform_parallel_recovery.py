@@ -577,7 +577,7 @@ def test_landing_uses_target_runtime_semantics_for_changed_pp_scope(monkeypatch)
     assert seen["semantic_ids"] == [(semantic,)]
 
 
-def test_rebuild_lands_model_master_param_and_optimizer_state_on_target_objects():
+def test_rebuild_lands_model_master_param_and_optimizer_state_on_target_objects(monkeypatch):
     semantic = _decoder_semantic()
     layout = NonuniformParallelLayout.from_dict(
         {
@@ -625,6 +625,8 @@ def test_rebuild_lands_model_master_param_and_optimizer_state_on_target_objects(
     target_optimizer.fp32_from_fp32_groups = [[]]
     target_optimizer.optimizer = target_inner
 
+    connect = mock.Mock(wraps=recovery_landing.connect_recovery_peers)
+    monkeypatch.setattr(recovery_landing, "connect_recovery_peers", connect)
     handle = recovery_landing.prepare_recovery_transfer(
         decision,
         source_model,
@@ -635,6 +637,7 @@ def test_rebuild_lands_model_master_param_and_optimizer_state_on_target_objects(
         target_runtime=runtime,
         rank=0,
     )
+    connect.assert_called_once_with(handle)
     recovery_transfer.launch_async_segments(handle, {recovery_transfer.SELF})
     handle.wait()
     rebuilt_model, report = recovery_landing.land_recovered_model_optimizer(

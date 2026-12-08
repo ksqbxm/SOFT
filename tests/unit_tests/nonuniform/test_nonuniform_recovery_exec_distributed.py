@@ -33,14 +33,15 @@ from megatron.core.nonuniform_parallel import \
     reinitialize_nonuniform_distributed_world
 from megatron.core.nonuniform_parallel_layout import NonuniformParallelLayout
 from megatron.core.nonuniform_parallel_migration import (DONOR, INTRA_REPLICA,
-    ParameterSemanticId,
+                                                         SELF,
+                                                         ParameterSemanticId,
                                                          ParameterSpec,
-    SELF,
                                                          build_migration_plan,
                                                          build_ownership_index)
 from megatron.core.nonuniform_parallel_recovery_transfer import (
     RecoveryContext, RecoveryStateKey, RecoveryStateKind,
-    build_recovery_transfer_handle, launch_async_segments)
+    build_recovery_transfer_handle, connect_recovery_peers,
+    launch_async_segments)
 
 pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="needs DCUs"),
@@ -230,9 +231,11 @@ def test_restored_transfer_after_world_rebuild_all_state_kinds():
         device=torch.device(f"cuda:{local_rank}"),
         allocate_local_targets=True,
     )
-    # Production call sequence (cf. training_nu.py): the DONOR batch goes on
-    # every survivor first, then rebuilding ranks add SELF/INTRA_REPLICA —
-    # every rank here rebuilds, so both batches run everywhere.
+    # Production call sequence (cf. training_nu.py): prepare_recovery_transfer
+    # opens every connection, the DONOR batch goes on every survivor first,
+    # then rebuilding ranks add SELF/INTRA_REPLICA — every rank here rebuilds,
+    # so both batches run everywhere.
+    connect_recovery_peers(handle)
     launch_async_segments(handle, {DONOR})
     launch_async_segments(handle, {SELF, INTRA_REPLICA})
     handle.wait()

@@ -20,7 +20,7 @@ from megatron.core.nonuniform_parallel_migration import (DONOR, INTRA_REPLICA,
                                                          build_ownership_index)
 from megatron.core.nonuniform_parallel_recovery_transfer import (
     RecoveryContext, RecoveryStateKey, RecoveryStateKind,
-    RecoveryTransferHandle, launch_async_segments)
+    RecoveryTransferHandle, connect_recovery_peers, launch_async_segments)
 from megatron.core.optimizer.optimizer import MixedPrecisionOptimizer
 
 pytestmark = [
@@ -424,7 +424,7 @@ def _make_transfer_handle(context, schema, state_keys, source_tensors, *, rank, 
     )
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    return RecoveryTransferHandle(
+    handle = RecoveryTransferHandle(
         context=context,
         param_schema=schema,
         state_keys=state_keys,
@@ -439,6 +439,9 @@ def _make_transfer_handle(context, schema, state_keys, source_tensors, *, rank, 
         recovery_stream=stream,
         completion_event=torch.cuda.Event(),
     )
+    # prepare_recovery_transfer opens every connection before any launch.
+    connect_recovery_peers(handle)
+    return handle
 
 
 def test_real_nccl_nonuniform_parallel_recovery_p2p_places_target_shards():
