@@ -569,8 +569,9 @@ class TestRankGeometrySourceClass:
         new = _make_layout([(2, [(0, 4, 2, [0, 2])]), (2, [(0, 4, 1, [3])])])
         schema = {_decoder_semantic(i): ParameterSpec(0, 1, (1024, 512)) for i in range(4)}
 
-        # new replica 1 (rank 3) rebuilds tp2 -> tp1; ranks 0 and 2 stay healthy
-        assert rebuild_target_replica_ids(old, new) == frozenset({1})
+        # new replica 1 (rank 3) rebuilds tp2 -> tp1; new replica 0 rebuilds
+        # too: rank 2 moves from TP position 0 to 1, so its shard changes
+        assert rebuild_target_replica_ids(old, new) == frozenset({0, 1})
         plan = build_migration_plan(old, new, schema, failed_ranks={1})
 
         for segment in plan.segments_for_target(3):
