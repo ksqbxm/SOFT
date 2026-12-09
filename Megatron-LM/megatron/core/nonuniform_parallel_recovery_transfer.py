@@ -145,7 +145,6 @@ class RecoveryTransferHandle:
     local_targets: dict[RecoveryStateKey, torch.Tensor]
     report: RecoveryReport
     recovery_stream: Any | None
-    completion_event: Any | None
     requests: list[Any] = field(default_factory=list)
     send_buffers: list[torch.Tensor] = field(default_factory=list)
     # Only staged receives need a wait-time copy; direct receives own their
@@ -282,10 +281,8 @@ def build_recovery_transfer_handle(
     if torch.cuda.is_available() and device.type == "cuda":
         recovery_stream = torch.cuda.Stream(device=device)
         recovery_stream.wait_stream(torch.cuda.current_stream(device=device))
-        completion_event = torch.cuda.Event()
     else:
         recovery_stream = None
-        completion_event = None
     return RecoveryTransferHandle(
         context=context,
         param_schema=param_schema,
@@ -299,7 +296,6 @@ def build_recovery_transfer_handle(
         local_targets=local_targets,
         report=_planned_recovery_report(context, state_keys, param_schema),
         recovery_stream=recovery_stream,
-        completion_event=completion_event,
     )
 
 
@@ -340,10 +336,7 @@ def connect_recovery_peers(handle: RecoveryTransferHandle) -> None:
             p2p_op = dist.P2POp(
                 op, probe, nonuniform_parallel_distributed_rank(peer), handle.context.recovery_group
             )
-            for request in dist.batch_isend_irecv([p2p_op]):
-                request.wait()
-            if handle.recovery_stream is not None:
-                handle.recovery_stream.synchronize()
+            _wait_recovery_requests(dist.batch_isend_irecv([p2p_op]), handle.device)
 
 
 def launch_async_segments(
@@ -466,10 +459,7 @@ def launch_async_segments(
             requests = dist.batch_isend_irecv(p2p_ops)
             handle.requests.extend(requests)
             if sync_waves:
-                for request in requests:
-                    request.wait()
-                if handle.recovery_stream is not None:
-                    handle.recovery_stream.synchronize()
+                _wait_recovery_requests(requests, handle.device)
     handle.launched_source_classes.update(requested)
     handle._wait_complete = False
 
@@ -516,6 +506,19 @@ def _direct_target_view(
     return view if view.is_contiguous() else None
 
 
+def _wait_recovery_requests(requests: Sequence[Any], device: torch.device) -> None:
+    """Drain transport work on the host before consuming or releasing buffers."""
+
+    for request in requests:
+        request.wait()
+    if device.type == "cuda":
+        # On DTK 26.10/RCCL 2.27.7 a recovery-stream event could complete
+        # while COALESCED work was still pending. Fence the device, including
+        # the backend's internal streams, before reading received payloads.
+        # The caller must not launch unrelated communication during recovery.
+        torch.cuda.synchronize(device)
+
+
 def _wait_for_recovery_transfer(handle: RecoveryTransferHandle) -> None:
     if handle._wait_error is not None:
         raise handle._wait_error
@@ -526,14 +529,12 @@ def _wait_for_recovery_transfer(handle: RecoveryTransferHandle) -> None:
     )
     try:
         with stream_context:
-            for request in handle.requests:
-                request.wait()
+            _wait_recovery_requests(handle.requests, handle.device)
             for key, segment, target_entry, payload in handle.received_payloads:
                 _write_segment_payload(segment, target_entry, payload, handle.local_targets[key])
-            if handle.completion_event is not None:
-                handle.completion_event.record(handle.recovery_stream)
-        if handle.completion_event is not None:
-            handle.completion_event.synchronize()
+        if handle.received_payloads and handle.recovery_stream is not None:
+            # These copies were submitted after the transport fence.
+            handle.recovery_stream.synchronize()
         handle.requests.clear()
         handle.send_buffers.clear()
         handle.received_payloads.clear()

@@ -683,7 +683,6 @@ def _fake_transfer_handle(*, requests=()):
         local_targets={},
         report=recovery_transfer.RecoveryReport(0, 0, 0, 0, 0),
         recovery_stream=None,
-        completion_event=None,
         requests=list(requests),
     )
 
@@ -732,23 +731,25 @@ def test_recovery_transfer_wait_propagates_error_and_never_lands_payload():
     assert not handle._wait_complete
 
 
-def test_recovery_transfer_wait_blocks_host_on_each_phase():
+def test_recovery_transfer_wait_blocks_host_on_each_phase(monkeypatch):
     # Each phase completes on the host before the rank allocates memory or
     # uses another communicator; a later phase is drained by the next wait.
     events = []
     handle = _fake_transfer_handle(
         requests=(SimpleNamespace(wait=lambda: events.append("first")),)
     )
-    handle.completion_event = SimpleNamespace(
-        record=lambda stream: events.append("record"),
-        synchronize=lambda: events.append("synchronize"),
+    handle.device = torch.device("cuda", 2)
+    monkeypatch.setattr(
+        torch.cuda, "synchronize", lambda device: events.append(("synchronize", device))
     )
 
     handle.wait()
     handle.requests.append(SimpleNamespace(wait=lambda: events.append("second")))
     handle.wait()
 
-    assert events == ["first", "record", "synchronize", "second", "record", "synchronize"]
+    assert events == [
+        "first", ("synchronize", handle.device), "second", ("synchronize", handle.device)
+    ]
     assert handle.requests == []
 
 

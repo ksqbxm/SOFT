@@ -410,7 +410,11 @@ def test_real_nccl_nonuniform_parallel_found_inf_control_plane_unifies_skip_deci
 
 
 def _recovery_group(layout: NonuniformParallelLayout):
-    return dist.new_group(ranks=list(layout.active_ranks), backend="nccl")
+    group = dist.new_group(ranks=list(layout.active_ranks), backend="nccl")
+    # Production gathers metadata on this group before subset-only P2P.
+    if dist.get_rank() in layout.active_ranks:
+        dist.all_reduce(torch.zeros(1, device="cuda"), group=group)
+    return group
 
 
 def _make_transfer_handle(context, schema, state_keys, source_tensors, *, rank, allocate_targets):
@@ -437,15 +441,20 @@ def _make_transfer_handle(context, schema, state_keys, source_tensors, *, rank, 
         local_targets=targets,
         report=recovery_transfer._planned_recovery_report(context, state_keys, schema),
         recovery_stream=stream,
-        completion_event=torch.cuda.Event(),
     )
     # prepare_recovery_transfer opens every connection before any launch.
     connect_recovery_peers(handle)
     return handle
 
 
-def test_real_nccl_nonuniform_parallel_recovery_p2p_places_target_shards():
+@pytest.mark.parametrize("partition_dim,partition_stride", [(0, 1), (1, 1), (0, 2), (1, 2)])
+@pytest.mark.parametrize("sync_waves", ["0", "1"])
+def test_real_nccl_nonuniform_parallel_recovery_p2p_places_target_shards(
+    monkeypatch, partition_dim, partition_stride, sync_waves
+):
     _initialize_distributed()
+    monkeypatch.setenv("NU_RECOVERY_SYNC_WAVES", sync_waves)
+    monkeypatch.setattr(recovery_transfer, "RECOVERY_WAVE_MAX_OPS", 1)
     rank = dist.get_rank()
     semantic = ParameterSemanticId("decoder", 0, "mlp.linear_fc1.weight")
     old = NonuniformParallelLayout.from_dict(
@@ -475,7 +484,7 @@ def test_real_nccl_nonuniform_parallel_recovery_p2p_places_target_shards():
             ],
         }
     )
-    schema = {semantic: ParameterSpec(0, 1, (16, 4))}
+    schema = {semantic: ParameterSpec(partition_dim, partition_stride, (16, 4))}
     plan = build_migration_plan(old, new, schema, failed_ranks={1})
     recovery_group = _recovery_group(new)
     context = RecoveryContext(
@@ -499,7 +508,8 @@ def test_real_nccl_nonuniform_parallel_recovery_p2p_places_target_shards():
                 full_tensor + idx * 1000,
                 local_tp_size=old_stage_rank.local_tp_size,
                 tp_rank=old_stage_rank.tp_rank,
-                partition_dim=0,
+                partition_dim=partition_dim,
+                partition_stride=partition_stride,
             ).contiguous()
     recover_local_state = rank in new.active_ranks and (
         rank not in old.active_ranks
@@ -510,7 +520,9 @@ def test_real_nccl_nonuniform_parallel_recovery_p2p_places_target_shards():
         context, schema, state_keys, source_tensors, rank=rank, allocate_targets=recover_local_state
     )
     launch_async_segments(handle, {DONOR})
+    donor_requests = list(handle.requests)
     handle.wait()
+    assert all(request.is_completed() for request in donor_requests)
     if recover_local_state:
         launch_async_segments(handle, {SELF, INTRA_REPLICA})
         handle.wait()
@@ -523,7 +535,8 @@ def test_real_nccl_nonuniform_parallel_recovery_p2p_places_target_shards():
                 full_tensor + idx * 1000,
                 local_tp_size=new_stage_rank.local_tp_size,
                 tp_rank=new_stage_rank.tp_rank,
-                partition_dim=0,
+                partition_dim=partition_dim,
+                partition_stride=partition_stride,
             )
             torch.testing.assert_close(recovered[key], expected)
     else:
