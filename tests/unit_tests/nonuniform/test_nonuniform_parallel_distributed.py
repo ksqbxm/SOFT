@@ -510,9 +510,10 @@ def test_real_nccl_nonuniform_parallel_recovery_p2p_places_target_shards():
         context, schema, state_keys, source_tensors, rank=rank, allocate_targets=recover_local_state
     )
     launch_async_segments(handle, {DONOR})
+    handle.wait()
     if recover_local_state:
         launch_async_segments(handle, {SELF, INTRA_REPLICA})
-    handle.wait()
+        handle.wait()
     recovered, report = handle.local_targets, handle.report
 
     if recover_local_state:

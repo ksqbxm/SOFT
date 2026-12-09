@@ -7,9 +7,8 @@ This module carries the executor-specific training functions ported from
 soft_v0.2's ``megatron/training/training.py``: ``pretrain`` (with
 ``pg_collection``/``p2p_communicator``/``store`` threading and the elastic
 fault-table startup), soft-signature ``setup_model_and_optimizer``, the
-recovery-aware ``train_step``/``_train_step_impl`` (pending-transfer drain on
-error paths), the elastic recovery orchestration in ``train``, and the
-recovery helpers. It deliberately does NOT reuse the hcu ``train_step`` /
+recovery-aware ``train_step``, the elastic recovery orchestration in
+``train``, and the recovery helpers. It deliberately does NOT reuse the hcu ``train_step`` /
 ``setup_model_and_optimizer`` replacements (their signatures and semantics
 diverge — the three documented collision points); base functions shared with
 vanilla Megatron are imported from ``megatron.training.training``.
@@ -1434,53 +1433,7 @@ def _drain_one_train_step_data_iterator(
         )
 
 
-def _wait_pending_recovery_transfer(recovery_step_state: RecoveryStepState | None) -> None:
-    """Wait once for a healthy rank's donor transfer."""
-
-    if recovery_step_state is None or recovery_step_state.pending_transfer is None:
-        return
-    transfer = recovery_step_state.pending_transfer
-    if getattr(transfer, "_nonuniform_train_step_wait_attempted", False):
-        return
-    setattr(transfer, "_nonuniform_train_step_wait_attempted", True)
-    transfer.wait()
-
-
 def train_step(
-    forward_step_func,
-    data_iterator,
-    model,
-    optimizer,
-    opt_param_scheduler,
-    config,
-    forward_backward_func,
-    iteration=None,
-    pg_collection: Optional[ProcessGroupCollection | MultiModuleProcessGroupCollection] = None,
-    p2p_communicator: Optional[P2PCommunicator] = None,
-    recovery_step_state: RecoveryStepState | None = None,
-):
-    """Run one training step and drain a pending recovery transfer on every error path."""
-
-    try:
-        return _train_step_impl(
-            forward_step_func,
-            data_iterator,
-            model,
-            optimizer,
-            opt_param_scheduler,
-            config,
-            forward_backward_func,
-            iteration=iteration,
-            pg_collection=pg_collection,
-            p2p_communicator=p2p_communicator,
-            recovery_step_state=recovery_step_state,
-        )
-    except BaseException:
-        _wait_pending_recovery_transfer(recovery_step_state)
-        raise
-
-
-def _train_step_impl(
     forward_step_func,
     data_iterator,
     model,
@@ -1737,7 +1690,6 @@ def _train_step_impl(
             # would re-mark boundaries inside the same sink step.
             profile_sink.end_step()
 
-    _wait_pending_recovery_transfer(recovery_step_state)
     if is_catchup_recovery_step:
         get_timers().set_barrier_group(nonuniform_parallel_runtime.process_groups.active)
 
@@ -2370,7 +2322,6 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
     if decision.action is RecoveryAction.RETIRE_REPLICA:
         rebuilt_model = model
         report = None
-        transfer_handle = None
         _rebind_nonuniform_parallel_optimizer_process_groups(optimizer, target_runtime)
     elif not rebuild_set:
         # Legal no-migration RECONFIGURE: every survivor kept its ownership
@@ -2378,7 +2329,6 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
         # rank rebuilds, and every rank trains this step normally.
         rebuilt_model = model
         report = None
-        transfer_handle = None
         _rebind_nonuniform_parallel_optimizer_process_groups(optimizer, target_runtime)
     else:
         rebuild_local_state = target_runtime.metadata.stage_rank.replica_id in rebuild_set
@@ -2397,9 +2347,13 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
             allocate_local_targets=rebuild_local_state,
             previous_iteration_skipped=iteration in getattr(args, "iterations_to_skip", ()),
         )
+        # Recovery P2P runs alone on a rank: every phase completes on the host
+        # before the rank allocates the new model or uses another communicator
+        # (see connect_recovery_peers).
         launch_async_segments(transfer_handle, {DONOR})
+        transfer_handle.wait()
         _log_nonuniform_parallel_recovery_event(
-            "donor_enqueued",
+            "donor_complete",
             iteration=iteration,
             epoch=target_epoch.epoch_id,
             replica=target_runtime.metadata.stage_rank.replica_id,
@@ -2409,6 +2363,7 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
         )
         if rebuild_local_state:
             launch_async_segments(transfer_handle, {SELF, INTRA_REPLICA})
+            transfer_handle.wait()
             from megatron.core.tensor_parallel.random import (
                 _get_all_rng_states, _set_all_rng_states)
 
@@ -2418,26 +2373,23 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
             saved_iteration = args.iteration
             saved_flops = args.num_floating_point_operations_so_far
             try:
-                try:
-                    args.load = None
-                    args.pretrained_checkpoint = None
-                    rebuilt_model, optimizer, opt_param_scheduler = setup_model_and_optimizer(
-                        model_type,
-                        model_provider_func=model_provider,
-                        checkpointing_context=checkpointing_context,
-                        cfg_container=cfg_container,
-                        pg_collection=target_runtime.pg_collection,
-                        initialize_nonuniform_parallel_runtime=False,
-                        # Only the damaged replica rebuilds here, and its ranks
-                        # are exactly the repaired model-parallel group. The
-                        # optimizer's param-group alignment all-gather runs on
-                        # that group instead of the default world group, which
-                        # the failed rank has left (soft_v0.2 uses the same
-                        # kwarg at its recovery rebuild site).
-                        optimizer_param_group_sync_group=target_runtime.process_groups.mp,
-                    )
-                finally:
-                    transfer_handle.wait()
+                args.load = None
+                args.pretrained_checkpoint = None
+                rebuilt_model, optimizer, opt_param_scheduler = setup_model_and_optimizer(
+                    model_type,
+                    model_provider_func=model_provider,
+                    checkpointing_context=checkpointing_context,
+                    cfg_container=cfg_container,
+                    pg_collection=target_runtime.pg_collection,
+                    initialize_nonuniform_parallel_runtime=False,
+                    # Only the damaged replica rebuilds here, and its ranks
+                    # are exactly the repaired model-parallel group. The
+                    # optimizer's param-group alignment all-gather runs on
+                    # that group instead of the default world group, which
+                    # the failed rank has left (soft_v0.2 uses the same
+                    # kwarg at its recovery rebuild site).
+                    optimizer_param_group_sync_group=target_runtime.process_groups.mp,
+                )
             finally:
                 _set_all_rng_states(*rng_states)
                 args.load, args.pretrained_checkpoint = saved_load, saved_pretrained
@@ -2487,7 +2439,7 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
         args, pg_collection
     )
     if not overlap_recovery:
-        # No donor transfer remains in flight, including full-world rebuilds
+        # Every replica trains this step normally, including full-world rebuilds
         # and ownership-preserving RECONFIGURE. Never retain destroyed groups.
         _nonuniform_parallel_recovery_barrier(tuple(repaired_layout.active_ranks), recovery_group)
         get_rerun_state_machine().set_reduction_group(recovery_group)
@@ -2550,7 +2502,6 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
                 rebuild_target_replica_ids=rebuild_set,
                 normal_microbatch_plan=normal_microbatch_plan,
                 recovery_microbatch_plan=recovery_microbatch_plans[local_replica_id],
-                pending_transfer=transfer_handle,
                 timings_ns=recovery_timings_ns,
             )
     return NonuniformParallelRecoveryResult(

@@ -732,6 +732,37 @@ def test_recovery_transfer_wait_propagates_error_and_never_lands_payload():
     assert not handle._wait_complete
 
 
+def test_recovery_transfer_wait_blocks_host_on_each_phase():
+    # Each phase completes on the host before the rank allocates memory or
+    # uses another communicator; a later phase is drained by the next wait.
+    events = []
+    handle = _fake_transfer_handle(
+        requests=(SimpleNamespace(wait=lambda: events.append("first")),)
+    )
+    handle.completion_event = SimpleNamespace(
+        record=lambda stream: events.append("record"),
+        synchronize=lambda: events.append("synchronize"),
+    )
+
+    handle.wait()
+    handle.requests.append(SimpleNamespace(wait=lambda: events.append("second")))
+    handle.wait()
+
+    assert events == ["first", "record", "synchronize", "second", "record", "synchronize"]
+    assert handle.requests == []
+
+
+def test_launch_requires_a_new_wait_before_landing():
+    handle = _fake_transfer_handle()
+    handle.context = SimpleNamespace(plan=SimpleNamespace(segments=()), recovery_group=object())
+    handle.wait()
+    assert handle._wait_complete
+
+    recovery_transfer.launch_async_segments(handle, {recovery_transfer.DONOR})
+
+    assert not handle._wait_complete
+
+
 def test_recovery_chunk_constant_and_report_boundary():
     assert recovery_transfer.RECOVERY_CHUNK_NUMEL == 16 * 1024 * 1024
     payload = torch.empty(recovery_transfer.RECOVERY_CHUNK_NUMEL + 1)

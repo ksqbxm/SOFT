@@ -162,7 +162,7 @@ class RecoveryTransferHandle:
     _wait_error: BaseException | None = None
 
     def wait(self) -> None:
-        """Wait for transfer work without synchronizing the CUDA device."""
+        """Block the host until every launched segment has landed in its target."""
 
         _wait_for_recovery_transfer(self)
 
@@ -306,14 +306,14 @@ def build_recovery_transfer_handle(
 def connect_recovery_peers(handle: RecoveryTransferHandle) -> None:
     """Open every P2P connection of the transfer before any wave is launched.
 
-    RCCL connects a peer lazily inside the first group that uses it. On 64
-    cards the first node0<->node1 wave opened 10 IB connections in one group
-    while the accepting ranks still had ~50 waves in flight on the same
-    communicator, and ncclIbConnect never completed (RCCL 2.27.7). Here each
-    directed pair of the plan gets a 1-byte group of its own, in the global
-    sorted pair order, completed on the host before the next one: every
-    connect has a single idle peer, and the waves only enqueue. NCCL connects
-    all P2P channels of a peer at its first op, whatever the op size.
+    While recovery P2P is in flight on a rank, its host must do no device
+    resource work (allocation, connection setup, other communicators): on 64
+    cards (RCCL 2.27.7) such work froze the in-flight waves. A lazy connect
+    allocates and registers RCCL buffers inside the first group that uses a
+    peer, i.e. while earlier waves run, so each directed pair of the plan gets
+    a 1-byte group of its own here, in the global sorted pair order, completed
+    on the host before the next one. NCCL connects all P2P channels of a peer
+    at its first op, whatever the op size, so the waves only enqueue.
     """
 
     pairs = sorted(
@@ -349,7 +349,11 @@ def connect_recovery_peers(handle: RecoveryTransferHandle) -> None:
 def launch_async_segments(
     handle: RecoveryTransferHandle, source_classes: Collection[SourceClass]
 ) -> None:
-    """Enqueue one filtered segment class set on the recovery stream."""
+    """Enqueue one filtered segment class set on the recovery stream.
+
+    The caller must ``wait()`` before it allocates device memory or uses
+    another communicator (see ``connect_recovery_peers``).
+    """
 
     requested = frozenset(source_classes)
     valid = frozenset((SELF, INTRA_REPLICA, DONOR))
@@ -447,8 +451,6 @@ def launch_async_segments(
                             _segment_payload_shape(segment), dtype=key.dtype, device=handle.device
                         )
                         handle.received_payloads.append((key, segment, target_entry, payload))
-                    elif payload.is_cuda and handle.recovery_stream is not None:
-                        payload.record_stream(handle.recovery_stream)
                     for chunk in _tensor_chunks(payload, RECOVERY_CHUNK_NUMEL):
                         p2p_ops.append(
                             dist.P2POp(
@@ -469,6 +471,7 @@ def launch_async_segments(
                 if handle.recovery_stream is not None:
                     handle.recovery_stream.synchronize()
     handle.launched_source_classes.update(requested)
+    handle._wait_complete = False
 
 
 def _recovery_wave_settings() -> tuple[int, bool]:
@@ -516,10 +519,6 @@ def _direct_target_view(
 def _wait_for_recovery_transfer(handle: RecoveryTransferHandle) -> None:
     if handle._wait_error is not None:
         raise handle._wait_error
-    if handle._wait_complete:
-        if handle.completion_event is not None:
-            torch.cuda.current_stream(device=handle.device).wait_event(handle.completion_event)
-        return
     stream_context = (
         torch.cuda.stream(handle.recovery_stream)
         if handle.recovery_stream is not None
@@ -533,11 +532,8 @@ def _wait_for_recovery_transfer(handle: RecoveryTransferHandle) -> None:
                 _write_segment_payload(segment, target_entry, payload, handle.local_targets[key])
             if handle.completion_event is not None:
                 handle.completion_event.record(handle.recovery_stream)
-            for tensor in (*handle.send_buffers, *(item[3] for item in handle.received_payloads)):
-                if tensor.is_cuda and handle.recovery_stream is not None:
-                    tensor.record_stream(handle.recovery_stream)
         if handle.completion_event is not None:
-            torch.cuda.current_stream(device=handle.device).wait_event(handle.completion_event)
+            handle.completion_event.synchronize()
         handle.requests.clear()
         handle.send_buffers.clear()
         handle.received_payloads.clear()

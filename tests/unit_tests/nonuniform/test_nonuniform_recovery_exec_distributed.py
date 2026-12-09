@@ -6,8 +6,8 @@ default world over a PrefixStore rendezvous, then drive the restored
 ``nonuniform_parallel_recovery_transfer`` machinery end to end —
 ``build_recovery_transfer_handle`` + phased ``launch_async_segments`` in the
 production order (DONOR batch on every survivor first, then the rebuilding
-SELF/INTRA_REPLICA batch) + ``handle.wait()`` — for ALL FOUR migrated state
-kinds (model, master, exp_avg, exp_avg_sq), verifying byte-exact arrival
+SELF/INTRA_REPLICA batch, each followed by ``handle.wait()``) — for ALL FOUR
+migrated state kinds (model, master, exp_avg, exp_avg_sq), verifying byte-exact arrival
 against per-kind full-tensor oracles sliced under the NEW layout's ownership.
 
 Two scaffold invariants the corruption hunt established (the wire path is
@@ -233,10 +233,11 @@ def test_restored_transfer_after_world_rebuild_all_state_kinds():
     )
     # Production call sequence (cf. training_nu.py): prepare_recovery_transfer
     # opens every connection, the DONOR batch goes on every survivor first,
-    # then rebuilding ranks add SELF/INTRA_REPLICA — every rank here rebuilds,
-    # so both batches run everywhere.
+    # then rebuilding ranks add SELF/INTRA_REPLICA, each phase host-waited —
+    # every rank here rebuilds, so both batches run everywhere.
     connect_recovery_peers(handle)
     launch_async_segments(handle, {DONOR})
+    handle.wait()
     launch_async_segments(handle, {SELF, INTRA_REPLICA})
     handle.wait()
 

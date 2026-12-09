@@ -4,10 +4,11 @@
 
 Every survivor builds its real transfer handle, opens its connections with the
 real ``connect_recovery_peers`` and runs the real ``launch_async_segments`` on
-meta tensors; ``batch_isend_irecv`` only records. The recorded batches must
-pair up exactly, address peers by their rebuilt (distributed) rank, stay within
-the per-wave caps, and complete under grouped-P2P semantics (no batch waits on
-a peer batch queued behind it); no wave may open a connection.
+meta tensors; ``batch_isend_irecv`` only records. The host waits after the
+connects and after each phase, so each phase on its own must pair up exactly,
+address peers by their rebuilt (distributed) rank, stay within the per-wave
+caps, and complete under grouped-P2P semantics (no batch waits on a peer batch
+queued behind it); no wave may open a connection.
 """
 
 import collections
@@ -109,7 +110,7 @@ def _scenario_16_kill_5():
 
 
 def _record_recovery_p2p(monkeypatch, source, target, failed, num_layers):
-    """Connect and launch every survivor's transfer; return per-rank batches."""
+    """Connect and launch every survivor's transfer; return per-rank batches per phase."""
 
     schema = _schema(num_layers)
     plan = build_migration_plan(source, target, schema, failed_ranks={failed})
@@ -148,7 +149,7 @@ def _record_recovery_p2p(monkeypatch, source, target, failed, num_layers):
     rebuild = rebuild_target_replica_ids(source, target)
     replica_of = {rank: replica.replica_id for replica in target.replicas for rank in replica.ranks}
 
-    connects, per_rank = {}, {}
+    connects, donors, intras = {}, {}, {}
     for rank in sorted(target.active_ranks):
         sources = {
             key: torch.empty(
@@ -168,13 +169,18 @@ def _record_recovery_p2p(monkeypatch, source, target, failed, num_layers):
         connect_recovery_peers(handle)
         connects[rank] = list(batches)
         batches.clear()
-        # Same phase rule as the training loop: DONOR on every survivor, then
-        # SELF + INTRA_REPLICA only on ranks of a rebuilt target replica.
+        # Same phases as the training loop: DONOR on every survivor, then
+        # SELF + INTRA_REPLICA only on ranks of a rebuilt target replica, each
+        # completed on the host before the next.
         launch_async_segments(handle, {DONOR})
+        handle.wait()
+        donors[rank] = list(batches)
+        batches.clear()
         if rebuilds:
             launch_async_segments(handle, {SELF, INTRA_REPLICA})
-        per_rank[rank] = [list(batch) for batch in batches]
-    return connects, per_rank, mapping, plan, rebuild, replica_of, group
+            handle.wait()
+        intras[rank] = list(batches)
+    return connects, donors, intras, mapping, plan, rebuild, replica_of, group
 
 
 def _assert_pairs_match_and_complete(per_rank, mapping, group, max_ops, max_bytes):
@@ -249,17 +255,14 @@ def test_recovery_p2p_pairing_after_middle_rank_failure(monkeypatch, scenario, s
         monkeypatch.setenv("NU_RECOVERY_WAVE_MB", "1")
         max_ops, max_bytes = 16, 1024 * 1024
 
-    connects, per_rank, mapping, plan, rebuild, replica_of, group = _record_recovery_p2p(
+    connects, donors, intras, mapping, plan, rebuild, replica_of, group = _record_recovery_p2p(
         monkeypatch, source, target, failed, num_layers
     )
 
-    _assert_pairs_match_and_complete(
-        {rank: connects[rank] + per_rank[rank] for rank in per_rank},
-        mapping,
-        group,
-        max_ops,
-        max_bytes,
-    )
+    for phase in (connects, donors, intras):
+        _assert_pairs_match_and_complete(phase, mapping, group, max_ops, max_bytes)
+    assert any(donors.values()) and any(intras.values())
+    per_rank = {rank: donors[rank] + intras[rank] for rank in donors}
     if small_waves:
         assert max(len(batches) for batches in per_rank.values()) > 4
 
@@ -274,9 +277,8 @@ def test_recovery_p2p_pairing_after_middle_rank_failure(monkeypatch, scenario, s
     assert all(peer == logical - (logical > failed) for logical, peer in peers_seen)
 
     # Each rank opens exactly the connections its waves use, one 1-byte pair
-    # per batch in the global (sorted) pair order, so no wave opens one. 64
-    # cards hung in ncclIbConnect at the first node0<->node1 wave, opened while
-    # node 0 still had ~50 waves in flight.
+    # per batch in the global (sorted) pair order, so no wave opens one: a lazy
+    # connect is device resource work next to in-flight waves.
     def directed_pairs(rank, batches):
         return [
             (rank, mapping.logical_rank(peer)) if is_send else (mapping.logical_rank(peer), rank)

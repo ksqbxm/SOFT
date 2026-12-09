@@ -18,7 +18,7 @@ import types
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import NamedTuple
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -267,8 +267,9 @@ def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind):
         config = NS(finalize_model_grads_func=None)
         model = [object()]
         optimizer = NS(scale_loss=Mock(), step=Mock())
+        calls = Mock()
         transfer = NS(
-            wait=Mock(),
+            wait=calls.wait,
             report=NS(
                 bytes_moved=0,
                 chunks_moved=0,
@@ -280,6 +281,7 @@ def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind):
         rerun, timers = Mock(), Mock()
 
         def build(*a, **kw):
+            calls.build()
             torch.rand(17)  # Random initialization must not consume training RNG.
             return [object()], NS(scale_loss=Mock(), step=Mock()), scheduler
 
@@ -307,7 +309,7 @@ def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind):
                 "_refresh_nonuniform_parallel_args_after_recovery": Mock(),
                 "_refresh_nonuniform_parallel_model_config_after_recovery": Mock(),
                 "prepare_recovery_transfer": lambda *a, **k: transfer,
-                "launch_async_segments": Mock(),
+                "launch_async_segments": calls.launch,
                 "DONOR": "donor",
                 "SELF": "self",
                 "INTRA_REPLICA": "intra",
@@ -351,6 +353,22 @@ def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind):
             checkpointing_context=None,
         )
         assert torch.equal(before, torch.get_rng_state())
+        # Recovery P2P runs alone on a rank: every phase is host-waited before
+        # the rank allocates the new model or uses another communicator (64
+        # cards froze in-flight waves while the optimizer's first mp
+        # all_gather ran next to them).
+        if action is not modules.policy.RecoveryAction.RECONFIGURE or not rebuilt:
+            assert calls.mock_calls == []
+        elif target.stage_rank(rank).replica_id in rebuilt:
+            assert calls.mock_calls == [
+                call.launch(transfer, {"donor"}),
+                call.wait(),
+                call.launch(transfer, {"self", "intra"}),
+                call.wait(),
+                call.build(),
+            ]
+        else:
+            assert calls.mock_calls == [call.launch(transfer, {"donor"}), call.wait()]
         if not plans:
             assert result.recovery_step_state.role is states.RecoveryStepRole.NORMAL
             rerun.set_reduction_group.assert_called_once_with(new_pg)

@@ -469,7 +469,6 @@ class RecoveryStepState:
     rebuild_target_replica_ids: frozenset[int]
     normal_microbatch_plan: ReplicaMicrobatchPlan
     recovery_microbatch_plan: ReplicaMicrobatchPlan | None
-    pending_transfer: Any | None = None
     timings_ns: dict[str, int] | None = None
 
     def __post_init__(self) -> None:
@@ -485,8 +484,6 @@ class RecoveryStepState:
                 raise ValueError("normal recovery step state cannot name rebuild target replicas")
             if self.recovery_microbatch_plan is not None:
                 raise ValueError("normal recovery step state cannot carry a recovery plan")
-            if self.pending_transfer is not None:
-                raise ValueError("normal recovery step state cannot carry a pending transfer")
         elif self.role is RecoveryStepRole.HEALTHY_CONTRIBUTOR:
             if not self.rebuild_target_replica_ids:
                 raise ValueError("healthy recovery contributors require rebuild target replica IDs")
@@ -506,8 +503,6 @@ class RecoveryStepState:
                 raise ValueError(
                     "zero-gradient participants cannot carry a recovery microbatch plan"
                 )
-            if self.pending_transfer is not None:
-                raise ValueError("zero-gradient participants cannot carry a pending transfer")
         else:
             raise ValueError(f"unknown recovery step role: {self.role!r}")
 
