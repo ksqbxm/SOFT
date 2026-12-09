@@ -169,8 +169,14 @@ def test_sync_preserves_all_nonempty_batches_and_covers_empty_waves(
                 assert header["participants"] == participants
                 starts = [r for r in records if r["event"] == "WAVE_START"]
                 assert [r["wave"] for r in starts] == list(range(header["wave_count"]))
+                logged_batches = [tuple(
+                    (op["op"], op["distributed_peer"], op["dtype"], op["numel"], op["nbytes"])
+                    for op in start["ops"]
+                ) for start in starts if start["ops"]]
+                assert logged_batches == transport
                 assert len(store.waits) == header["wave_count"]
                 for start in starts:
+                    assert [op["index"] for op in start["ops"]] == list(range(len(start["ops"])))
                     if not start["ops"]:
                         empty_positions.add("first" if start["wave"] == 0 else
                                             "last" if start["wave"] == len(starts) - 1 else "middle")
@@ -249,6 +255,7 @@ def test_sync_with_no_work_still_fences_device_before_store(
 ):
     monkeypatch.setenv("NU_RECOVERY_SYNC_WAVES", "1")
     monkeypatch.setattr(transfer, "RECOVERY_WAVE_MAX_OPS", 1)
+    monkeypatch.setattr(transfer, "RECOVERY_CHUNK_NUMEL", 7)
     handle = make_handle(transfer, device_runtime.device)
     batch = transfer.dist.batch_isend_irecv
 
@@ -270,6 +277,10 @@ def test_sync_with_no_work_still_fences_device_before_store(
     assert len(store.keys) == 4 and not device_runtime.pending
     records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert all(r["work_count"] == 0 for r in records if r["event"] == "WAVE_SUBMITTED")
+    for record in records:
+        if record["event"] == "WAVE_START":
+            assert [op["chunk_offset"] for op in record["ops"]] == [0, 7, 14, 21, 28]
+            assert [op["numel"] for op in record["ops"]] == [7, 7, 7, 7, 4]
 
 
 def test_real_store_timeout_never_submits_next_wave(monkeypatch, tmp_path, capsys, transfer, transport):

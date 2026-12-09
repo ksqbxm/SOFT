@@ -390,7 +390,7 @@ def launch_async_segments(
         # walks the same global (key, segment) order and accounts every
         # non-SELF segment, endpoint or not, so all ranks cut identical waves.
         ops_by_wave: dict[int, list[Any]] = {}
-        metadata_by_wave: dict[int, list[dict[str, Any]]] = {}
+        descriptions_by_wave: dict[int, list[dict[str, Any]]] = {}
         wave = wave_bytes = wave_chunks = 0
         for key in handle.state_keys:
             element_size = torch.empty((), dtype=key.dtype).element_size()
@@ -413,7 +413,6 @@ def launch_async_segments(
                     wave_chunks += chunks
                 if rank != segment.source_rank and rank != segment.target_rank:
                     continue
-                p2p_ops = ops_by_wave.setdefault(wave, [])
                 source_entry = handle.old_ownership_index[
                     (segment.semantic_id, segment.source_rank)
                 ]
@@ -435,23 +434,14 @@ def launch_async_segments(
                     raise RuntimeError(
                         "distributed recovery P2P requires an initialized recovery group"
                     )
-                first_op = len(p2p_ops)
                 if rank == segment.source_rank:
                     source = handle.local_source_tensors.get(key)
                     if source is None:
                         raise ValueError(f"missing local source tensor for {key}")
                     payload = _extract_segment_payload(segment, source_entry, source)
                     handle.send_buffers.append(payload)
-                    for chunk in _tensor_chunks(payload, RECOVERY_CHUNK_NUMEL):
-                        p2p_ops.append(
-                            dist.P2POp(
-                                dist.isend,
-                                chunk,
-                                nonuniform_parallel_distributed_rank(segment.target_rank),
-                                handle.context.recovery_group,
-                            )
-                        )
-                if rank == segment.target_rank:
+                    op, peer = dist.isend, segment.target_rank
+                else:
                     if key not in handle.local_targets:
                         raise ValueError(f"missing local target tensor for {key}")
                     target = handle.local_targets[key]
@@ -461,35 +451,35 @@ def launch_async_segments(
                             _segment_payload_shape(segment), dtype=key.dtype, device=handle.device
                         )
                         handle.received_payloads.append((key, segment, target_entry, payload))
-                    for chunk in _tensor_chunks(payload, RECOVERY_CHUNK_NUMEL):
-                        p2p_ops.append(
-                            dist.P2POp(
-                                dist.irecv,
-                                chunk,
-                                nonuniform_parallel_distributed_rank(segment.source_rank),
-                                handle.context.recovery_group,
-                            )
+                    op, peer = dist.irecv, segment.source_rank
+                distributed_peer = nonuniform_parallel_distributed_rank(peer)
+                for chunk_index, chunk in enumerate(_tensor_chunks(payload, RECOVERY_CHUNK_NUMEL)):
+                    p2p_ops = ops_by_wave.setdefault(wave, [])
+                    p2p_ops.append(dist.P2POp(op, chunk, distributed_peer, handle.context.recovery_group))
+                    if sync_waves:
+                        descriptions_by_wave.setdefault(wave, []).append(
+                            {
+                                "state_key": str(key),
+                                "source_rank": segment.source_rank,
+                                "target_rank": segment.target_rank,
+                                "reduced_axis_offset": segment.reduced_axis_offset,
+                                "reduced_axis_length": segment.reduced_axis_length,
+                                "chunk_offset": chunk_index * RECOVERY_CHUNK_NUMEL,
+                                "index": len(p2p_ops) - 1,
+                                "op": op.__name__,
+                                "logical_peer": peer,
+                                "distributed_peer": distributed_peer,
+                                "dtype": str(chunk.dtype),
+                                "numel": chunk.numel(),
+                                "nbytes": chunk.numel() * chunk.element_size(),
+                            }
                         )
-                if sync_waves:
-                    metadata_by_wave.setdefault(wave, []).extend(
-                        {
-                            "state_key": str(key),
-                            "source_rank": segment.source_rank,
-                            "target_rank": segment.target_rank,
-                            "reduced_axis_offset": segment.reduced_axis_offset,
-                            "reduced_axis_length": segment.reduced_axis_length,
-                            "chunk_offset": chunk_index * RECOVERY_CHUNK_NUMEL,
-                        }
-                        for chunk_index in range(len(p2p_ops) - first_op)
-                    )
         if sync_waves:
             _launch_synchronized_recovery_waves(
-                handle, requested, ops_by_wave, metadata_by_wave, wave + 1, wave_sync_store, wave_sync_ranks
+                handle, requested, ops_by_wave, descriptions_by_wave, wave + 1, wave_sync_store, wave_sync_ranks
             )
         else:
             for p2p_ops in ops_by_wave.values():
-                if not p2p_ops:
-                    continue
                 requests = dist.batch_isend_irecv(p2p_ops)
                 handle.requests.extend(requests)
     handle.launched_source_classes.update(requested)
@@ -504,7 +494,7 @@ def _launch_synchronized_recovery_waves(
     handle: RecoveryTransferHandle,
     source_classes: Collection[SourceClass],
     ops_by_wave: Mapping[int, list[Any]],
-    metadata_by_wave: Mapping[int, list[dict[str, Any]]],
+    descriptions_by_wave: Mapping[int, list[dict[str, Any]]],
     wave_count: int,
     store: dist.Store,
     ranks: tuple[int, ...],
@@ -525,23 +515,9 @@ def _launch_synchronized_recovery_waves(
     for wave in range(wave_count):
         context["wave"] = wave
         p2p_ops = ops_by_wave.get(wave, [])
-        descriptions = []
-        for index, (op, metadata) in enumerate(zip(p2p_ops, metadata_by_wave.get(wave, []))):
-            descriptions.append(
-                {
-                    **metadata,
-                    "index": index,
-                    "op": op.op.__name__,
-                    "logical_peer": metadata["target_rank"] if op.op is dist.isend else metadata["source_rank"],
-                    "distributed_peer": op.peer,
-                    "dtype": str(op.tensor.dtype),
-                    "numel": op.tensor.numel(),
-                    "nbytes": op.tensor.numel() * op.tensor.element_size(),
-                }
-            )
         stage = "submit"
         try:
-            _log_recovery_wave("WAVE_START", context, ops=descriptions)
+            _log_recovery_wave("WAVE_START", context, ops=descriptions_by_wave.get(wave, []))
             requests = dist.batch_isend_irecv(p2p_ops) if p2p_ops else []
             handle.requests.extend(requests)
             _log_recovery_wave("WAVE_SUBMITTED", context, work_count=len(requests))
