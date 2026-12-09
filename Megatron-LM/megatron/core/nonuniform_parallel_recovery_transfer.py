@@ -74,7 +74,7 @@ RECOVERY_CHUNK_NUMEL = 16 * 1024 * 1024
 # every rank agrees on them; each chunk is one send/recv pair, i.e. at most
 # one op on any rank, so the global chunk cap also caps every rank's wave.
 RECOVERY_WAVE_MAX_OPS = 64
-_DEFAULT_RECOVERY_WAVE_MB = 256
+_DEFAULT_RECOVERY_WAVE_MB = 64
 
 
 @dataclass(frozen=True)
@@ -539,7 +539,7 @@ def _launch_synchronized_recovery_waves(
 def _recovery_wave_settings() -> tuple[int, bool]:
     """``(max bytes per wave, host-wait after each wave)`` from the environment.
 
-    ``NU_RECOVERY_WAVE_MB`` (positive int, default 256) caps a wave's global
+    ``NU_RECOVERY_WAVE_MB`` (positive int, default 64) caps a wave's global
     payload bytes; ``NU_RECOVERY_SYNC_WAVES=1`` drains each wave and aligns
     every phase participant through the supplied Store before the next wave.
     """

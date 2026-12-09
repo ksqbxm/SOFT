@@ -247,7 +247,7 @@ def _assert_pairs_match_and_complete(per_rank, mapping, group, max_ops, max_byte
 @pytest.mark.parametrize("small_waves", [False, True])
 def test_recovery_p2p_pairing_after_middle_rank_failure(monkeypatch, scenario, small_waves):
     source, target, failed, num_layers = scenario()
-    max_ops, max_bytes = recovery_transfer.RECOVERY_WAVE_MAX_OPS, 256 * 1024 * 1024
+    max_ops, max_bytes = recovery_transfer.RECOVERY_WAVE_MAX_OPS, 64 * 1024 * 1024
     if small_waves:
         # Multi-chunk items and both caps binding: 57600-element fc1 shards
         # split into 15 chunks, so a wave holds at most one of them.
@@ -320,10 +320,13 @@ def test_recovery_wave_env_rejects_invalid_values(monkeypatch, env, message):
         recovery_transfer._recovery_wave_settings()
 
 
-def test_recovery_wave_env_defaults(monkeypatch):
+@pytest.mark.parametrize("wave_mb, expected_mb", [(None, 64), ("64", 64), ("256", 256)])
+def test_recovery_wave_env_defaults_and_override(monkeypatch, wave_mb, expected_mb):
     monkeypatch.delenv("NU_RECOVERY_WAVE_MB", raising=False)
     monkeypatch.delenv("NU_RECOVERY_SYNC_WAVES", raising=False)
-    assert recovery_transfer._recovery_wave_settings() == (256 * 1024 * 1024, False)
+    if wave_mb is not None:
+        monkeypatch.setenv("NU_RECOVERY_WAVE_MB", wave_mb)
+    assert recovery_transfer._recovery_wave_settings() == (expected_mb * 1024 * 1024, False)
 
 
 def _record_host_waits(monkeypatch):
