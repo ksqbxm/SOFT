@@ -519,12 +519,24 @@ def test_real_nccl_nonuniform_parallel_recovery_p2p_places_target_shards(
     handle = _make_transfer_handle(
         context, schema, state_keys, source_tensors, rank=rank, allocate_targets=recover_local_state
     )
-    launch_async_segments(handle, {DONOR})
+    wave_sync_kwargs = {}
+    if sync_waves == "1" and rank in new.active_ranks:
+        wave_sync_kwargs = {
+            "wave_sync_store": dist.PrefixStore(
+                f"recovery-wave-test/{partition_dim}/{partition_stride}",
+                dist.distributed_c10d._get_default_store().clone(),
+            ),
+            "wave_sync_ranks": tuple(sorted(new.active_ranks)),
+        }
+    if rank in new.active_ranks:
+        launch_async_segments(handle, {DONOR}, **wave_sync_kwargs)
     donor_requests = list(handle.requests)
     handle.wait()
     assert all(request.is_completed() for request in donor_requests)
     if recover_local_state:
-        launch_async_segments(handle, {SELF, INTRA_REPLICA})
+        if wave_sync_kwargs:
+            wave_sync_kwargs["wave_sync_ranks"] = (0,)
+        launch_async_segments(handle, {SELF, INTRA_REPLICA}, **wave_sync_kwargs)
         handle.wait()
     recovered, report = handle.local_targets, handle.report
 

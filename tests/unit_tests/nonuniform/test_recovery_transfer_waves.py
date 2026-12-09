@@ -12,6 +12,7 @@ queued behind it); no wave may open a connection.
 """
 
 import collections
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -365,7 +366,10 @@ def _rank_4_handle_after_rank_5_failure(monkeypatch):
         NonuniformParallelRankMapping(tuple(sorted(target.active_ranks))),
     )
     monkeypatch.setattr(recovery_transfer.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(recovery_transfer.dist, "P2POp", lambda *args: args)
+    monkeypatch.setattr(
+        recovery_transfer.dist, "P2POp",
+        lambda op, tensor, peer, group: SimpleNamespace(op=op, tensor=tensor, peer=peer, group=group),
+    )
     keys = tuple(
         sorted(RecoveryStateKey(semantic, RecoveryStateKind.MODEL, torch.float32)
                for semantic in schema)
@@ -391,8 +395,9 @@ def test_recovery_sync_waves_wait_each_wave_before_the_next(monkeypatch):
     monkeypatch.setenv("NU_RECOVERY_SYNC_WAVES", "1")
     handle = _rank_4_handle_after_rank_5_failure(monkeypatch)
     events = _record_host_waits(monkeypatch)
-    launch_async_segments(handle, {DONOR})
-    launch_async_segments(handle, {SELF, INTRA_REPLICA})
+    store = SimpleNamespace(set=lambda *a: None, wait=lambda *a: None)
+    launch_async_segments(handle, {DONOR}, wave_sync_store=store, wave_sync_ranks=(handle.rank,))
+    launch_async_segments(handle, {SELF, INTRA_REPLICA}, wave_sync_store=store, wave_sync_ranks=(handle.rank,))
 
     _assert_each_batch_waited_before_the_next(events)
 

@@ -2350,7 +2350,15 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
         # Recovery P2P runs alone on a rank: every phase completes on the host
         # before the rank allocates the new model or uses another communicator
         # (see connect_recovery_peers).
-        launch_async_segments(transfer_handle, {DONOR})
+        wave_sync_kwargs = {}
+        if os.environ.get("NU_RECOVERY_SYNC_WAVES", "0") == "1":
+            # Use an independent client so Store.wait cannot block NCCL's
+            # background threads using the rendezvous connection.
+            wave_sync_kwargs = {
+                "wave_sync_store": torch.distributed.distributed_c10d._get_default_store().clone(),
+                "wave_sync_ranks": tuple(sorted(repaired_layout.active_ranks)),
+            }
+        launch_async_segments(transfer_handle, {DONOR}, **wave_sync_kwargs)
         transfer_handle.wait()
         _log_nonuniform_parallel_recovery_event(
             "donor_complete",
@@ -2362,7 +2370,16 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
             timings_ns=recovery_timings_ns,
         )
         if rebuild_local_state:
-            launch_async_segments(transfer_handle, {SELF, INTRA_REPLICA})
+            if wave_sync_kwargs:
+                wave_sync_kwargs["wave_sync_ranks"] = tuple(
+                    sorted(
+                        rank
+                        for replica in repaired_layout.replicas
+                        if replica.replica_id in rebuild_set
+                        for rank in replica.ranks
+                    )
+                )
+            launch_async_segments(transfer_handle, {SELF, INTRA_REPLICA}, **wave_sync_kwargs)
             transfer_handle.wait()
             from megatron.core.tensor_parallel.random import (
                 _get_all_rng_states, _set_all_rng_states)

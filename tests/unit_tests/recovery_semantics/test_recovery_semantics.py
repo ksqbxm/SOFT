@@ -11,6 +11,7 @@ import dataclasses
 import enum
 import json
 import math
+import os
 import runpy
 import sys
 import time
@@ -204,7 +205,13 @@ def test_builder_config_changes_pp_scope(modules, monkeypatch, rank, container):
 
 
 @pytest.mark.parametrize("kind", ["full", "partial", "retire", "identity"])
-def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind):
+@pytest.mark.parametrize("sync_waves", [False, True])
+def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind, sync_waves):
+    monkeypatch.setenv("NU_RECOVERY_SYNC_WAVES", "1" if sync_waves else "0")
+    store = object()
+    clone = Mock(return_value=store)
+    get_store = Mock(return_value=NS(clone=clone))
+    monkeypatch.setattr(torch.distributed.distributed_c10d, "_get_default_store", get_store)
     source, full = source_and_target(modules)
     if kind == "full":
         target = full
@@ -238,6 +245,8 @@ def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind):
     monkeypatch.setattr(type(target), "validate_stage_local_model_dims", lambda *a, **k: None)
     monkeypatch.setattr(type(target), "build_topology", lambda self, **k: NS(layout=self))
     for rank in target.active_ranks:
+        get_store.reset_mock()
+        clone.reset_mock()
         args = NS(
             rank=rank,
             micro_batch_size=1,
@@ -294,6 +303,8 @@ def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind):
                 "get_active_nonuniform_parallel_runtime": lambda: old_runtime,
                 "decide_recovery": lambda *a: decision,
                 "json": json,
+                "os": os,
+                "torch": torch,
                 "time": time,
                 "get_nonuniform_parallel_logical_rank": lambda: rank,
                 "_log_nonuniform_parallel_recovery_event": Mock(),
@@ -357,18 +368,31 @@ def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind):
         # the rank allocates the new model or uses another communicator (64
         # cards froze in-flight waves while the optimizer's first mp
         # all_gather ran next to them).
+        donor_kwargs = {}
+        local_kwargs = {}
+        if sync_waves:
+            donor_kwargs = dict(wave_sync_store=store, wave_sync_ranks=tuple(sorted(target.active_ranks)))
+            local_kwargs = dict(wave_sync_store=store, wave_sync_ranks=tuple(sorted(
+                r for replica in target.replicas if replica.replica_id in rebuilt for r in replica.ranks
+            )))
         if action is not modules.policy.RecoveryAction.RECONFIGURE or not rebuilt:
             assert calls.mock_calls == []
         elif target.stage_rank(rank).replica_id in rebuilt:
             assert calls.mock_calls == [
-                call.launch(transfer, {"donor"}),
+                call.launch(transfer, {"donor"}, **donor_kwargs),
                 call.wait(),
-                call.launch(transfer, {"self", "intra"}),
+                call.launch(transfer, {"self", "intra"}, **local_kwargs),
                 call.wait(),
                 call.build(),
             ]
         else:
-            assert calls.mock_calls == [call.launch(transfer, {"donor"}), call.wait()]
+            assert calls.mock_calls == [call.launch(transfer, {"donor"}, **donor_kwargs), call.wait()]
+        if sync_waves and action is modules.policy.RecoveryAction.RECONFIGURE and rebuilt:
+            get_store.assert_called_once_with()
+            clone.assert_called_once_with()
+        else:
+            get_store.assert_not_called()
+            clone.assert_not_called()
         if not plans:
             assert result.recovery_step_state.role is states.RecoveryStepRole.NORMAL
             rerun.set_reduction_group.assert_called_once_with(new_pg)

@@ -198,7 +198,11 @@ def test_each_batch_drained_before_next_submission(monkeypatch, transfer, device
     else:
         monkeypatch.setenv("NU_RECOVERY_SYNC_WAVES", "1")
         monkeypatch.setattr(transfer, "RECOVERY_WAVE_MAX_OPS", 1)
-        transfer.launch_async_segments(handle, {transfer.DONOR})
+        transfer.launch_async_segments(
+            handle, {transfer.DONOR},
+            wave_sync_store=NS(set=lambda *a: None, wait=lambda *a: None),
+            wave_sync_ranks=(handle.rank,),
+        )
     assert not device_runtime.pending
     events = device_runtime.events
     assert events.count("batch") >= 2
