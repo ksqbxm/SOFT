@@ -20,6 +20,8 @@ MODELS = {
     "14b": dict(layers=40, hidden=5120, ffn=17408, heads=40, groups=8, kv=128, tp=4, pp=4),
     "32b": dict(layers=64, hidden=5120, ffn=25600, heads=64, groups=8, kv=128, tp=8, pp=4),
 }
+WORLD_SIZES = (64, 128, 256)
+TOPOLOGY_256 = {"8b": (8, 4), "14b": (4, 8), "32b": (8, 8)}
 ENV = dict(
     PYTHONUNBUFFERED="1", LAUNCH_BACKEND="torchrun", NU_DISABLE_SPLIT_GROUP="1",
     CUDA_DEVICE_MAX_CONNECTIONS="1", HSA_FORCE_FINE_GRAIN_PCIE="1", OMP_NUM_THREADS="1",
@@ -118,32 +120,38 @@ def layout(model: dict, world: int) -> dict:
         for d in range(world // (tp * pp))]}
 
 
+def model_preset(name: str, world: int) -> dict:
+    model = MODELS[name]
+    if world == 256:
+        tp, pp = TOPOLOGY_256[name]
+        return dict(model, tp=tp, pp=pp)
+    return dict(model)
+
+
 def validate_spec(spec: dict) -> None:
     """Check batch, head, layer and fault invariants without GPU imports."""
     if spec.get("schema_version") != SCHEMA_VERSION:
         raise ValueError("regenerate experiment configuration for schema v3")
     m, world = spec["model"], spec["world_size"]
-    if world not in (64, 128) or spec["method"] not in METHODS:
+    if world not in WORLD_SIZES or spec["method"] not in METHODS:
         raise ValueError("unsupported world size or method")
+    if m != model_preset(spec["model_name"], world):
+        raise ValueError("model differs from the reference topology or dimensions")
     tp, pp = m["tp"], m["pp"]
     if any(x % tp for x in (m["heads"], m["groups"], m["hidden"], m["ffn"])):
         raise ValueError("model dimensions must divide TP")
     if m["layers"] % pp or world % (tp * pp) or spec["gbs"] != 16 * world // (tp * pp):
         raise ValueError("invalid initial layout / batch")
-    times, end, interval = run_window(spec["mode"], spec["case_id"])
-    if ([e["iteration"] for e in spec["faults"]] != times or spec["train_iters"] != end
-            or spec["checkpoint_interval"] != interval):
+    _, end, interval = run_window(spec["mode"], spec["case_id"])
+    if spec["train_iters"] != end or spec["checkpoint_interval"] != interval:
         raise ValueError("configuration differs from experiment window")
     if spec["recompute"] is not (spec["model_name"] in ("14b", "32b")):
         raise ValueError("configuration differs from required recompute policy")
-    if "contract" in spec and spec["contract"] != contract(spec):
+    if spec.get("contract") != contract(spec):
         raise ValueError("configuration differs from workload contract")
-    seen = set()
-    for e in spec["faults"]:
-        ranks = e["kill_ranks"]
-        if not ranks or len(set(ranks)) != len(ranks) or any(r < 8 or r >= world or r in seen for r in ranks):
-            raise ValueError("invalid/repeated failure or protected node0")
-        seen.update(ranks)
+    expected_faults = fault_trace(m, world, spec["case_id"], spec["mode"], spec["fault_seed"])
+    if digest(expected_faults) != spec["contract"]["fault_trace_hash"]:
+        raise ValueError("physical fault trace differs from the configured case and seed")
 
 
 def contract(spec: dict) -> dict:
@@ -187,7 +195,7 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
              seed: int = 1234, fault_seed: int = 1234) -> Path:
     """Generate a de-duplicated matrix; JSON files are also valid YAML."""
     output = external_dir(output)
-    if world not in (64, 128) or repeats < 1 or mode not in ("formal", "smoke"):
+    if world not in WORLD_SIZES or repeats < 1 or mode not in ("formal", "smoke"):
         raise ValueError("invalid world size, repeats or mode")
     if (output / "manifest.json").exists():
         raise FileExistsError("manifest already exists; choose a new output directory")
@@ -197,7 +205,7 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
     manifest = dict(schema_version=SCHEMA_VERSION, output_dir=str(output), world_size=world, mode=mode,
                     image=IMAGE, env=env, runs=[])
     for name in models:
-        m = MODELS[name]
+        m = model_preset(name, world)
         for method in methods:
             for case in cases:
                 if name != "14b" and case in ("same_node_double", "cross_node_double", "node_failure"):
@@ -207,13 +215,13 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                     run_id = f"{method}-{name}-{case}-r{repeat}"
                     faults = fault_trace(m, world, case, mode, fault_seed)
                     spec = dict(schema_version=SCHEMA_VERSION, run_id=run_id, method=method, model_name=name,
-                                model=dict(m), world_size=world, gbs=16 * world // (m["tp"] * m["pp"]),
+                                model=m, world_size=world, gbs=16 * world // (m["tp"] * m["pp"]),
                                 repeat_id=repeat, mode=mode, case_id=case, seed=seed, faults=faults,
                                 fault_seed=fault_seed, checkpoint_interval=interval, train_iters=end,
                                 recompute=name in ("14b", "32b"),
                                 image=IMAGE, env=env, output_dir=str(output / run_id))
-                    validate_spec(spec)
                     spec["contract"] = contract(spec)
+                    validate_spec(spec)
                     spec["config_id"] = digest(spec)
                     directory = output / "configs" / run_id
                     write_json(directory / "spec.json", spec)

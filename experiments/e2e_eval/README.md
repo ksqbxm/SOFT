@@ -1,6 +1,6 @@
 # SOFT 端到端实验
 
-本目录实现[主实验计划](../../docs/e2e_eval/soft_e2e_eval_plan.md)。默认 128 卡（16 节点），64 卡用同一入口（8 节点）。每节点 8 张 Hygon DCU。两个本地方法为 SOFT 原生 planner 和普通 Megatron 同步 checkpoint 重启。Chameleon 与 ResiHP 只导入测量，不在这里启动或修改。
+本目录实现[主实验计划](../../docs/e2e_eval/soft_e2e_eval_plan.md)。默认 128 卡（16 节点），同一入口支持 64 卡（8 节点）和 256 卡（32 节点）。每节点 8 张 Hygon DCU。两个本地方法为 SOFT 原生 planner 和普通 Megatron 同步 checkpoint 重启。Chameleon 与 ResiHP 只导入测量，不在这里启动或修改。
 
 ## 从分配到第一组结果
 
@@ -38,15 +38,19 @@ python3 "$E/eval.py" simulate --manifest "$OUT/manifest.json"
 python3 "$E/eval.py" report   --manifest "$OUT/manifest.json"
 ```
 
-64 卡只改成 `--world-size 64`、新的输出目录、对应的 JOBID 和 8 节点列表。仅 report 绘图需要 matplotlib，`--no-plots` 只导出数据。不要把 Windows 生成的 manifest 搬到 Linux 使用。
+切换规模时设置 `--world-size 64|128|256`、新的输出目录、对应的 JOBID 和节点列表。仅 report 绘图需要 matplotlib，`--no-plots` 只导出数据。不要把 Windows 生成的 manifest 搬到 Linux 使用。
 
 ## 配置与进度边界
 
-| 模型 | 层/隐藏宽度/FFN | heads/GQA/kv | 初始 TP×PP | DP 与 GBS（128 / 64 卡） |
-|---|---|---|---|---|
-| 8b | 36/4096/12288 | 32/8/128 | 4×4 | 8×16=128 / 4×16=64 |
-| 14b | 40/5120/17408 | 40/8/128 | 4×4 | 8×16=128 / 4×16=64 |
-| 32b | 64/5120/25600 | 64/8/128 | 8×4 | 4×16=64 / 2×16=32 |
+| 模型 | 层/隐藏宽度/FFN | heads/GQA/kv | 64 / 128 卡 TP×PP | DP 与 GBS（128 / 64 卡） | 256 卡 TP×PP×DP | 256 卡 GBS |
+|---|---|---|---|---|---|---|
+| 8b | 36/4096/12288 | 32/8/128 | 4×4 | 8×16=128 / 4×16=64 | 8×4×8 | 128 |
+| 14b | 40/5120/17408 | 40/8/128 | 4×4 | 8×16=128 / 4×16=64 | 4×8×8 | 128 |
+| 32b | 64/5120/25600 | 64/8/128 | 8×4 | 4×16=64 / 2×16=32 | 8×8×4 | 64 |
+
+ResiHP 默认采用表中拓扑。Chameleon 用相同的工作负载、GBS 和物理故障序列，以 TP=1 选择通过显存验证的最小 PP，比较时保留实际切分。
+
+256 卡 32b 的 formal `continuous4` 默认依次命中物理 rank 57、120、142、192。Ckpt-Restart 首次故障后有 3 个完整副本，GBS=64 不能被 3 整除，因此只保留编号最小的两个。随后训练 DP 从 2 减至 1，在第 22 步归零。第 30 步的故障未执行，Abort 后累计有效 token 持平。
 
 采用 BF16、MBS=1、2048 序列长度、RoPE、QK LayerNorm、SwiGLU 和 RMSNorm。真实 tokenizer 和数据路径、完整训练参数、环境和容器选项可在 config.py 和 dry-run 中核对。14b 和 32b 固定使用 `full / uniform / 1`，逐个完整 Transformer 层重算。8b 关闭重算。启动器不设置 `expandable_segments:True`。恢复 wave 默认 64 MiB、同步 wave 默认关，生成时读取 `NU_RECOVERY_WAVE_MB` 和 `NU_RECOVERY_SYNC_WAVES`。
 

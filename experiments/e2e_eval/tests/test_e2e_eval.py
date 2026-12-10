@@ -11,8 +11,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from baseline_contract import validate_import
-from config import (ENV, MODELS, ROOT, external_dir, generate, read_json,
-                    train_argv, write_json)
+from config import (ENV, MODELS, ROOT, contract, external_dir, generate,
+                    read_json, train_argv, validate_spec, write_json)
 from entrypoint import observe
 from launcher import run_spec, surviving_ranks
 from parse_logs import parse_run
@@ -43,7 +43,7 @@ def production_schema():
         yield load("nonuniform_parallel_layout"), load("nonuniform_parallel_recovery_policy")
 
 
-@pytest.mark.parametrize("world", [64, 128])
+@pytest.mark.parametrize("world", [64, 128, 256])
 def test_matrix_and_production_layout(world, tmp_path, production_schema):
     manifest = read_json(generate(tmp_path / str(world), world))
     assert len(manifest["runs"]) == 72
@@ -72,6 +72,10 @@ def test_matrix_and_production_layout(world, tmp_path, production_schema):
         ranks = [r for replica in v2["replicas"] for stage in replica["stages"] for r in stage["ranks"]]
         assert ranks == list(range(world))
         assert spec["gbs"] == len(replicas) * 16
+        if world == 256:
+            assert (m["tp"], m["pp"], len(replicas), spec["gbs"]) == {
+                "8b": (8, 4, 8, 128), "14b": (4, 8, 8, 128), "32b": (8, 8, 4, 64)
+            }[spec["model_name"]]
         assert all(len({r // 8 for r in s["ranks"]}) == 1 for rep in v2["replicas"] for s in rep["stages"])
         trace = [r for e in spec["faults"] for r in e["kill_ranks"]]
         assert len(trace) == len(set(trace)) and all(8 <= r < world for r in trace)
@@ -534,7 +538,7 @@ def test_different_clocks_are_not_subtracted(tmp_path):
     assert parse_run(run)["status"] == "incomplete"
 
 
-@pytest.mark.parametrize("world", [64, 128])
+@pytest.mark.parametrize("world", [64, 128, 256])
 def test_every_spec_renders_machine_and_worker_argv(tmp_path, world):
     manifest = read_json(generate(tmp_path / "suite", world=world))
     for path in manifest["runs"]:
@@ -542,6 +546,44 @@ def test_every_spec_renders_machine_and_worker_argv(tmp_path, world):
         assert len(r["nodes"]) == world // 8 and r["srun"][r["srun"].index("-w") + 1] == "allocated-nodes"
         assert r["torchrun_argv"][r["torchrun_argv"].index("--nnodes") + 1] == str(world // 8)
         assert r["torchrun_argv"][r["torchrun_argv"].index("--nproc-per-node") + 1] == "8"
+
+
+def test_reject_legacy_256_topology_even_when_batch_divides(tmp_path):
+    manifest = read_json(generate(tmp_path / "suite", world=256, models=("14b",),
+                                  methods=("soft",), cases=("no_fault",), repeats=1))
+    spec = read_json(manifest["runs"][0])
+    spec["model"]["pp"], spec["gbs"] = 4, 256
+    spec["contract"] = contract(spec)
+    with pytest.raises(ValueError, match="reference topology"):
+        validate_spec(spec)
+
+
+@pytest.mark.parametrize("field,value", [("kill_ranks", [13]), ("kill_ranks", [57.0]), ("event_id", 7)])
+def test_reject_noncanonical_fault_even_with_matching_contract(tmp_path, field, value):
+    manifest = read_json(generate(tmp_path / "suite", world=256, models=("32b",),
+                                  methods=("soft",), cases=("continuous4",), repeats=1))
+    spec = read_json(manifest["runs"][0])
+    spec["faults"][0][field] = value
+    spec["contract"] = contract(spec)
+    with pytest.raises(ValueError, match="physical fault trace"):
+        validate_spec(spec)
+
+
+def test_missing_workload_contract_is_rejected(tmp_path):
+    manifest = read_json(generate(tmp_path / "suite", models=("8b",), methods=("soft",), cases=("no_fault",), repeats=1))
+    spec = read_json(manifest["runs"][0])
+    del spec["contract"]
+    with pytest.raises(ValueError, match="workload contract"):
+        validate_spec(spec)
+
+
+def test_world_size_mismatch_blocks_offline_evaluation(tmp_path):
+    from eval import main
+
+    path = generate(tmp_path / "suite", world=256, models=("32b",), methods=("soft",), cases=("no_fault",), repeats=1)
+    write_json(path, dict(read_json(path), world_size=128))
+    with pytest.raises(ValueError, match="world size differs from manifest"):
+        main(["simulate", "--manifest", str(path)])
 
 
 def test_stale_spec_is_rejected(tmp_path):
@@ -1006,19 +1048,22 @@ def test_no_fault_verified_terminal_attempt(tmp_path, method):
     assert parse_run(run)["status"] == "ok"
 
 
-def test_checkpoint_abort_uses_exhausted_physical_replicas(tmp_path):
+@pytest.mark.parametrize("world,active_counts", [(64, [32, 0]), (256, [128, 64, 0])])
+def test_checkpoint_abort_uses_exhausted_physical_replicas(tmp_path, world, active_counts):
     manifest = read_json(
         generate(
-            tmp_path / "suite", world=64, models=("32b",), methods=("ckpt_restart",), cases=("continuous4",), repeats=1
+            tmp_path / "suite", world=world, models=("32b",), methods=("ckpt_restart",), cases=("continuous4",), repeats=1
         )
     )
     spec = read_json(manifest["runs"][0])
     run = Path(spec["output_dir"])
     write_json(run / "spec.json", spec)
-    active, history = list(range(64)), []
-    for n, f in enumerate(spec["faults"][:2]):
+    active, history = list(range(world)), []
+    if world == 256:
+        assert [f["kill_ranks"] for f in spec["faults"]] == [[57], [120], [142], [192]]
+    for n, f in enumerate(spec["faults"][:len(active_counts)]):
         assert active
-        write_generation(spec, n, active, 4 * n, f["iteration"], final=False)
+        write_generation(spec, n, active, history[-1]["checkpoint_iteration"] if history else 0, f["iteration"], final=False)
         active = surviving_ranks(spec, active, f["kill_ranks"])
         history.append(
             dict(
@@ -1031,14 +1076,21 @@ def test_checkpoint_abort_uses_exhausted_physical_replicas(tmp_path):
                 timing_source="fixture",
             )
         )
-    history[0].update(loaded_iteration=4, recovery_wall_s=8)
-    assert active == []
-    write_json(run / "execution.json", dict(attempt=1, history=history, exit_code=1, exhausted=True))
+        assert len(active) == active_counts[n]
+        if active:
+            history[-1].update(loaded_iteration=f["iteration"] - 2, recovery_wall_s=8)
+    status = dict(attempt=len(history)-1, history=history, exit_code=1, exhausted=True)
+    write_json(run / "execution.json", status)
     m = parse_run(run)
     assert m["status"] == "aborted", m["issues"]
-    assert len(m["stages"]) == len(m["recoveries"]) == 2
+    assert len(m["stages"]) == len(m["recoveries"]) == len(history)
     projection = simulate(m, 1800)
     assert projection["window_s"] == 9000 and projection["samples_per_s"] > 0
+    abort, = (point for point in projection["timeline"] if point["event"] == "abort")
+    assert abort["time_s"] == len(history) * 1800
+    assert projection["timeline"][-1]["effective_tokens"] == abort["effective_tokens"]
+    write_json(run / "execution.json", dict(status, exhausted=False))
+    assert parse_run(run)["status"] not in ("ok", "aborted")
 
 
 @pytest.mark.parametrize("active", [list(range(128)), [1, 1], [128], [-1]])

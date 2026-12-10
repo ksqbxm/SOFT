@@ -8,9 +8,9 @@ import sys
 from pathlib import Path
 
 from baseline_contract import validate_import
-from config import (CASES, METHODS, MODELS, SCHEMA_VERSION, digest,
-                    external_dir, generate, parallel_identity, read_json,
-                    write_json)
+from config import (CASES, METHODS, MODELS, SCHEMA_VERSION, WORLD_SIZES,
+                    digest, external_dir, generate, parallel_identity,
+                    read_json, validate_spec, write_json)
 from evidence import workload_evidence
 from launcher import run_spec
 from parse_logs import parse_run
@@ -18,14 +18,22 @@ from report import report
 from simulate import index_measurements, measurement_key, sweep
 
 
+def manifest_runs(manifest):
+    for filename in manifest["runs"]:
+        spec = read_json(filename)
+        if spec["world_size"] != manifest["world_size"]:
+            raise ValueError(f"world size differs from manifest: {filename}")
+        validate_spec(spec)
+        yield Path(filename), spec
+
+
 def select(manifest: dict, args: argparse.Namespace) -> list[Path]:
     """Filter generated specs without implicit model/scenario duplication."""
     paths = []
-    for filename in manifest["runs"]:
-        spec = read_json(filename)
+    for path, spec in manifest_runs(manifest):
         if all(getattr(args, key, None) in (None, spec[field]) for key, field in
                (("method", "method"), ("model", "model_name"), ("case", "case_id"), ("repeat", "repeat_id"))):
-            paths.append(Path(filename))
+            paths.append(path)
     if not paths:
         raise ValueError("no matching generated configurations")
     return paths
@@ -48,7 +56,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     gen = commands.add_parser("generate")
-    gen.add_argument("--world-size", type=int, choices=[64, 128], default=128)
+    gen.add_argument("--world-size", type=int, choices=WORLD_SIZES, default=128)
     gen.add_argument("--output-dir", type=Path, required=True)
     gen.add_argument("--suite", choices=["all"], default="all")
     gen.add_argument("--repeats", type=int, default=3)
@@ -110,8 +118,7 @@ def main(argv: list[str] | None = None) -> None:
             return tuple(record.get(k) for k in ("world_size", "model_name", "case_id", "repeat_id", "mode"))
 
         measurements, specs, references = [], {}, {}
-        for filename in manifest["runs"]:
-            spec = read_json(filename)
+        for _, spec in manifest_runs(manifest):
             key = case_key(spec)
             if incoming is not None and key != case_key(incoming):
                 continue
