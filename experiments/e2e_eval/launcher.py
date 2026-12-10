@@ -1,0 +1,249 @@
+"""Slurm/Docker launcher and checkpoint restart supervisor."""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from config import (DATA, ROOT, TOKENIZER, digest, external_dir, layout,
+                    read_json, source_identity, surviving_ranks, train_argv,
+                    validate_spec, write_json)
+
+
+def docker_argv(spec_path: Path, attempt_path: Path, node_rank: int) -> list[str]:
+    """Render exact Docker invocation; no shell evaluation of user strings."""
+    spec, attempt = read_json(spec_path), read_json(attempt_path)
+    return docker_command(spec, attempt, spec_path, attempt_path, node_rank)
+
+
+def docker_command(spec: dict, attempt: dict, spec_path: Path, attempt_path: Path, node_rank: int) -> list[str]:
+    """Pure command rendering shared by dry-run and node execution."""
+    args = ["docker", "run", "--name", attempt["container_name"], "--rm", "--init",
+            "--shm-size=64G", "--ipc=host", "--network=host", "--ulimit", "memlock=-1:-1",
+            "--device=/dev/kfd", "--device=/dev/mkfd", "--device=/dev/dri",
+            "--cap-add=SYS_PTRACE", "--security-opt", "seccomp=unconfined",
+            "--group-add", "video", "--group-add", "render", "--privileged",
+            "-v", "/opt/hyhal:/opt/hyhal:ro", "-v", "/public/home/qianyj1:/public/home/qianyj1",
+            "-w", str(ROOT)]
+    for key, value in spec["env"].items():
+        args += ["-e", f"{key}={value}"]
+    cache = Path(spec["output_dir"]) / "cache"
+    for key, subdir in (("XDG_CACHE_HOME", "xdg"), ("TORCH_EXTENSIONS_DIR", "torch_extensions"),
+                        ("HF_HOME", "hf"), ("TRITON_CACHE_DIR", "triton")):
+        args += ["-e", f"{key}={cache / subdir}"]
+    args += ["-e", "PYTHONDONTWRITEBYTECODE=1"]
+    args += ["-e", f"PYTHONPATH={ROOT}:{ROOT / 'Megatron-LM'}",
+             spec["image"], "python3", str(Path(__file__).resolve()), "container",
+             "--spec", str(spec_path), "--attempt", str(attempt_path), "--node-rank", str(node_rank)]
+    return args
+
+
+def torch_argv(spec_path: Path, attempt_path: Path, node_rank: int) -> list[str]:
+    """Render one node's torchrun command."""
+    spec, attempt = read_json(spec_path), read_json(attempt_path)
+    return torch_command(spec, attempt, spec_path, attempt_path, node_rank, sys.executable)
+
+
+def torch_command(spec, attempt, spec_path, attempt_path, node_rank, executable):
+    run = Path(spec["output_dir"])
+    return [executable, "-m", "torch.distributed.run", "--nnodes", str(len(attempt["nodes"])),
+            "--nproc-per-node", "8", "--node-rank", str(node_rank), "--master-addr", attempt["nodes"][0],
+            "--master-port", str(attempt["port"]), "--max-restarts", "0",
+            str(Path(__file__).with_name("entrypoint.py")), "--spec", str(spec_path),
+            "--attempt", str(attempt_path),
+            *train_argv(spec, spec_path.parent, run, load=attempt["attempt"] > 0)]
+
+
+def stop_process(process: subprocess.Popen) -> None:
+    """Stop only the owned launcher process group."""
+    if process.poll() is None:
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+
+
+def finish(run, attempt, history, exit_code, *, exhausted=False):
+    """A process exit is raw evidence; only the verified measurement decides success."""
+    from parse_logs import parse_run
+    write_json(run / "execution.json", dict(attempt=attempt, history=history,
+               exit_code=exit_code, exhausted=exhausted))
+    result = parse_run(run)
+    return dict(run_dir=str(run), status=result["status"], issues=result["issues"])
+
+
+def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
+             port: int = 29500, timeout: float = 7200) -> dict:
+    """Run SOFT or a sequence of native checkpoint attempts in an existing job."""
+    spec_path = spec_path.resolve()
+    spec = read_json(spec_path)
+    validate_spec(spec)
+    if spec["config_id"] != digest({k: v for k, v in spec.items() if k != "config_id"}):
+        raise ValueError("spec fingerprint mismatch")
+    if read_json(spec_path.with_name("layout.json")) != layout(spec["model"], spec["world_size"]):
+        raise ValueError("layout does not match spec")
+    if spec["faults"] and read_json(spec_path.with_name("faults.json")) != {
+        "inject_faults": True, "faults": [{k: e[k] for k in ("iteration", "kill_ranks")} for e in spec["faults"]]
+    }:
+        raise ValueError("fault config does not match spec")
+    run = external_dir(spec["output_dir"])
+    if not jobid or not nodelist or not 1024 <= port <= 65535 or timeout <= 0:
+        raise ValueError("jobid, nodelist, valid port and positive timeout required")
+    # Dry runs can be rendered on Windows without Slurm or cluster paths.
+    placeholders = dry_run and not shutil.which("scontrol")
+    nodes = ([f"node{i}" for i in range(spec["world_size"] // 8)] if placeholders else
+             subprocess.check_output(["scontrol", "show", "hostnames", nodelist], text=True).split())
+    if len(nodes) != spec["world_size"] // 8 or len(set(nodes)) != len(nodes):
+        raise ValueError("nodelist must contain exactly world_size/8 distinct nodes")
+    if not dry_run:
+        for path in (ROOT, spec_path, run):
+            if not path.is_relative_to(Path("/public/home/qianyj1")):
+                raise ValueError(f"cluster code/config/output must be under the configured shared mount: {path}")
+        run.mkdir(parents=True, exist_ok=False)
+        write_json(run / "spec.json", spec)
+    try:
+        if not dry_run:
+            write_json(run / "provenance.json", dict(source=source_identity(), nodes=nodes, jobid=jobid))
+        result = _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, timeout)
+        if dry_run:
+            result["placeholder_hosts"] = placeholders
+        return result
+    except (ValueError, OSError, RuntimeError) as error:
+        if not dry_run and not (run / "execution.json").exists():
+            write_json(run / "execution.json", {"controller_error": str(error)})
+        raise
+
+
+def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, timeout):
+    active, next_event, attempt_id = list(range(spec["world_size"])), 0, 0
+    history = []
+    restart_start = None
+    while active:
+        node_ids = sorted({r // 8 for r in active})
+        attempt_dir = run / "attempts" / str(attempt_id)
+        attempt = dict(attempt=attempt_id, directory=str(attempt_dir), physical_ranks=active,
+                       nodes=[nodes[i] for i in node_ids], next_event=next_event, port=port,
+                       container_name=f"soft-e2e-{spec['config_id'][:24]}-{attempt_id}")
+        attempt_path = attempt_dir / "attempt.json"
+        command = ["srun", f"--jobid={jobid}", "--overlap", "--kill-on-bad-exit=1",
+                   "-w", nodelist if attempt_id == 0 else ",".join(attempt["nodes"]), "-N", str(len(node_ids)), "--ntasks-per-node=1",
+                   "bash", str(Path(__file__).with_name("run_node.sh")), "node",
+                   "--spec", str(spec_path), "--attempt", str(attempt_path)]
+        if dry_run:
+            # Do not create any paths merely to render the launch.
+            return dict(srun=command, image=spec["image"], environment=spec["env"],
+                        nodes=nodes, attempt=attempt,
+                        training_argv=train_argv(spec, spec_path.parent, run),
+                        torchrun_argv=torch_command(spec, attempt, spec_path, attempt_path, 0, "python3"),
+                        docker_argv=docker_command(spec, attempt, spec_path, attempt_path, 0),
+                        output_dir=str(run), runtime="python -m torch.distributed.run")
+        write_json(attempt_path, attempt)
+        write_json(attempt_dir / "commands.json", dict(srun=command, environment=spec["env"],
+                   docker=docker_command(spec, attempt, spec_path, attempt_path, 0),
+                   torchrun=torch_command(spec, attempt, spec_path, attempt_path, 0, "python3")))
+        fault = None
+        ready_seen = False
+        start = time.monotonic()
+        with (attempt_dir / "controller.log").open("w", encoding="utf-8") as out:
+            process = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                while True:
+                    if (attempt_dir / "ready.json").exists() and not ready_seen:
+                        ready_seen = True
+                        if restart_start is not None:
+                            history[-1]["recovery_wall_s"] = time.monotonic() - restart_start
+                            history[-1]["loaded_iteration"] = read_json(attempt_dir / "ready.json")["iteration"]
+                            if history[-1]["loaded_iteration"] != history[-1]["checkpoint_iteration"]:
+                                raise ValueError("loaded iteration differs from checkpoint tracker")
+                            restart_start = None
+                    if (attempt_dir / "fault_request.json").exists():
+                        fault = read_json(attempt_dir / "fault_request.json")
+                        if fault not in spec["faults"][next_event:]:
+                            raise ValueError("fault request does not match pending trace")
+                        if any(set(e["kill_ranks"]).intersection(active) for e in spec["faults"][next_event:fault["event_id"]]):
+                            raise ValueError("fault request skipped an active target")
+                        restart_start = time.monotonic()
+                        # Give the requested SIGKILL time to occur before cleaning up
+                        # survivors; never convert the requested fault into our stop.
+                        try:
+                            process.wait(timeout=15)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        break
+                    if process.poll() is not None:
+                        break
+                    if time.monotonic() - start > timeout:
+                        raise TimeoutError(f"attempt {attempt_id} exceeded {timeout}s")
+                    time.sleep(0.1)
+            finally:
+                stop_process(process)
+        write_json(attempt_dir / "exit.json", {"srun_returncode": process.returncode})
+        if fault is None:
+            return finish(run, attempt_id, history, process.returncode)
+        tracker = run / "checkpoints" / "latest_checkpointed_iteration.txt"
+        if not tracker.exists():
+            raise RuntimeError("fault occurred without a completed checkpoint tracker")
+        saved = int(tracker.read_text().strip())
+        if not 0 < saved <= fault["iteration"]:
+            raise RuntimeError("checkpoint tracker is not a valid rollback point")
+        history.append(dict(event_id=fault["event_id"], iteration=fault["iteration"],
+                            restart_attempt=attempt_id + 1,
+                            checkpoint_iteration=saved, failed_ranks=fault["kill_ranks"],
+                            timing_source="supervisor monotonic; shared-file receipt, poll <=0.1s"))
+        active = surviving_ranks(spec, active, fault["kill_ranks"])
+        history[-1]["active_ranks"] = active
+        next_event = fault["event_id"] + 1
+        attempt_id += 1
+        write_json(run / "restart_state.json", dict(next_event=next_event, active_ranks=active, history=history))
+    return finish(run, attempt_id - 1, history, process.returncode, exhausted=True)
+
+
+def main() -> None:
+    """Internal node/container phases; the login entry is eval.py run."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("phase", choices=["node", "container"])
+    parser.add_argument("--spec", type=Path, required=True)
+    parser.add_argument("--attempt", type=Path, required=True)
+    parser.add_argument("--node-rank", type=int)
+    args = parser.parse_args()
+    if args.phase == "node":
+        attempt = read_json(args.attempt)
+        node_rank = attempt["nodes"].index(os.environ["SLURMD_NODENAME"])
+        command = docker_argv(args.spec, args.attempt, node_rank)
+        cid = Path(attempt["directory"]) / f"node-{node_rank}.cid"
+        command[2:2] = ["--cidfile", str(cid)]
+        # A termination of this Slurm step must not leave its container training.
+        def terminate(_signal, _frame):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM, terminate)
+        try:
+            code = subprocess.call(command)
+        finally:
+            if cid.exists() and cid.read_text().strip():
+                container = cid.read_text().strip()
+                # --rm normally already removed it. Only stop our own container ID.
+                exists = subprocess.run(["docker", "inspect", container], capture_output=True)
+                stopped = subprocess.run(["docker", "stop", "-t", "10", container], capture_output=True) if exists.returncode == 0 else None
+                write_json(cid.with_suffix(".cleanup.json"), {"container": container,
+                           "inspect_exit": exists.returncode, "stop_exit": stopped.returncode if stopped else None})
+            else:
+                write_json(cid.with_suffix(".cleanup.json"), {"container": None, "note": "no owned cidfile on exit"})
+        sys.exit(code)
+    for path in (Path(TOKENIZER), Path(DATA + ".bin"), Path(DATA + ".idx")):
+        if not path.exists():
+            raise FileNotFoundError(path)
+    import torch
+    if torch.cuda.device_count() != 8:
+        raise RuntimeError("expected exactly 8 visible DCUs per node")
+    os.execv(sys.executable, torch_argv(args.spec, args.attempt, args.node_rank))
+
+
+if __name__ == "__main__":
+    main()

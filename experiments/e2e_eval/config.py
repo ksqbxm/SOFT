@@ -1,0 +1,252 @@
+"""Experiment contract and deterministic configurations (standard library only)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import random
+import subprocess
+from pathlib import Path
+
+SCHEMA_VERSION = 2
+ROOT = Path(__file__).resolve().parents[2]
+IMAGE = "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146"
+TOKENIZER = "/public/home/qianyj1/yuhui/models/Qwen3-8B"
+DATA = "/public/home/qianyj1/yuhui/data/qwen-alpaca/alpaca_text_document"
+MODELS = {
+    "8b": dict(layers=36, hidden=4096, ffn=12288, heads=32, groups=8, kv=128, tp=4, pp=4),
+    "14b": dict(layers=40, hidden=5120, ffn=17408, heads=40, groups=8, kv=128, tp=4, pp=4),
+    "32b": dict(layers=64, hidden=5120, ffn=25600, heads=64, groups=8, kv=128, tp=8, pp=4),
+}
+ENV = dict(
+    PYTHONUNBUFFERED="1", LAUNCH_BACKEND="torchrun", NU_DISABLE_SPLIT_GROUP="1",
+    CUDA_DEVICE_MAX_CONNECTIONS="1", HSA_FORCE_FINE_GRAIN_PCIE="1", OMP_NUM_THREADS="1",
+    TOKENIZERS_PARALLELISM="false", NCCL_IB_HCA="shca_0:1,shca_1:1,shca_2:1,shca_3:1",
+    NCCL_PXN_DISABLE="0", NCCL_PLUGIN_P2P="ib", NCCL_SOCKET_IFNAME="eno1",
+    GLOO_SOCKET_IFNAME="eno1", NCCL_NET_PLUGIN="shca", RCCL_PXN_GPU_BALANCE="1",
+    SHCA_DEBUG_MASK="0", SHCA_CMR_LOG_LEVEL="1", UCX_IB_NUM_PATHS="1",
+    NU_RECOVERY_WAVE_MB="64", NU_RECOVERY_SYNC_WAVES="0",
+)
+CASES = ("no_fault", "single_gpu", "same_node_double", "cross_node_double", "node_failure", "continuous4")
+METHODS = ("soft", "ckpt_restart")
+INTERVALS = (600, 1800, 3600, 7200, 30960, 78480)
+
+
+def digest(value: object) -> str:
+    """Hash canonical JSON, independent of formatting."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number: {text}")
+    return value
+
+
+def parse_json(text: str):
+    return json.loads(text, parse_float=_finite_float, parse_constant=_finite_float)
+
+
+def read_json(path: str | Path) -> dict:
+    """Read UTF-8 JSON."""
+    return parse_json(Path(path).read_text(encoding="utf-8"))
+
+
+def write_json(path: str | Path, value: object) -> None:
+    """Atomically replace a JSON artifact."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+    temp.replace(path)
+
+
+def external_dir(value: str | Path) -> Path:
+    """Reject relative paths and resolved paths inside the repository."""
+    path = Path(value)
+    if not path.is_absolute():
+        raise ValueError("--output-dir must be absolute")
+    path = path.resolve()
+    if path == ROOT or ROOT in path.parents:
+        raise ValueError("--output-dir must be outside the repository (including symlinks)")
+    return path
+
+
+def fault_trace(model: dict, world: int, case: str, mode: str, seed: int) -> list[dict]:
+    """Generate one shared physical trace, excluding the controller node."""
+    fixed = {"single_gpu": [13], "same_node_double": [12, 13],
+             "cross_node_double": [13, 29], "node_failure": list(range(8, 16))}
+    if case == "no_fault":
+        return []
+    times = [30, 50, 70, 90] if mode == "formal" else [3, 7, 11, 15]
+    kills = [fixed[case]] if case != "continuous4" else []
+    if case == "continuous4":
+        rng, used = random.Random(seed), set()
+        width = model["tp"] * model["pp"]
+        for i in range(4):
+            replica = i % (world // width)
+            candidates = [r for r in range(replica * width, (replica + 1) * width) if r >= 8 and r not in used]
+            rank = rng.choice(candidates)
+            used.add(rank)
+            kills.append([rank])
+    return [dict(event_id=i, iteration=times[i], kill_ranks=ranks) for i, ranks in enumerate(kills)]
+
+
+def layout(model: dict, world: int) -> dict:
+    """Emit the production v2 schema with contiguous physical replicas."""
+    tp, pp = model["tp"], model["pp"]
+    layers = model["layers"] // pp
+    return {"version": 2, "replicas": [
+        {"replica_id": d, "num_microbatches": 16, "stages": [
+            {"layers": [p * layers, (p + 1) * layers], "tp_size": tp,
+             "ranks": list(range(d * tp * pp + p * tp, d * tp * pp + (p + 1) * tp))}
+            for p in range(pp)]}
+        for d in range(world // (tp * pp))]}
+
+
+def validate_spec(spec: dict) -> None:
+    """Check batch, head, layer and fault invariants without GPU imports."""
+    if spec.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError("regenerate experiment configuration for schema v2")
+    m, world = spec["model"], spec["world_size"]
+    if world not in (64, 128) or spec["method"] not in METHODS:
+        raise ValueError("unsupported world size or method")
+    tp, pp = m["tp"], m["pp"]
+    if any(x % tp for x in (m["heads"], m["groups"], m["hidden"], m["ffn"])):
+        raise ValueError("model dimensions must divide TP")
+    if m["layers"] % pp or world % (tp * pp) or spec["gbs"] != 16 * world // (tp * pp):
+        raise ValueError("invalid initial layout / batch")
+    seen, previous = set(), 0
+    for e in spec["faults"]:
+        ranks = e["kill_ranks"]
+        if not ranks or len(set(ranks)) != len(ranks) or any(r < 8 or r >= world or r in seen for r in ranks):
+            raise ValueError("invalid/repeated failure or protected node0")
+        if not previous < e["iteration"] < spec["train_iters"]:
+            raise ValueError("fault iterations must increase within training window")
+        seen.update(ranks)
+        previous = e["iteration"]
+
+
+def contract(spec: dict) -> dict:
+    """Comparable workload fields; parallel layout is deliberately excluded."""
+    return dict(model={k: v for k, v in spec["model"].items() if k not in ("tp", "pp")},
+                model_name=spec["model_name"], world_size=spec["world_size"],
+                gbs=spec["gbs"], mbs=1, seq_length=2048, dtype="bf16", seed=spec["seed"],
+                tokenizer=TOKENIZER, data_path=DATA, split="98,1,1",
+                recompute=spec["recompute"], fault_trace_hash=digest(spec["faults"]),
+                architecture=dict(position="rope", rotary_base=1000000, attention="GQA",
+                                  activation="swiglu", normalization="RMSNorm", qk_layernorm=True,
+                                  bias_linear=False, tied_embeddings=False, attention_softmax_in_fp32=True),
+                optimizer=dict(name="adam", lr=1e-5, min_lr=1e-6, betas=[0.9, 0.999],
+                               eps=1e-8, weight_decay=0.01, clip_grad=1, decay="cosine",
+                               warmup_iters=0, init_std=0.02, hidden_dropout=0.1, attention_dropout=0.1),
+                measurement_semantics="committed-batch-v2")
+
+
+def surviving_ranks(spec: dict, active: list[int], killed: list[int]) -> list[int]:
+    """Keep the lowest numbered complete replicas at the largest legal DP."""
+    width = spec["model"]["tp"] * spec["model"]["pp"]
+    damaged = {rank // width for rank in killed}
+    replicas = sorted({r // width for r in active} - damaged)
+    legal = [d for d in range(1, len(replicas) + 1) if spec["gbs"] % d == 0]
+    if not legal:
+        return []
+    keep = set(replicas[:max(legal)])
+    return [r for r in active if r // width in keep]
+
+
+def parallel_identity(spec):
+    m = spec["model"]
+    return dict(tp=m["tp"], pp=m["pp"], dp=spec["world_size"] // (m["tp"] * m["pp"]),
+                recompute=spec["recompute"])
+
+
+def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "formal",
+             models: tuple = tuple(MODELS), methods: tuple = METHODS, cases: tuple = CASES,
+             seed: int = 1234, fault_seed: int = 1234) -> Path:
+    """Generate a de-duplicated matrix; JSON files are also valid YAML."""
+    output = external_dir(output)
+    if world not in (64, 128) or repeats < 1 or mode not in ("formal", "smoke"):
+        raise ValueError("invalid world size, repeats or mode")
+    if (output / "manifest.json").exists():
+        raise FileExistsError("manifest already exists; choose a new output directory")
+    env = dict(ENV)
+    for key in ("NU_RECOVERY_WAVE_MB", "NU_RECOVERY_SYNC_WAVES"):
+        env[key] = os.environ.get(key, env[key])
+    manifest = dict(schema_version=SCHEMA_VERSION, output_dir=str(output), world_size=world, mode=mode,
+                    image=IMAGE, env=env, runs=[])
+    for name in models:
+        m = MODELS[name]
+        for method in methods:
+            for case in cases:
+                if name != "14b" and case in ("same_node_double", "cross_node_double", "node_failure"):
+                    continue
+                for repeat in range(repeats):
+                    run_id = f"{method}-{name}-{case}-r{repeat}"
+                    faults = fault_trace(m, world, case, mode, fault_seed)
+                    spec = dict(schema_version=SCHEMA_VERSION, run_id=run_id, method=method, model_name=name,
+                                model=dict(m), world_size=world, gbs=16 * world // (m["tp"] * m["pp"]),
+                                repeat_id=repeat, mode=mode, case_id=case, seed=seed, faults=faults,
+                                fault_seed=fault_seed, checkpoint_interval=20 if mode == "formal" else 2,
+                                train_iters=(faults[-1]["iteration"] + 11 if faults else 20),
+                                recompute=name == "32b" and os.environ.get("E2E_RECOMPUTE", "1") != "0",
+                                image=IMAGE, env=env, output_dir=str(output / run_id))
+                    validate_spec(spec)
+                    spec["contract"] = contract(spec)
+                    spec["config_id"] = digest(spec)
+                    directory = output / "configs" / run_id
+                    write_json(directory / "spec.json", spec)
+                    write_json(directory / "layout.json", layout(m, world))
+                    if faults:
+                        write_json(directory / "faults.json", {"inject_faults": True, "faults": [
+                            {"iteration": e["iteration"], "kill_ranks": e["kill_ranks"]} for e in faults]})
+                    manifest["runs"].append(str(directory / "spec.json"))
+    if not manifest["runs"]:
+        raise ValueError("the requested model and case are not in the paper matrix")
+    write_json(output / "manifest.json", manifest)
+    return output / "manifest.json"
+
+
+def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) -> list[str]:
+    """Build exact Megatron arguments; the caller supplies distributed arguments."""
+    m = spec["model"]
+    args = """--use-mcore-models --transformer-impl local --no-persist-layer-norm --no-data-sharding
+    --seq-length 2048 --max-position-embeddings 2048 --position-embedding-type rope --rotary-base 1000000
+    --swiglu --normalization RMSNorm --disable-bias-linear --qk-layernorm
+    --untie-embeddings-and-output-weights --group-query-attention --num-query-groups 8 --kv-channels 128
+    --attention-softmax-in-fp32 --no-masked-softmax-fusion --no-gradient-accumulation-fusion
+    --bf16 --micro-batch-size 1 --context-parallel-size 1 --eval-iters 0 --log-interval 1
+    --no-align-grad-reduce --optimizer adam --lr 1e-5 --min-lr 1e-6 --lr-decay-style cosine
+    --lr-warmup-iters 0 --adam-beta1 0.9 --adam-beta2 0.999 --adam-eps 1e-8
+    --weight-decay 0.01 --clip-grad 1 --init-method-std 0.02 --attention-dropout 0.1
+    --hidden-dropout 0.1 --tokenizer-type HuggingFaceTokenizer --split 98,1,1
+    --use-tp-pp-dp-mapping""".split()
+    values = {"num-layers": m["layers"], "hidden-size": m["hidden"], "ffn-hidden-size": m["ffn"],
+              "num-attention-heads": m["heads"], "tensor-model-parallel-size": m["tp"],
+              "pipeline-model-parallel-size": m["pp"], "global-batch-size": spec["gbs"],
+              "train-iters": spec["train_iters"], "seed": spec["seed"], "tokenizer-model": TOKENIZER,
+              "data-path": DATA, "data-cache-path": run_dir / "data_cache"}
+    for key, value in values.items():
+        args += [f"--{key}", str(value)]
+    if spec["recompute"]:
+        args += ["--recompute-granularity", "selective"]
+    if spec["method"] == "soft":
+        args += ["--nonuniform-parallel-layout", str(config_dir / "layout.json"),
+                 "--recovery-engine", "planner", "--recovery-calibration-root", str(run_dir / "calibration")]
+        if spec["faults"]:
+            args += ["--nonuniform-parallel-prototype-elastic-config", str(config_dir / "faults.json")]
+    else:
+        args += ["--ckpt-format", "torch", "--save", str(run_dir / "checkpoints"),
+                 "--save-interval", str(spec["checkpoint_interval"])]
+        if load:
+            args += ["--load", str(run_dir / "checkpoints")]
+    return args
+
+
+def source_identity() -> dict:
+    """Record source provenance without altering the Git index."""
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", "-C", str(ROOT), *args], text=True).strip()
+    return dict(commit=git("rev-parse", "HEAD"), dirty=bool(git("status", "--porcelain")))

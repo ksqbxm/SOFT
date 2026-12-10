@@ -1,0 +1,280 @@
+"""Experiment-only observation hooks. No production source is modified."""
+from __future__ import annotations
+
+import argparse
+import functools
+import hashlib
+import inspect
+import json
+import os
+import runpy
+import signal
+import socket
+import sys
+import time
+from pathlib import Path
+
+from config import DATA, ROOT, TOKENIZER, read_json, write_json
+
+
+def fingerprint_inputs() -> dict:
+    """Hash actual data and tokenizer files once outside measured training steps."""
+    paths = [Path(DATA + suffix) for suffix in (".bin", ".idx")]
+    paths += sorted(p for p in Path(TOKENIZER).iterdir()
+                    if p.name in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
+                                  "vocab.json", "merges.txt", "added_tokens.json"))
+    result = {}
+    for path in paths:
+        with path.open("rb") as stream:
+            result[path.name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return result
+
+
+def tag_training_samples(dataset_class):
+    """Carry the dataset index through collation. Prefetch itself proves nothing."""
+    original = dataset_class.__getitem__
+    @functools.wraps(original)
+    def get_sample(dataset, idx):
+        sample = original(dataset, idx)
+        if dataset.index_split.name == "train":
+            sample["_e2e_sample_id"] = idx
+        return sample
+    dataset_class.__getitem__ = get_sample
+
+
+def consumed_batches(iterator, samples):
+    """Hide the index from training. Record content on the input stage only."""
+    while True:
+        try:
+            batch = next(iterator)
+        except StopIteration:
+            return
+        # The paper contract fixes micro-batch-size=1. Hash CPU tensors before
+        # get_batch transfers them. Do not modify a cached rerun iterator entry.
+        if samples is not None:
+            index = int(batch["_e2e_sample_id"].item())
+            h = hashlib.sha256()
+            for key in ("tokens", "labels", "loss_mask"):
+                h.update(batch[key].numpy().tobytes())
+            samples.append([index, int(batch["loss_mask"].sum()), h.hexdigest()])
+        yield {k: v for k, v in batch.items() if k != "_e2e_sample_id"}
+
+
+def observe_forward(forward, samples):
+    from megatron.core.utils import get_attr_wrapped_model
+
+    @functools.wraps(forward)
+    def wrapped(data_iterator, model, *args, **kwargs):
+        if data_iterator is not None:
+            is_input_stage = get_attr_wrapped_model(model, "pre_process")
+            data_iterator = consumed_batches(data_iterator, samples if is_input_stage else None)
+        return forward(data_iterator, model, *args, **kwargs)
+    return wrapped
+
+
+class Recorder:
+    """Write per-process evidence with explicit clock identity."""
+
+    def __init__(self, directory: Path, rank: int, attempt: int):
+        self.directory, self.rank, self.attempt = directory, rank, attempt
+        self.sequence = 0
+        directory.mkdir(parents=True, exist_ok=True)
+        self.handle = (directory / f"rank-{rank}.jsonl").open("a", encoding="utf-8")
+
+    def emit(self, event: str, **fields: object) -> None:
+        """Append one event; no GPU operations or collectives."""
+        self.sequence += 1
+        row = dict(event=event, rank=self.rank, attempt=self.attempt, sequence=self.sequence,
+                   monotonic_ns=time.perf_counter_ns(), wall_ns=time.time_ns(),
+                   clock_id=f"{socket.gethostname()}:{os.getpid()}", **fields)
+        self.handle.write(json.dumps(row, allow_nan=False) + "\n")
+        self.handle.flush()
+
+
+def observe(function, recorder: Recorder, event: str):
+    """Wrap a function once, preserving its result and exceptions."""
+    @functools.wraps(function)
+    def wrapped(*args, **kwargs):
+        start = time.perf_counter()
+        iteration = kwargs.get("iteration", args[0] if args and isinstance(args[0], int) else None)
+        fields = {"iteration": iteration} if iteration is not None else {}
+        recorder.emit(event + "_start", **fields)
+        result = function(*args, **kwargs)
+        recorder.emit(event + "_end", duration_s=time.perf_counter() - start, **fields)
+        return result
+    return wrapped
+
+
+def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder) -> None:
+    """Install hooks in the actual training function globals, after HCU patching."""
+    train = namespace["train"]
+    space = train.__globals__
+    original = space["train_step"]
+    signature = inspect.signature(original)
+    rank = recorder.rank
+    physical = attempt["physical_ranks"][rank]
+    pending = {"fault": False, "step": None, "previous_commit": None, "saved_s": 0.0}
+    faults = {e["iteration"]: e for e in spec["faults"] if e["event_id"] >= attempt["next_event"]}
+    first = True
+
+    @functools.wraps(original)
+    def step(*args, **kwargs):
+        nonlocal first
+        bound = signature.bind(*args, **kwargs)
+        iteration = int(bound.arguments["iteration"])
+        if first:
+            first = False
+            from megatron.training import get_args
+            effective = get_args()
+            if int(effective.consumed_train_samples) != iteration * spec["gbs"]:
+                raise ValueError("loaded iteration and consumed samples disagree")
+            if rank == 0 and attempt["attempt"] == 0:
+                fields = ("num_layers", "hidden_size", "ffn_hidden_size", "num_attention_heads",
+                          "num_query_groups", "kv_channels", "padded_vocab_size", "layernorm_epsilon",
+                          "attention_dropout", "hidden_dropout", "global_batch_size", "seed",
+                          "eod_mask_loss", "reset_position_ids", "reset_attention_mask",
+                          "init_method_std", "fp16", "bf16", "accumulate_allreduce_grads_in_fp32",
+                          "main_params_dtype", "main_grads_dtype", "exp_avg_dtype", "exp_avg_sq_dtype")
+                write_json(Path(spec["output_dir"]) / "evidence.json",
+                           dict(input_sha256=fingerprint_inputs(),
+                                runtime=recorder.runtime_identity,
+                                effective_model={k: str(getattr(effective, k, None)) for k in fields}))
+            pending["previous_commit"] = time.perf_counter()
+            recorder.emit("train_ready", iteration=iteration, consumed_samples=int(effective.consumed_train_samples))
+            if rank == 0:
+                write_json(Path(attempt["directory"]) / "ready.json", {"iteration": iteration,
+                           "consumed_train_samples": int(effective.consumed_train_samples)})
+        if spec["method"] == "ckpt_restart" and iteration in faults:
+            event = faults[iteration]
+            active_targets = set(event["kill_ranks"]) & set(attempt["physical_ranks"])
+            if active_targets:
+                recorder.emit("fault_start", iteration=iteration, event_id=event["event_id"])
+                if rank == 0:
+                    write_json(Path(attempt["directory"]) / "fault_request.json", event)
+                # Deliberate checkpoint-baseline injection gate: ensure every worker
+                # has reached the boundary and the supervisor marker is durable.
+                # SOFT observation adds no collective.
+                import torch.distributed as dist
+                dist.barrier()
+                if physical in active_targets:
+                    recorder.emit("victim_exit", physical_rank=physical, event_id=event["event_id"])
+                    os.kill(os.getpid(), signal.SIGKILL)
+            elif rank == 0:
+                recorder.emit("no_active_target", iteration=iteration, event_id=event["event_id"])
+        recovery = bool(bound.arguments.get("recovery_step_state")) or pending["fault"]
+        recorder.emit("step_start", iteration=iteration + 1)
+        start = time.perf_counter()
+        samples = []
+        bound.arguments["forward_step_func"] = observe_forward(bound.arguments["forward_step_func"], samples)
+        result = original(*bound.args, **bound.kwargs)
+        pending["step"] = dict(iteration=iteration + 1, duration_s=time.perf_counter() - start,
+                               recovery=recovery, skipped=bool(result[1]))
+        recorder.emit("step_end", **pending["step"])
+        pending["step"]["samples"] = samples
+        return result
+    space["train_step"] = step
+
+    log = space["training_log"]
+    log_signature = inspect.signature(log)
+
+    @functools.wraps(log)
+    def training_log(*args, **kwargs):
+        result = log(*args, **kwargs)
+        bound = log_signature.bind(*args, **kwargs)
+        iteration = int(bound.arguments["iteration"])
+        state = pending["step"]
+        if state is not None:
+            import torch
+            from megatron.training import get_args
+            now = time.perf_counter()
+            # Commit-to-commit includes data, host and optimizer overhead. Synchronous
+            # save following the previous commit is timed independently.
+            duration = now - pending["previous_commit"] - pending["saved_s"]
+            recorder.emit("commit", **dict(state, duration_s=duration),
+                          train_step_s=state["duration_s"], consumed_samples=int(get_args().consumed_train_samples),
+                          peak_allocated_bytes=torch.cuda.max_memory_allocated())
+            pending.update(previous_commit=now, saved_s=0.0, step=None)
+            if pending["fault"]:
+                recorder.emit("recovery_commit", iteration=iteration, valid=not state["skipped"])
+                pending["fault"] = False
+        return result
+    space["training_log"] = training_log
+
+    if spec["method"] == "soft":
+        inject = space["_maybe_setup_nonuniform_parallel_prototype_fault_injection"]
+
+        @functools.wraps(inject)
+        def injection(event):
+            pending["fault"] = True
+            event_id = next(e["event_id"] for e in spec["faults"] if e["iteration"] == event.iteration)
+            recorder.emit("fault_start", iteration=event.iteration, event_id=event_id)
+            if physical in event.kill_ranks:
+                recorder.emit("victim_exit", physical_rank=physical, event_id=event_id)
+            return inject(event)
+        space["_maybe_setup_nonuniform_parallel_prototype_fault_injection"] = injection
+        key = "_run_nonuniform_parallel_prototype_elastic_recovery"
+        space[key] = observe(space[key], recorder, "recovery_setup")
+    else:
+        # Native save helper is looked up by checkpoint_and_decide_exit's globals.
+        check_space = space["checkpoint_and_decide_exit"].__globals__
+        measured_save = observe(
+            check_space["save_checkpoint_and_time"], recorder, "checkpoint")
+        @functools.wraps(measured_save)
+        def save(*args, **kwargs):
+            start = time.perf_counter()
+            result = measured_save(*args, **kwargs)
+            pending["saved_s"] += time.perf_counter() - start
+            return result
+        check_space["save_checkpoint_and_time"] = save
+        setup_space = space["setup_model_and_optimizer"].__globals__
+        setup_space["load_checkpoint"] = observe(setup_space["load_checkpoint"], recorder, "load")
+
+
+def main() -> None:
+    """Bootstrap the real training entry point under experiment observation."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--spec", required=True)
+    parser.add_argument("--attempt", required=True)
+    opts, train_args = parser.parse_known_args()
+    spec, attempt = read_json(opts.spec), read_json(opts.attempt)
+    rank = int(os.environ["RANK"])
+    directory = Path(attempt["directory"])
+    (directory / "ranks").mkdir(parents=True, exist_ok=True)
+    stream = (directory / "ranks" / f"rank-{rank}.log").open("a", buffering=1)
+    os.dup2(stream.fileno(), 1)
+    os.dup2(stream.fileno(), 2)
+    recorder = Recorder(directory / "events", rank, attempt["attempt"])
+    sys.path.insert(0, str(ROOT / "Megatron-LM"))
+    sys.path.insert(0, str(ROOT))
+    script = ROOT / ("pretrain_gpt_nu.py" if spec["method"] == "soft" else "pretrain_gpt.py")
+    sys.argv = [str(script), *train_args]
+    try:
+        # Load normal imports/adaptors before choosing the actual training globals.
+        namespace = runpy.run_path(str(script), run_name="e2e_bootstrap")
+        tag_training_samples(namespace["GPTDataset"])
+        import megatron.training.training as vanilla
+        import torch
+        if spec["method"] == "soft":
+            import hcu_megatron.training.training_nu as training
+        else:
+            training = vanilla
+        device = torch.cuda.get_device_properties(int(os.environ["LOCAL_RANK"]))
+        recorder.runtime_identity = dict(torch=str(torch.__version__), hip=torch.version.hip,
+                                         device_name=device.name, image=spec["image"], memory_bytes=device.total_memory)
+        recorder.emit("runtime", **recorder.runtime_identity,
+                      hostname=socket.gethostname(), local_device=int(os.environ["LOCAL_RANK"]),
+                      physical_rank=attempt["physical_ranks"][rank])
+        install_hooks(vars(training), spec, attempt, recorder)
+        runpy.run_path(str(script), run_name="__main__")
+        recorder.emit("process_complete")
+    except BaseException as error:
+        if isinstance(error, SystemExit) and error.code in (None, 0):
+            recorder.emit("process_complete")
+            raise
+        recorder.emit("error", error_type=type(error).__name__, message=str(error),
+                      status="oom" if "out of memory" in str(error).lower() else "failed")
+        raise
+
+
+if __name__ == "__main__":
+    main()
