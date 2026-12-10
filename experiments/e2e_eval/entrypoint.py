@@ -128,10 +128,14 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             effective = get_args()
             if int(effective.consumed_train_samples) != iteration * spec["gbs"]:
                 raise ValueError("loaded iteration and consumed samples disagree")
+            policy = {k: getattr(effective,"recompute_"+k,None) for k in ("granularity","method","num_layers")}
+            if (policy if policy["granularity"] is not None else None) != spec["contract"]["recompute"]:
+                raise ValueError(f"actual recompute policy differs from workload: {policy}")
             if rank == 0 and attempt["attempt"] == 0:
                 fields = ("num_layers", "hidden_size", "ffn_hidden_size", "num_attention_heads",
                           "num_query_groups", "kv_channels", "padded_vocab_size", "layernorm_epsilon",
                           "attention_dropout", "hidden_dropout", "global_batch_size", "seed",
+                          "recompute_granularity", "recompute_method", "recompute_num_layers",
                           "eod_mask_loss", "reset_position_ids", "reset_attention_mask",
                           "init_method_std", "fp16", "bf16", "accumulate_allreduce_grads_in_fp32",
                           "main_params_dtype", "main_grads_dtype", "exp_avg_dtype", "exp_avg_sq_dtype")
@@ -189,8 +193,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             now = time.perf_counter()
             # Commit-to-commit includes data, host and optimizer overhead. Synchronous
             # save following the previous commit is timed independently.
-            duration = now - pending["previous_commit"] - pending["saved_s"]
-            recorder.emit("commit", **dict(state, duration_s=duration),
+            wall = now - pending["previous_commit"]
+            recorder.emit("commit", **dict(state, duration_s=wall - pending["saved_s"]), commit_interval_s=wall,
                           train_step_s=state["duration_s"], consumed_samples=int(get_args().consumed_train_samples),
                           peak_allocated_bytes=torch.cuda.max_memory_allocated())
             pending.update(previous_commit=now, saved_s=0.0, step=None)
@@ -206,12 +210,52 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         @functools.wraps(inject)
         def injection(event):
             pending["fault"] = True
+            pending["fault_iteration"] = event.iteration
             event_id = next(e["event_id"] for e in spec["faults"] if e["iteration"] == event.iteration)
             recorder.emit("fault_start", iteration=event.iteration, event_id=event_id)
             if physical in event.kill_ranks:
                 recorder.emit("victim_exit", physical_rank=physical, event_id=event_id)
             return inject(event)
         space["_maybe_setup_nonuniform_parallel_prototype_fault_injection"] = injection
+        rebuild = space["reconfigure_nonuniform_parallel_process_groups"]
+        active_group = space["get_or_create_nonuniform_parallel_group"]
+
+        @functools.wraps(rebuild)
+        def rebuild_groups(*args, **kwargs):
+            pending["groups_start"] = time.perf_counter()
+            return rebuild(*args, **kwargs)
+
+        @functools.wraps(active_group)
+        def finish_groups(*args, **kwargs):
+            group = active_group(*args, **kwargs)
+            # The recovery path installs the active group immediately after the training groups.
+            if "groups_start" in pending:
+                recorder.emit("training_groups_end", iteration=pending["fault_iteration"],
+                              duration_s=time.perf_counter() - pending.pop("groups_start"))
+            return group
+
+        space["reconfigure_nonuniform_parallel_process_groups"] = rebuild_groups
+        space["get_or_create_nonuniform_parallel_group"] = finish_groups
+        launch = space["launch_async_segments"]
+
+        @functools.wraps(launch)
+        def transfer(handle, *args, **kwargs):
+            start = time.perf_counter()
+            result = launch(handle, *args, **kwargs)
+            wait = handle.wait
+
+            def measured_wait():
+                del handle.wait
+                completed = wait()
+                recorder.emit(
+                    "transfer_end", iteration=pending["fault_iteration"], duration_s=time.perf_counter() - start
+                )
+                return completed
+
+            handle.wait = measured_wait
+            return result
+
+        space["launch_async_segments"] = transfer
         key = "_run_nonuniform_parallel_prototype_elastic_recovery"
         space[key] = observe(space[key], recorder, "recovery_setup")
     else:

@@ -7,7 +7,8 @@ import math
 import statistics
 from collections import defaultdict
 
-from config import INTERVALS, SCHEMA_VERSION
+from config import INTERVALS, PAPER_CKPT_INTERVAL, SCHEMA_VERSION, digest
+from evidence import workload_evidence
 
 
 def simulate(measurement: dict, interval_s: float, include_saves: bool = True) -> dict:
@@ -34,7 +35,7 @@ def simulate(measurement: dict, interval_s: float, include_saves: bool = True) -
         sequence_tokens_per_s=None,
         effective_tokens_per_s=None,
         parallel_identity=m.get("parallel_identity"),
-        timeline=[],
+        timeline=[], segments=[],
     )
     if m["method"] == "chameleon" and interval_s not in m["applicable_intervals_s"]:
         result.update(status="missing_D_measurement", config_id=None)
@@ -43,13 +44,39 @@ def simulate(measurement: dict, interval_s: float, include_saves: bool = True) -
         result["status"] = "smoke_excluded" if m["mode"] != "formal" else m["status"]
         return result
     batch, seq = m["contract"]["gbs"], m["contract"]["seq_length"]
+    period = PAPER_CKPT_INTERVAL if m["method"] == "ckpt_restart" else m["checkpoint_interval"]
+    result["projection_checkpoint_interval"] = period
     total = 0
     tokens = 0.0
     indices = range(count + 1) if continuous or count == 0 else [1]
     for slot, stage_index in enumerate(indices):
         start = slot * interval_s
         recovery = m["recoveries"][stage_index - 1] if stage_index else None
+        alive = set(range(m["world_size"]))
+        for rec in m["recoveries"][:stage_index]:
+            if "failed_ranks" not in rec:
+                alive = None
+                break
+            alive.difference_update(rec["failed_ranks"])
+        active = (
+            m["world_size"]
+            if not recovery
+            else len(recovery["active_ranks"])
+            if recovery.get("active_ranks") is not None
+            else None
+        )
+        segment = dict(
+            stage=stage_index,
+            start_s=start,
+            end_s=start + interval_s,
+            alive_gpus=len(alive) if alive is not None else None,
+            active_gpus=active,
+            ordinary_samples_per_s=None,
+            projected_rollback_s=None,
+        )
+        result["segments"].append(segment)
         if recovery and recovery.get("aborted"):
+            segment.update(end_s=window, active_gpus=0)
             result["timeline"].append(dict(time_s=start, samples=total, effective_tokens=tokens, event="abort"))
             break
         stage = m["stages"][stage_index]
@@ -61,8 +88,12 @@ def simulate(measurement: dict, interval_s: float, include_saves: bool = True) -
         if include_saves and m["method"] in ("ckpt_restart", "resihp") and save is None:
             result["status"] = "incomplete"
             return result
-        effective = tk + ((save or 0) / m["checkpoint_interval"] if include_saves else 0)
-        pause = recovery["wall_s"] + recovery["rollback_s"] if recovery else 0.0
+        effective = tk + ((save or 0) / period if include_saves else 0)
+        rollback = recovery["rollback_s"] if recovery else 0.0
+        if recovery and m["method"] == "ckpt_restart" and not recovery.get("no_active_target"):
+            rollback = PAPER_CKPT_INTERVAL / 2 * tk
+        segment.update(projected_rollback_s=rollback, ordinary_samples_per_s=batch / effective)
+        pause = recovery["wall_s"] + rollback if recovery else 0.0
         if continuous and slot < 4 and pause > interval_s:
             result["status"] = "unmeasured_overlapping_faults"
             return result
@@ -98,7 +129,7 @@ def simulate(measurement: dict, interval_s: float, include_saves: bool = True) -
     result["sequence_tokens_per_s"] = total * seq / window
     result["effective_tokens_per_s"] = tokens / window if tokens is not None else None
     initial = m["stages"][0]
-    t0 = initial["t_s"] + ((initial.get("save_s") or 0) / m["checkpoint_interval"] if include_saves else 0)
+    t0 = initial["t_s"] + ((initial.get("save_s") or 0) / period if include_saves else 0)
     result["prefault_throughput_ratio"] = result["samples_per_s"] / (batch / t0)
     return result
 
@@ -146,7 +177,7 @@ def index_measurements(measurements):
     index = defaultdict(dict)
     for m in measurements:
         if m.get("schema_version") != SCHEMA_VERSION:
-            raise ValueError("measurement schema v2 required")
+            raise ValueError("measurement schema v3 required")
         slots = index[measurement_key(m)]
         for delta in measured_intervals(m):
             if delta in slots:
@@ -158,12 +189,53 @@ def index_measurements(measurements):
 def sweep(measurements: list[dict]) -> tuple[list[dict], list[dict]]:
     """Project each independently identified repeat before aggregating."""
     rows, groups = [], defaultdict(list)
+
+    def reference_key(m):
+        if not m.get("evidence_identity"):
+            return None
+        workload = {k: v for k, v in m.get("contract", {}).items() if k != "fault_trace_hash"}
+        witness = digest([workload, workload_evidence(m["evidence_identity"])])
+        return m["world_size"], m["model_name"], m["mode"], m["repeat_id"], witness
+
+    refs, plain = {}, {}
+    for m in measurements:
+        if m["case_id"] == "no_fault" and m["mode"] == "formal" and m["status"] == "ok":
+            key = reference_key(m)
+            if key is None:
+                continue
+            ref = m["stages"][0]
+            for saves in (False, True):
+                projection = simulate(m, 1800, saves)
+                if projection["samples_per_s"] is not None:
+                    step = m["contract"]["gbs"] / projection["segments"][0]["ordinary_samples_per_s"]
+                    refs[key, m["method"], measurement_key(m)[5], saves] = ref["t_s"], step, projection["samples_per_s"]
+            if m["method"] == "ckpt_restart":
+                plain[key] = ref["t_s"]
     for identity, slots in sorted(index_measurements(measurements).items()):
         exemplar = slots[min(slots)]
         for delta in paper_intervals(exemplar):
             m = slots.get(delta, exemplar)
             for saves in (False, True):
                 row = simulate(m, delta, saves)
+                row.update(ettr=None, no_fault_overhead_pct=None, throughput_retention=None, relative_to_nofault_1800s=None)
+                if row["samples_per_s"] is not None:
+                    key = reference_key(m)
+                    ref = refs.get((key, m["method"], identity[5], saves))
+                    if ref:
+                        compute, ref_step, ref_rate = ref
+                        if ref_rate:
+                            row["relative_to_nofault_1800s"] = row["samples_per_s"] / ref_rate
+                        row["ettr"] = row["samples_per_s"] * compute / m["contract"]["gbs"]
+                        if m["case_id"] == "no_fault" and key in plain:
+                            row["no_fault_overhead_pct"] = 100 * (ref_step / plain[key] - 1)
+                        for seg in row["segments"]:
+                            q = seg["ordinary_samples_per_s"]
+                            seg["throughput_retention"] = (
+                                q * ref_step / m["contract"]["gbs"] if q is not None else None
+                            )
+                        # The final recovered stage has a well-defined post-fault steady rate.
+                        if m["recoveries"]:
+                            row["throughput_retention"] = row["segments"][-1].get("throughput_retention")
                 rows.append(row)
                 groups[(identity[:-1], delta, row["accounting"])].append(row)
     summary = []
@@ -180,9 +252,10 @@ def sweep(measurements: list[dict]) -> tuple[list[dict], list[dict]]:
             "samples_per_s",
             "effective_tokens_per_s",
             "sequence_tokens_per_s",
-            "prefault_throughput_ratio",
+            "prefault_throughput_ratio", "ettr", "no_fault_overhead_pct", "throughput_retention", "relative_to_nofault_1800s",
         ):
             values = [r[metric] for r in group if r.get(metric) is not None]
+            row["n_" + metric] = len(values)
             row["mean_" + metric] = statistics.mean(values) if values else None
             row["std_" + metric] = statistics.stdev(values) if len(values) > 1 else None
         summary.append(row)

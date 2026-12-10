@@ -9,12 +9,16 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
-from config import (SCHEMA_VERSION, parallel_identity, parse_json, read_json,
-                    surviving_ranks, validate_spec, write_json)
-from evidence import (active_after, boolean, fields, net_pause, rank_list,
-                      seconds, string, uint, validate_event, workload_evidence)
+from config import (PAPER_CKPT_INTERVAL, parallel_identity, parse_json,
+                    read_json, surviving_ranks, validate_spec, write_json)
+from evidence import (active_after, boolean, fields, formal_window, net_pause,
+                      rank_list, seconds, string, uint, validate_event,
+                      workload_evidence)
 
 ITERATION = re.compile(r"iteration\s+(\d+)/\s*\d+.*?elapsed time per iteration \(ms\):\s*(\d+(?:\.\d+)?)")
+
+
+LOSS = re.compile(r"\blm loss\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)", re.I)
 
 
 def lines(path: Path):
@@ -36,7 +40,7 @@ def committed_batches(events, gbs, issues):
             r["consumed_samples"] != iteration * gbs
             or r["skipped"]
             or r["recovery"] != e["recovery"]
-            or r["duration_s"] <= 0
+            or not 0 < r["duration_s"] <= r["commit_interval_s"]
             for r in group
         ):
             issues.append(f"invalid optimizer commit at attempt {attempt}, step {iteration}")
@@ -54,7 +58,9 @@ def committed_batches(events, gbs, issues):
             original[iteration] = batch if verified else None
             if verified:
                 anchors.update({str(i): h for i, _, h in batch if i < 8})
-        commits.append(dict(e, replay=replay, batch_verified=verified, effective_tokens=sum(s[1] for s in batch)))
+        commits.append(dict(e, replay=replay, batch_verified=verified,
+                            gbs_consistent=(len(batch)==gbs and all(r["consumed_samples"]==iteration*gbs for r in group)),
+                            effective_tokens=sum(s[1] for s in batch)))
     return by_step, commits, anchors
 
 
@@ -117,6 +123,8 @@ def execution_evidence(run, issues):
                     timing_source=string,
                 ),
             )
+            if "launch_to_ready_s" in h:
+                fields(h, dict(launch_to_ready_s=seconds))
             if "loaded_iteration" in h:
                 fields(h, dict(loaded_iteration=uint, recovery_wall_s=seconds))
         if len({h["event_id"] for h in data["history"]}) != len(data["history"]):
@@ -143,7 +151,9 @@ def native_evidence(run: Path, issues: list[str]) -> dict:
             match = ITERATION.search(line)
             if match:
                 result["iterations"].append(
-                    dict(iteration=int(match[1]), duration_s=float(match[2]) / 1000, source=f"{path}:{number}")
+                    dict(iteration=int(match[1]), attempt=int(path.parents[1].name),
+                         loss=float(loss[1]) if (loss := LOSS.search(line)) else None,
+                         duration_s=float(match[2]) / 1000, source=f"{path}:{number}")
                 )
             start = line.find("{")
             if start >= 0:
@@ -152,12 +162,14 @@ def native_evidence(run: Path, issues: list[str]) -> dict:
                     if isinstance(row, dict) and "event" in row:
                         fields(row, NATIVE.get(row["event"], {}))
                         if row["event"] == "recovery_decision_timing":
+                            if "world_rebuild_ms" in row:
+                                fields(row, dict(world_rebuild_ms=seconds))
                             iteration = row["iteration"]
                         if row["event"] in ("fault_detected", "recovery_step_done"):
                             iteration = row.get("iteration", iteration)
                         if row["event"] == "recovery_metrics" and iteration is not None:
                             row.setdefault("iteration", iteration)
-                        result["events"].append(dict(row, source=f"{path}:{number}"))
+                        result["events"].append(dict(row, observer_rank=int(path.stem.split("-")[-1]), source=f"{path}:{number}"))
                 except json.JSONDecodeError:
                     if '"event"' in line[start:]:
                         issues.append(f"{path}:{number}: invalid native event JSON")
@@ -186,13 +198,6 @@ def native_evidence(run: Path, issues: list[str]) -> dict:
             if "out of memory" in line.lower() or re.search(r"lm loss\s*:\s*[+-]?(?:nan|inf)", line, re.I):
                 result["errors"].append(dict(message=line, source=f"{path}:{number}"))
     return result
-
-
-def mean_window(rows: list[dict]) -> float | None:
-    """The last five of the first ten valid ordinary steps."""
-    if len(rows) < 10:
-        return None
-    return statistics.mean(r["duration_s"] for r in rows[5:10])
 
 
 def read_identity(run, anchors, issues):
@@ -225,7 +230,9 @@ def measured_stages(spec, commits, events, primary):
             for e in primary
             if e["event"] == "checkpoint_end" and bounds[k] < e.get("iteration", -1) <= bounds[k + 1]
         ]
-        tokens = statistics.mean(e["effective_tokens"] for e in rows[5:10]) / spec["gbs"] if len(rows) >= 10 else None
+        window = (formal_window(rows, spec["contract"]["steady_window"]) if spec["mode"] == "formal"
+                  else rows[5:10] if len(rows) >= 10 else [])
+        tokens = statistics.mean(e["effective_tokens"] for e in window) / spec["gbs"] if window else None
         peaks = [
             e["peak_allocated_bytes"]
             for e in events
@@ -234,11 +241,11 @@ def measured_stages(spec, commits, events, primary):
         stages.append(
             dict(
                 stage=k,
-                t_s=mean_window(rows),
+                t_s=statistics.mean(e["duration_s"] for e in window) if window else None,
                 valid_steps=len(rows),
                 effective_tokens_per_sample=tokens,
                 peak_allocated_bytes=max(peaks, default=None),
-                window_iterations=[e["iteration"] for e in rows[:10]],
+                window_iterations=[e["iteration"] for e in window],
                 save_s=statistics.mean(costs) if costs else None,
             )
         )
@@ -280,10 +287,70 @@ def measure_soft_recovery(starts, events, by_step, step_time, issues):
     return {}
 
 
-def parse_run(run: Path) -> dict:
-    """Produce measured stages and separate raw/native evidence."""
-    spec = read_json(run / "spec.json")
-    validate_spec(spec)
+def add_step_metrics(m, commits):
+    initial = m["world_size"]
+    alive, active = set(range(initial)), initial
+    losses = {(r["attempt"], r["iteration"]): r for r in m["native"]["iterations"] if r["loss"] is not None}
+    for i, stage in enumerate(m["stages"]):
+        if i:
+            rec = m["recoveries"][i - 1]
+            alive.difference_update(rec["failed_ranks"])
+            active = len(rec["active_ranks"]) if rec["active_ranks"] is not None else None
+        stage.update(
+            initial_gpus=initial,
+            alive_gpus=len(alive),
+            active_gpus=active,
+            gpu_retention_ratio=active / len(alive) if active is not None and alive else None,
+            active_fraction_of_initial=active / initial if active is not None else None,
+            gbs=m["contract"]["gbs"],
+        )
+    boundaries = [r["iteration"] for r in m["recoveries"]]
+    for e in commits:
+        idx = sum(e["iteration"] > b for b in boundaries)
+        # Ckpt replay belongs to the restored layout, even before the old high-water mark.
+        if e["replay"]:
+            idx = next((j + 1 for j, r in enumerate(m["recoveries"]) if r.get("restart_attempt") == e["attempt"]), idx)
+        loss = losses.get((e["attempt"], e["iteration"]))
+        alive_count = m["stages"][idx]["alive_gpus"] if idx < len(m["stages"]) else None
+        duration = e["commit_interval_s"]
+        rate = e["effective_tokens"] / duration if e["batch_verified"] and duration > 0 else None
+        e["loss_missing_reason"] = (
+            None if loss else ("recovery step without reported loss" if e["recovery"] else "no native lm loss record")
+        )
+        e.update(
+            stage=idx,
+            compute_s=None if e["recovery"] else e["duration_s"],
+            loss=loss["loss"] if loss else None,
+            loss_source=loss["source"] if loss else None,
+            tokens_per_s=m["contract"]["seq_length"] * m["contract"]["gbs"] / duration if rate is not None else None,
+            effective_tokens_per_s=rate,
+            effective_tokens_per_s_alive_gpu=rate / alive_count if rate is not None and alive_count else None,
+        )
+    keys = (
+        "attempt",
+        "iteration",
+        "stage",
+        "replay",
+        "recovery",
+        "loss",
+        "loss_source",
+        "loss_missing_reason",
+        "commit_interval_s",
+        "compute_s",
+        "tokens_per_s",
+        "effective_tokens_per_s",
+        "effective_tokens_per_s_alive_gpu",
+        "batch_verified",
+        "gbs_consistent",
+    )
+    m["steps"] = [{k: e[k] for k in keys} for e in commits]
+    for i, stage in enumerate(m["stages"]):
+        rows = [e for e in commits if e["stage"] == i]
+        stage["gbs_consistent"] = all(e["gbs_consistent"] for e in rows) if rows else None
+
+
+def parse_attempts(run: Path, spec: dict):
+    """Reconstruct training only after a run passed preflight."""
     events, issues = read_events(run)
     native = native_evidence(run, issues)
     status = execution_evidence(run, issues)
@@ -355,6 +422,13 @@ def parse_run(run: Path) -> dict:
             and e.get("event_id") == k
             and e.get("iteration") == f["iteration"]
         ]
+        noop = not targets and any(
+            e["event"] == "no_active_target" and e["attempt"] == attempt_id
+            and e["iteration"] == f["iteration"] and e["event_id"] == k for e in primary
+        )
+        if not (starts or evidence or noop):
+            issues.append(f"scheduled fault {k} was not observed")
+            break
         if spec["method"] == "soft" and starts:
             rec.update(measure_soft_recovery(starts, events, by_step, stages[k + 1]["t_s"], issues))
         elif spec["method"] == "ckpt_restart" and evidence:
@@ -386,6 +460,7 @@ def parse_run(run: Path) -> dict:
                     wall_s=evidence.get("recovery_wall_s"),
                     net_s=evidence.get("recovery_wall_s"),
                     rollback_steps=lost,
+                    restart_attempt=evidence["restart_attempt"],
                     active_ranks=evidence["active_ranks"],
                 )
                 if loaded != evidence.get("checkpoint_iteration") or lost < 0:
@@ -405,13 +480,7 @@ def parse_run(run: Path) -> dict:
                 rec["timing_source"] = evidence["timing_source"]
             elif not evidence["active_ranks"]:
                 rec.update(aborted=True, active_ranks=[])
-        elif not targets and any(
-            e["event"] == "no_active_target"
-            and e["attempt"] == attempt_id
-            and e["iteration"] == f["iteration"]
-            and e["event_id"] == k
-            for e in primary
-        ):
+        elif noop:
             rec.update(wall_s=0.0, net_s=0.0, rollback_s=0.0, rollback_steps=0, no_active_target=True)
         if not rec.get("no_active_target") and (starts or evidence):
             victims = {
@@ -427,9 +496,9 @@ def parse_run(run: Path) -> dict:
                 issues.append(f"victim set differs from physical trace for event {k}")
         recoveries.append(rec)
         rec["document_rollback_estimate_s"] = (
-            spec["checkpoint_interval"] / 2 * stages[0]["t_s"]
-            if spec["method"] == "ckpt_restart" and stages[0]["t_s"] is not None
-            else None
+            0.0 if rec.get("no_active_target") and spec["method"] == "ckpt_restart" else
+            PAPER_CKPT_INTERVAL / 2 * stages[0]["t_s"]
+            if loaded is not None and rec["rollback_s"] is not None and stages[0]["t_s"] is not None else None
         )
         decisions = [
             e
@@ -488,7 +557,7 @@ def parse_run(run: Path) -> dict:
             e["max_allocated_bytes"]
             for e in native["events"]
             if e["event"] == "recovery_peak_memory"
-            and f["iteration"] < e.get("iteration", -1) <= f["iteration"] + 2
+            and e.get("iteration") == f["iteration"] + 2
             and "max_allocated_bytes" in e
         ]
         rec["recovery_peak_bytes"] = max(peaks, default=None)
@@ -504,6 +573,41 @@ def parse_run(run: Path) -> dict:
         )
         if evidence and evidence.get("loaded_iteration") is not None and rec["load_s"] is None:
             issues.append(f"missing native checkpoint load evidence for event {k}")
+        # Native planner fields are rank-local. Only the same survivor clock can
+        # contribute components to its measured recovery wall.
+        clock_rank = rec.get("timing_rank")
+        planner = next((e for e in timings if e["observer_rank"] == clock_rank), {})
+        phases = defaultdict(list)
+        for e in events:
+            if (e["event"] in ("training_groups_end", "transfer_end") and e["attempt"] == attempt_id
+                    and e["iteration"] == f["iteration"] and e["rank"] == clock_rank):
+                phases[e["event"]].append(e["duration_s"])
+        groups, transfers = phases["training_groups_end"], phases["transfer_end"]
+        if clock_rank is not None and (len(groups) != 1 or "world_rebuild_ms" not in planner):
+            issues.append(f"missing or ambiguous communication rebuild timing for event {k}")
+        launch_ready = evidence.get("launch_to_ready_s") if evidence else None
+        load = rec["load_s"]
+        rec.update(
+            detection_s=None,
+            decision_s=planner["decide_ms"] / 1000 if planner else None,
+            comm_rebuild_s=planner["world_rebuild_ms"] / 1000 + groups[0]
+            if "world_rebuild_ms" in planner and len(groups) == 1 else None,
+            state_transfer_s=load if load is not None else sum(transfers) if transfers else None,
+            restart_init_s=launch_ready - load
+            if load is not None and launch_ready is not None and launch_ready >= load
+            else None,
+            rollback_loss_s=rec["rollback_s"],
+        )
+        rec["phases_disjoint"] = True
+        rec["phase_sources"] = dict(
+            decision_s="native decide_ms",
+            comm_rebuild_s="timing rank world rebuild plus training and active group installation",
+            state_transfer_s="checkpoint load"
+            if spec["method"] == "ckpt_restart"
+            else "timing rank launch through wait",
+            restart_init_s="supervisor launch-to-ready minus load, includes polling",
+            rollback_loss_s="verified replay commits",
+        )
         if rec.get("no_active_target"):
             rec["active_ranks"] = sorted(previous)
         try:
@@ -566,7 +670,7 @@ def parse_run(run: Path) -> dict:
     if aborted_at is not None and status.get("attempt") != attempt_id:
         issues.append("abort does not match terminal attempt")
     if formal and any(s["t_s"] is None for s in needed_stages):
-        issues.append("fewer than ten valid ordinary steps in a required stage")
+        issues.append("insufficient ordinary steps after warmup in a required stage")
     if any(
         r["wall_s"] is None or r["rollback_s"] is None or (formal and r["net_s"] is None) for r in needed_recoveries
     ):
@@ -584,29 +688,33 @@ def parse_run(run: Path) -> dict:
         final = "incomplete"
     else:
         final = "aborted" if aborted_at is not None else "ok"
-    result = dict(
-        schema_version=SCHEMA_VERSION,
-        run_id=spec["run_id"],
-        method=spec["method"],
-        model_name=spec["model_name"],
-        world_size=spec["world_size"],
-        case_id=spec["case_id"],
-        repeat_id=spec["repeat_id"],
-        config_id=spec["config_id"],
-        mode=spec["mode"],
-        contract=spec["contract"],
+    return dict(
         status=final,
         issues=issues,
-        stages=needed_stages[: len(recoveries) + 1],
+        stages=needed_stages[: 1 + sum(highwater > r["iteration"] for r in recoveries)] if commits else [],
         recoveries=recoveries,
-        checkpoint_interval=spec["checkpoint_interval"],
         native=native,
-        source_run=str(run),
         evidence_identity=identity,
         progress_highwater=highwater,
-    )
-    result["parallel_identity"] = parallel_identity(spec)
-    result["error_evidence"] = [e for e in events if e["event"] == "error"] + native["errors"]
+        error_evidence=[e for e in events if e["event"] == "error"] + native["errors"],
+    ), events, commits
+
+
+def parse_run(run: Path) -> dict:
+    """Export the observed outcome, including runs stopped before any training."""
+    spec = read_json(run / "spec.json")
+    validate_spec(spec)
+    probe = run / "preflight/result.json"
+    if probe.exists() and (preflight := read_json(probe))["status"] == "blocked":
+        result = dict(status="blocked", issues=preflight["issues"], stages=[], recoveries=[], progress_highwater=0,
+                      evidence_identity=None, native=dict(events=[], iterations=[], errors=[]), error_evidence=[])
+        events, commits = [], []
+    else:
+        result, events, commits = parse_attempts(run, spec)
+    result.update({k: spec[k] for k in ("schema_version", "run_id", "method", "model_name", "world_size",
+                                        "case_id", "repeat_id", "config_id", "mode", "contract", "checkpoint_interval")})
+    result.update(source_run=str(run), parallel_identity=parallel_identity(spec))
+    add_step_metrics(result, commits)
     combined = run / "measurements" / "events.jsonl"
     combined.parent.mkdir(parents=True, exist_ok=True)
     with combined.open("w", encoding="utf-8") as stream:
@@ -619,12 +727,14 @@ def parse_run(run: Path) -> dict:
             "attempt",
             "rank",
             "iteration",
-            "duration_s",
+            "compute_s",
+            "commit_interval_s",
             "consumed_samples",
             "recovery",
             "skipped",
             "replay",
-            "batch_verified",
+            "batch_verified", "gbs_consistent", "stage", "loss", "loss_source", "loss_missing_reason", "effective_tokens",
+            "tokens_per_s", "effective_tokens_per_s", "effective_tokens_per_s_alive_gpu",
         ]
         writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()

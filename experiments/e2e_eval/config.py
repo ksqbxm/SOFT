@@ -9,7 +9,8 @@ import random
 import subprocess
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+PAPER_CKPT_INTERVAL = 20
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146"
 TOKENIZER = "/public/home/qianyj1/yuhui/models/Qwen3-8B"
@@ -74,13 +75,24 @@ def external_dir(value: str | Path) -> Path:
     return path
 
 
+def run_window(mode, case):
+    if mode not in ("formal", "smoke") or case not in CASES:
+        raise ValueError("unknown experiment mode or case")
+    formal = mode == "formal"
+    times = [6, 14, 22, 30] if formal else [3, 7, 11, 15]
+    if case != "continuous4":
+        times = times[:int(case != "no_fault")]
+    end = times[-1] + (6 if formal else 11) if times else (8 if formal else 20)
+    return times, end, 4 if formal else 2
+
+
 def fault_trace(model: dict, world: int, case: str, mode: str, seed: int) -> list[dict]:
     """Generate one shared physical trace, excluding the controller node."""
     fixed = {"single_gpu": [13], "same_node_double": [12, 13],
              "cross_node_double": [13, 29], "node_failure": list(range(8, 16))}
     if case == "no_fault":
         return []
-    times = [30, 50, 70, 90] if mode == "formal" else [3, 7, 11, 15]
+    times, _, _ = run_window(mode, case)
     kills = [fixed[case]] if case != "continuous4" else []
     if case == "continuous4":
         rng, used = random.Random(seed), set()
@@ -109,7 +121,7 @@ def layout(model: dict, world: int) -> dict:
 def validate_spec(spec: dict) -> None:
     """Check batch, head, layer and fault invariants without GPU imports."""
     if spec.get("schema_version") != SCHEMA_VERSION:
-        raise ValueError("regenerate experiment configuration for schema v2")
+        raise ValueError("regenerate experiment configuration for schema v3")
     m, world = spec["model"], spec["world_size"]
     if world not in (64, 128) or spec["method"] not in METHODS:
         raise ValueError("unsupported world size or method")
@@ -118,15 +130,20 @@ def validate_spec(spec: dict) -> None:
         raise ValueError("model dimensions must divide TP")
     if m["layers"] % pp or world % (tp * pp) or spec["gbs"] != 16 * world // (tp * pp):
         raise ValueError("invalid initial layout / batch")
-    seen, previous = set(), 0
+    times, end, interval = run_window(spec["mode"], spec["case_id"])
+    if ([e["iteration"] for e in spec["faults"]] != times or spec["train_iters"] != end
+            or spec["checkpoint_interval"] != interval):
+        raise ValueError("configuration differs from experiment window")
+    if spec["recompute"] is not (spec["model_name"] in ("14b", "32b")):
+        raise ValueError("configuration differs from required recompute policy")
+    if "contract" in spec and spec["contract"] != contract(spec):
+        raise ValueError("configuration differs from workload contract")
+    seen = set()
     for e in spec["faults"]:
         ranks = e["kill_ranks"]
         if not ranks or len(set(ranks)) != len(ranks) or any(r < 8 or r >= world or r in seen for r in ranks):
             raise ValueError("invalid/repeated failure or protected node0")
-        if not previous < e["iteration"] < spec["train_iters"]:
-            raise ValueError("fault iterations must increase within training window")
         seen.update(ranks)
-        previous = e["iteration"]
 
 
 def contract(spec: dict) -> dict:
@@ -135,14 +152,16 @@ def contract(spec: dict) -> dict:
                 model_name=spec["model_name"], world_size=spec["world_size"],
                 gbs=spec["gbs"], mbs=1, seq_length=2048, dtype="bf16", seed=spec["seed"],
                 tokenizer=TOKENIZER, data_path=DATA, split="98,1,1",
-                recompute=spec["recompute"], fault_trace_hash=digest(spec["faults"]),
+                recompute=(dict(granularity="full", method="uniform", num_layers=1) if spec["recompute"] else None),
+                steady_window=dict(skip=2, take_last=5, minimum=3) if spec["mode"] == "formal" else None,
+                fault_trace_hash=digest(spec["faults"]),
                 architecture=dict(position="rope", rotary_base=1000000, attention="GQA",
                                   activation="swiglu", normalization="RMSNorm", qk_layernorm=True,
                                   bias_linear=False, tied_embeddings=False, attention_softmax_in_fp32=True),
                 optimizer=dict(name="adam", lr=1e-5, min_lr=1e-6, betas=[0.9, 0.999],
                                eps=1e-8, weight_decay=0.01, clip_grad=1, decay="cosine",
                                warmup_iters=0, init_std=0.02, hidden_dropout=0.1, attention_dropout=0.1),
-                measurement_semantics="committed-batch-v2")
+                measurement_semantics="compact-committed-batch-v3")
 
 
 def surviving_ranks(spec: dict, active: list[int], killed: list[int]) -> list[int]:
@@ -183,15 +202,15 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
             for case in cases:
                 if name != "14b" and case in ("same_node_double", "cross_node_double", "node_failure"):
                     continue
+                _, end, interval = run_window(mode, case)
                 for repeat in range(repeats):
                     run_id = f"{method}-{name}-{case}-r{repeat}"
                     faults = fault_trace(m, world, case, mode, fault_seed)
                     spec = dict(schema_version=SCHEMA_VERSION, run_id=run_id, method=method, model_name=name,
                                 model=dict(m), world_size=world, gbs=16 * world // (m["tp"] * m["pp"]),
                                 repeat_id=repeat, mode=mode, case_id=case, seed=seed, faults=faults,
-                                fault_seed=fault_seed, checkpoint_interval=20 if mode == "formal" else 2,
-                                train_iters=(faults[-1]["iteration"] + 11 if faults else 20),
-                                recompute=name == "32b" and os.environ.get("E2E_RECOMPUTE", "1") != "0",
+                                fault_seed=fault_seed, checkpoint_interval=interval, train_iters=end,
+                                recompute=name in ("14b", "32b"),
                                 image=IMAGE, env=env, output_dir=str(output / run_id))
                     validate_spec(spec)
                     spec["contract"] = contract(spec)
@@ -231,7 +250,7 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
     for key, value in values.items():
         args += [f"--{key}", str(value)]
     if spec["recompute"]:
-        args += ["--recompute-granularity", "selective"]
+        args += ["--recompute-granularity", "full", "--recompute-method", "uniform", "--recompute-num-layers", "1"]
     if spec["method"] == "soft":
         args += ["--nonuniform-parallel-layout", str(config_dir / "layout.json"),
                  "--recovery-engine", "planner", "--recovery-calibration-root", str(run_dir / "calibration")]

@@ -3,13 +3,52 @@
 from __future__ import annotations
 
 import math
+import statistics
 
 from config import SCHEMA_VERSION, digest
-from evidence import (active_after, boolean, fields, net_pause, rank_list,
-                      seconds, string, uint, workload_evidence)
+from evidence import (active_after, boolean, fields, formal_window, net_pause,
+                      rank_list, seconds, string, uint, workload_evidence)
 from simulate import measured_intervals
 
 STATUSES = {"ok", "oom", "aborted", "failed", "incomplete", "blocked", "unsupported", "estimated_infeasible"}
+
+
+def validate_progress(m, spec):
+    """Verify terminal progress and reproduce each reported mean from executed commits."""
+    recs = m["recoveries"]
+    bounds = [0, *(r["iteration"] for r in recs)]
+    if m["status"] == "ok":
+        bounds.append(spec["train_iters"])
+    end = bounds[-1]
+    steps = m.get("steps")
+    if (not uint(m.get("progress_highwater")) or m["progress_highwater"] != end
+            or not isinstance(steps, list) or len(steps) != end):
+        raise ValueError("committed progress must reach the verified terminal iteration")
+    for i, (lo, hi) in enumerate(zip(bounds, bounds[1:])):
+        ordinary = []
+        for n, step in enumerate(steps[lo:hi], lo + 1):
+            fields(step, {"iteration": uint, "commit_interval_s": lambda t: seconds(t) and t > 0})
+            if step["iteration"] != n or "compute_s" not in step:
+                raise ValueError(f"missing or out-of-order step evidence at iteration {n}")
+            crossed = i > 0 and n == lo + 1 and (m["method"] == "resihp" or not recs[i-1].get("no_active_target"))
+            t = step["compute_s"]
+            if crossed:
+                if t is not None:
+                    raise ValueError(f"transition counted as an ordinary step at iteration {n}")
+            elif not seconds(t) or not 0 < t <= step["commit_interval_s"]:
+                raise ValueError(f"invalid ordinary step time at iteration {n}")
+            else:
+                ordinary.append(step)
+        if m["mode"] == "formal":
+            window = formal_window(ordinary, spec["contract"]["steady_window"])
+        else:
+            window = ordinary[5:10] if len(ordinary) >= 10 else ordinary
+        stage = m["stages"][i]
+        ids = stage.get("window_iterations")
+        if (not window or not uint(stage.get("valid_steps")) or stage["valid_steps"] != len(ordinary)
+                or not rank_list(ids) or ids != [s["iteration"] for s in window]
+                or not math.isclose(stage["t_s"], statistics.mean(s["compute_s"] for s in window), rel_tol=1e-9)):
+            raise ValueError(f"steady window or mean contradicts observed steps in stage {i}")
 
 
 def validate_import(m: dict, spec: dict, reference_evidence: dict | None = None) -> None:
@@ -30,7 +69,7 @@ def validate_import(m: dict, spec: dict, reference_evidence: dict | None = None)
     if "config_id" in m:
         fields(m, dict(config_id=string))
     expected, actual = spec["contract"], m.get("contract", {})
-    differences = [k for k in (set(expected) | set(actual)) - {"recompute"} if expected.get(k) != actual.get(k)]
+    differences = expected.keys() ^ actual.keys() | {k for k in expected.keys() & actual.keys() if expected[k] != actual[k]}
     if differences:
         raise ValueError("incompatible workload fields: " + ", ".join(sorted(differences)))
     for k in ("world_size", "model_name", "case_id", "repeat_id", "mode"):
@@ -52,6 +91,8 @@ def validate_import(m: dict, spec: dict, reference_evidence: dict | None = None)
     recs, stages, trace = m.get("recoveries"), m.get("stages"), spec["faults"]
     if not all(isinstance(ls, list) and all(isinstance(r, dict) for r in ls) for ls in (recs, stages)):
         raise ValueError("stages and recoveries must be lists of observed records")
+    if m["status"] == "blocked" and (recs or stages or m.get("steps") != [] or m.get("progress_highwater") != 0):
+        raise ValueError("blocked launch cannot contain training observations")
     if len(recs) > len(trace) or (m["status"] == "ok" and len(recs) != len(trace)):
         raise ValueError("recovery count differs from trace")
     if not uint(m.get("checkpoint_interval")) or not m["checkpoint_interval"]:
@@ -72,6 +113,14 @@ def validate_import(m: dict, spec: dict, reference_evidence: dict | None = None)
             or set(r["failed_ranks"]) != set(f["kill_ranks"])
         ):
             raise ValueError(f"observed physical fault differs from scheduled event {i}")
+        for name in ("detection_s", "decision_s", "comm_rebuild_s", "state_transfer_s", "restart_init_s",
+                     "wall_s", "net_s", "rollback_s", "rollback_loss_s"):
+            if r.get(name) is not None and not seconds(r[name]):
+                raise ValueError(f"invalid timing {name} at event {i}")
+        if r.get("rollback_loss_s") is not None and r["rollback_loss_s"] != r.get("rollback_s"):
+            raise ValueError(f"inconsistent replay duration at event {i}")
+        if "phases_disjoint" in r and not boolean(r["phases_disjoint"]):
+            raise ValueError(f"invalid phase declaration at event {i}")
         killed = set(f["kill_ranks"])
         aborted, noop = r.get("aborted", False), r.get("no_active_target", False)
         if (
@@ -97,7 +146,21 @@ def validate_import(m: dict, spec: dict, reference_evidence: dict | None = None)
     needed = len(recs) + int(not aborted)
     if len(stages) > needed or (usable and len(stages) != needed):
         raise ValueError("stage count differs from observed trace")
-    for s in stages:
+    alive = set(range(m["world_size"]))
+    for i, s in enumerate(stages):
+        if i:
+            alive.difference_update(trace[i-1]["kill_ranks"])
+        if usable:
+            counts = dict(initial_gpus=m["world_size"], alive_gpus=len(alive),
+                          active_gpus=len(recs[i-1]["active_ranks"]) if i else m["world_size"], gbs=actual["gbs"])
+            if any(not uint(s.get(k)) or s[k] != n for k, n in counts.items()):
+                raise ValueError(f"resource or batch count contradicts measured stage {i}")
+            if s.get("gbs_consistent") is not True:
+                raise ValueError(f"GBS evidence contradicts usable stage {i}")
+            for key, denominator in (("gpu_retention_ratio", len(alive)), ("active_fraction_of_initial", m["world_size"])):
+                ratio = counts["active_gpus"] / denominator
+                if not seconds(s.get(key)) or not math.isclose(s[key], ratio):
+                    raise ValueError(f"{key} contradicts measured stage {i}")
         t = s.get("t_s")
         if (usable or t is not None) and (not seconds(t) or not t):
             raise ValueError("invalid measured step time")
@@ -107,6 +170,7 @@ def validate_import(m: dict, spec: dict, reference_evidence: dict | None = None)
         if rate is not None and (not seconds(rate) or rate > actual["seq_length"]):
             raise ValueError("invalid loss-mask count")
     if usable:
+        validate_progress(m, spec)
         for i, r in enumerate(recs[: needed - 1]):
             derived = net_pause(r["wall_s"], r["recovery_credit_steps"], stages[i + 1]["t_s"])
             if "net_s" in r and (not seconds(r["net_s"]) or not math.isclose(r["net_s"], derived, abs_tol=1e-9)):

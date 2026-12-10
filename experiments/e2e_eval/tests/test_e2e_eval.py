@@ -78,7 +78,7 @@ def test_matrix_and_production_layout(world, tmp_path, production_schema):
         args = train_argv(spec, Path(filename).parent, Path(spec["output_dir"]))
         assert args[args.index("--kv-channels") + 1] == "128"
         assert "--save" not in args if spec["method"] == "soft" else "--nonuniform-parallel-layout" not in args
-        assert bool("--recompute-granularity" in args) == (spec["model_name"] == "32b")
+        assert bool("--recompute-granularity" in args) == (spec["model_name"] != "8b")
         if spec["case_id"] == "no_fault":
             assert not Path(filename).with_name("faults.json").exists()
 
@@ -87,7 +87,7 @@ def test_trace_is_shared_across_methods(tmp_path):
     m = read_json(generate(tmp_path / "x", models=("32b",), cases=("continuous4",), repeats=1, world=64))
     specs = [read_json(p) for p in m["runs"]]
     assert specs[0]["faults"] == specs[1]["faults"]
-    assert [e["iteration"] for e in specs[0]["faults"]] == [30, 50, 70, 90]
+    assert [e["iteration"] for e in specs[0]["faults"]] == [6, 14, 22, 30]
     assert len({e["kill_ranks"][0] // 32 for e in specs[0]["faults"]}) == 2
 
 
@@ -166,7 +166,7 @@ def test_observation_preserves_return_and_exception():
 def measured(case="single_gpu", method="soft"):
     faults = 4 if case == "continuous4" else 1
     return dict(
-        schema_version=2,
+        schema_version=3,
         method=method,
         model_name="14b",
         world_size=128,
@@ -197,8 +197,9 @@ def test_simulation_floor_and_no_double_counted_catchup():
 def test_save_cost_accounted_once_and_rollback():
     m = measured(method="ckpt_restart")
     m["recoveries"][0].update(wall_s=10, net_s=10, recovery_credit_steps=0, rollback_s=6)
-    assert simulate(m, 31, True)["samples_per_s"] == 5 * 128 / 31
-    assert simulate(m, 31, False)["samples_per_s"] == 7 * 128 / 31
+    m["checkpoint_interval"] = 4
+    assert simulate(m, 40, True)["samples_per_s"] == 3 * 128 / 40
+    assert simulate(m, 40, False)["samples_per_s"] == 5 * 128 / 40
 
 
 def test_overlap_short_window_missing_and_abort():
@@ -230,6 +231,31 @@ def test_repeat_statistics():
     assert all(r["n"] == (1 if r["mode"] == "formal" else 0) for r in mixed)
 
 
+def external_commits(m, end):
+    m["progress_highwater"] = end
+    m["steps"] = []
+    lo, alive, active = 0, m["world_size"], m["world_size"]
+    for i, stage in enumerate(m["stages"]):
+        previous = m["recoveries"][i-1] if i else {}
+        if previous:
+            alive -= len(previous["failed_ranks"])
+            active = len(previous["active_ranks"])
+        hi = m["recoveries"][i]["iteration"] if i < len(m["recoveries"]) else end
+        ordinary = []
+        for n in range(lo + 1, hi + 1):
+            transition = previous and n == lo + 1 and (m["method"] == "resihp" or not previous.get("no_active_target"))
+            m["steps"].append(dict(iteration=n, compute_s=None if transition else stage["t_s"],
+                                   commit_interval_s=stage["t_s"] + (10 if transition else 0)))
+            if not transition:
+                ordinary.append(n)
+        sample = ordinary[2:][-5:] if m["mode"] == "formal" else ordinary[5:10] if len(ordinary) >= 10 else ordinary
+        stage.update(initial_gpus=m["world_size"], alive_gpus=alive, active_gpus=active,
+                     gbs=m["contract"]["gbs"], gbs_consistent=True,
+                     gpu_retention_ratio=active/alive, active_fraction_of_initial=active/m["world_size"],
+                     valid_steps=len(ordinary), window_iterations=sample)
+        lo = hi
+
+
 def external_record(method="chameleon", status="ok"):
     m = measured(method=method)
     m.update(
@@ -243,12 +269,14 @@ def external_record(method="chameleon", status="ok"):
     )
     if method == "chameleon":
         m["applicable_intervals_s"] = [600]
-    f = dict(event_id=0, iteration=30, kill_ranks=[13])
-    m["recoveries"][0].update(iteration=30, failed_ranks=[13], active_ranks=[r for r in range(128) if r != 13])
+    f = dict(event_id=0, iteration=6, kill_ranks=[13])
+    m["recoveries"][0].update(iteration=6, failed_ranks=[13], active_ranks=[r for r in range(128) if r != 13])
+    m["contract"]["steady_window"] = dict(skip=2, take_last=5, minimum=3)
+    external_commits(m, 12)
     if status == "oom":
         m.update(recoveries=[], stages=[], error_evidence=dict(device=0, stage="setup", log="oom.log"))
     spec = {k: m[k] for k in ("mode", "model_name", "world_size", "repeat_id", "case_id", "contract")}
-    return m, dict(spec, faults=[f])
+    return m, dict(spec, faults=[f], train_iters=12)
 
 
 def test_external_parallel_is_not_a_comparison_requirement():
@@ -278,7 +306,7 @@ def write_generation(spec, attempt, ranks, start, stop, *, final):
             "\n".join(
                 json.dumps(e)
                 for e in [
-                    dict(event="recovery_decision_timing", iteration=when, decide_ms=100),
+                    dict(event="recovery_decision_timing", iteration=when, decide_ms=100, world_rebuild_ms=500),
                     dict(
                         event="recovery_decision",
                         failed_ranks=killed,
@@ -324,6 +352,10 @@ def write_generation(spec, attempt, ranks, start, stop, *, final):
                 iteration=i,
                 consumed_samples=i * gbs,
                 duration_s=2 if not attempt else 3,
+                commit_interval_s=(2 if not attempt else 3) + (
+                    (6 if attempt else 4) if not soft and i > start + 1 and (i-1) % spec["checkpoint_interval"] == 0
+                    else 10 if recovery else 0
+                ),
                 skipped=False,
                 recovery=recovery,
                 peak_allocated_bytes=123,
@@ -331,13 +363,15 @@ def write_generation(spec, attempt, ranks, start, stop, *, final):
             )
             if recovery:
                 add("recovery_commit", now, iteration=i, valid=True)
-            if not soft and i % 20 == 0:
+            if not soft and i % spec["checkpoint_interval"] == 0:
                 add("checkpoint_end", now, iteration=i, duration_s=6 if attempt else 4)
             if i == when:
                 add("fault_start", now, iteration=i, event_id=fault["event_id"])
                 if physical in killed:
                     add("victim_exit", now, event_id=fault["event_id"], physical_rank=physical)
                     break
+                if soft:
+                    add("training_groups_end", now, iteration=i, duration_s=0.75)
         if final and not (soft and physical in killed):
             add("process_complete", stop * 3)
         (directory / "events" / f"rank-{rank}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -353,22 +387,23 @@ def make_run(tmp_path, method="soft"):
     ranks = list(range(spec["world_size"]))
     history = []
     if method == "soft":
-        write_generation(spec, 0, ranks, 0, 41, final=True)
+        write_generation(spec, 0, ranks, 0, 12, final=True)
     else:
         survivors = surviving_ranks(spec, ranks, [13])
-        write_generation(spec, 0, ranks, 0, 30, final=False)
-        write_generation(spec, 1, survivors, 20, 41, final=True)
+        write_generation(spec, 0, ranks, 0, 6, final=False)
+        write_generation(spec, 1, survivors, 4, 12, final=True)
         history = [
             dict(
                 event_id=0,
-                iteration=30,
-                checkpoint_iteration=20,
-                loaded_iteration=20,
+                iteration=6,
+                checkpoint_iteration=4,
+                loaded_iteration=4,
                 restart_attempt=1,
                 active_ranks=survivors,
                 failed_ranks=[13],
                 recovery_wall_s=8,
                 timing_source="synthetic",
+                launch_to_ready_s=7,
             )
         ]
     write_json(run / "execution.json", dict(attempt=len(history), exit_code=0, history=history, exhausted=False))
@@ -403,6 +438,7 @@ def test_supervisor_restart_uses_actual_checkpoint_and_maps_nodes(tmp_path, monk
     spec = read_json(spec_path)
     run = Path(spec["output_dir"])
     commands = []
+    monkeypatch.setattr(launcher.preflight, "inspect_all", lambda *args: [])
     monkeypatch.setattr(launcher, "source_identity", lambda: {"commit": "fixture", "dirty": False})
     monkeypatch.setattr(Path, "is_relative_to", lambda *_args: True)
     monkeypatch.setattr(launcher.subprocess, "check_output", lambda *_a, **_k: "\n".join(f"node{i}" for i in range(8)))
@@ -414,17 +450,18 @@ def test_supervisor_restart_uses_actual_checkpoint_and_maps_nodes(tmp_path, monk
             directory = Path(attempt["directory"])
             self.returncode = 1 if attempt["attempt"] == 0 else 0
             if attempt["attempt"] == 0:
-                write_generation(spec, 0, attempt["physical_ranks"], 0, 30, final=False)
+                write_generation(spec, 0, attempt["physical_ranks"], 0, 6, final=False)
                 (run / "checkpoints").mkdir()
-                (run / "checkpoints/latest_checkpointed_iteration.txt").write_text("20")
+                (run / "checkpoints/latest_checkpointed_iteration.txt").write_text("4")
                 write_json(directory / "fault_request.json", spec["faults"][0])
                 write_json(directory / "ready.json", {"iteration": 0})
             else:
-                write_generation(spec, 1, attempt["physical_ranks"], 20, 41, final=True)
+                write_generation(spec, 1, attempt["physical_ranks"], 4, 12, final=True)
                 assert attempt["physical_ranks"] == list(range(16, 48))
                 assert attempt["nodes"] == ["node2", "node3", "node4", "node5"]
+                assert attempt["port"] == 29501
                 assert attempt["next_event"] == 1
-                write_json(directory / "ready.json", {"iteration": 20})
+                write_json(directory / "ready.json", {"iteration": 4})
 
         def poll(self):
             return self.returncode
@@ -436,7 +473,7 @@ def test_supervisor_restart_uses_actual_checkpoint_and_maps_nodes(tmp_path, monk
     result = launcher.run_spec(spec_path, "testjob", "nodes")
     assert result["status"] == "ok" and len(commands) == 2
     history = read_json(run / "execution.json")["history"]
-    assert history[0]["checkpoint_iteration"] == history[0]["loaded_iteration"] == 20
+    assert history[0]["checkpoint_iteration"] == history[0]["loaded_iteration"] == 4
     assert history[0]["recovery_wall_s"] >= 0
     assert history[0]["restart_attempt"] == 1
 
@@ -557,25 +594,36 @@ def test_report_measured_pipeline_with_plots(tmp_path):
 
     run = make_run(tmp_path)
     measurement = parse_run(run)
-    rows, summary = sweep([measurement])
+    base = dict(measurement, case_id="no_fault", recoveries=[], stages=measurement["stages"][:1])
+    plain = dict(base, method="ckpt_restart", stages=[dict(base["stages"][0], save_s=4)])
+    rows, summary = sweep([measurement, base, plain])
     output = tmp_path / "report"
     # Retain one interval here; the separate matrix tests cover all intervals.
     rows = [r for r in rows if r["interval_s"] == 1800]
     summary = [s for s in summary if s["interval_s"] == 1800]
-    report(output, rows, summary, plots=True, measurements=[measurement])
+    report(output, rows, summary, plots=True, measurements=[measurement, base, plain])
     assert (output / "simulation/stages.csv").is_file()
     assert "2047" in (output / "simulation/stages.csv").read_text()
     assert next((output / "figures").glob("*.pdf")).read_bytes().startswith(b"%PDF")
     assert next((output / "figures").glob("*.png")).read_bytes().startswith(b"\x89PNG")
     assert rows[0]["effective_tokens_per_s"] == pytest.approx(rows[0]["samples_per_s"] * 2047)
+    for pattern in ("*ettr.png", "*throughput_retention.png", "*no_fault_overhead_pct.png", "breakdown-*.png", "gpu-hours-*.png"):
+        assert next((output / "figures").glob(pattern)).stat().st_size > 0
+    assert "n_decision_s" in (output / "simulation/recovery_breakdown_summary.csv").read_text()
+    assert "allocated_gpu_hours" in (output / "simulation/timeline.csv").read_text()
 
 
 def test_checkpoint_replay_evidence(tmp_path):
     run = make_run(tmp_path, "ckpt_restart")
     m = parse_run(run)
     assert m["status"] == "ok", m["issues"]
-    assert m["recoveries"][0]["rollback_steps"] == 10 and m["recoveries"][0]["rollback_s"] == 30
+    assert m["recoveries"][0]["rollback_steps"] == 2 and m["recoveries"][0]["rollback_s"] == 6
+    assert m["recoveries"][0]["state_transfer_s"] == 4 and m["recoveries"][0]["restart_init_s"] == 3
+    assert m["recoveries"][0]["document_rollback_estimate_s"] == 10*m["stages"][0]["t_s"]
     assert m["stages"][1]["t_s"] == 3 and m["stages"][1]["save_s"] == 6
+    after_save = next(s for s in m["steps"] if s["attempt"] == 1 and s["iteration"] == 9)
+    assert (after_save["compute_s"], after_save["commit_interval_s"]) == (3, 9)
+    assert after_save["effective_tokens_per_s"] == pytest.approx(128 * 2047 / 9)
     assert simulate(m, 100, True)["samples_per_s"] == (int((100 - 8 - 30) // 3.3) * 128) / 100
 
 
@@ -611,6 +659,7 @@ def test_controller_timeout_only_terminates_owned_group(monkeypatch, tmp_path):
         generate(tmp_path / "timeout", models=("8b",), methods=("soft",), cases=("no_fault",), repeats=1, world=64)
     )
     monkeypatch.setattr(Path, "is_relative_to", lambda *a: True)
+    monkeypatch.setattr(launcher.preflight, "inspect_all", lambda *args: [])
     monkeypatch.setattr(launcher, "source_identity", lambda: {})
     monkeypatch.setattr(launcher.subprocess, "check_output", lambda *a, **k: "\n".join(f"n{i}" for i in range(8)))
     marks = iter([1, 5])
@@ -643,6 +692,7 @@ def test_controller_propagates_failed_exit(monkeypatch, tmp_path):
         generate(tmp_path / "failed", models=("8b",), methods=("soft",), cases=("no_fault",), repeats=1, world=64)
     )
     monkeypatch.setattr(Path, "is_relative_to", lambda *a: True)
+    monkeypatch.setattr(launcher.preflight, "inspect_all", lambda *args: [])
     monkeypatch.setattr(launcher, "source_identity", lambda: {})
     monkeypatch.setattr(launcher.subprocess, "check_output", lambda *a, **k: "\n".join(f"n{i}" for i in range(8)))
     monkeypatch.setattr(launcher.subprocess, "Popen", lambda *a, **k: SimpleNamespace(poll=lambda: 23, returncode=23))
@@ -678,6 +728,9 @@ def training_log(iteration):
     return iteration
 def _maybe_setup_nonuniform_parallel_prototype_fault_injection(event):
     return event
+def launch_async_segments(*args): pass
+def reconfigure_nonuniform_parallel_process_groups(*args, **kwargs): return "rebuilt"
+def get_or_create_nonuniform_parallel_group(*args, **kwargs): return "group"
 def _run_nonuniform_parallel_prototype_elastic_recovery():
     pass
 def train():
@@ -694,7 +747,7 @@ def train():
     ref, plain = setup()
     trace = []
     recorder = SimpleNamespace(rank=0, runtime_identity={}, emit=lambda name, **kw: trace.append((name, kw)))
-    spec = dict(method="soft", gbs=1, faults=[], output_dir=str(tmp_path))
+    spec = dict(method="soft", gbs=1, faults=[], contract={"recompute":None}, output_dir=str(tmp_path))
     attempt = dict(physical_ranks=[0], next_event=0, attempt=0, directory=str(tmp_path / "attempts/0"))
     entrypoint.install_hooks(wrapped, spec, attempt, recorder)
     for i in range(2):
@@ -703,6 +756,25 @@ def train():
         assert wrapped["training_log"](i + 1) == plain["training_log"](i + 1)
         assert torch.equal(w, ref)
     assert [e["consumed_samples"] for name, e in trace if name == "commit"] == [1, 2]
+    # The native path launches donor and local waves on the same handle, awaiting each.
+    fault = SimpleNamespace(iteration=6, kill_ranks=[13])
+    spec["faults"].append(dict(iteration=6, event_id=0))
+    wrapped["_maybe_setup_nonuniform_parallel_prototype_fault_injection"](fault)
+    assert wrapped["get_or_create_nonuniform_parallel_group"]() == "group"
+    assert wrapped["reconfigure_nonuniform_parallel_process_groups"](force_recreate=True) == "rebuilt"
+    assert wrapped["get_or_create_nonuniform_parallel_group"]() == "group"
+    assert [(e["iteration"], e["duration_s"] >= 0) for k, e in trace if k == "training_groups_end"] == [(6, True)]
+
+    class Handle:
+        def wait(self):
+            return "landed"
+
+    handle = Handle()
+    for _ in range(2):
+        wrapped["launch_async_segments"](handle)
+        assert handle.wait() == "landed"
+    assert handle.wait() == "landed"
+    assert [e["iteration"] for name, e in trace if name == "transfer_end"] == [6, 6]
 
 
 def edit_jsonl(path, change):
@@ -719,12 +791,15 @@ def test_zero_exit_without_training_is_not_success(tmp_path, monkeypatch):
         )
     )["runs"][0]
     monkeypatch.setattr(Path, "is_relative_to", lambda *args: True)
+    monkeypatch.setattr(launcher.preflight, "inspect_all", lambda *args: [])
     monkeypatch.setattr(launcher, "source_identity", lambda: {})
     monkeypatch.setattr(launcher.subprocess, "check_output", lambda *a, **kw: " ".join(f"n{i}" for i in range(8)))
     monkeypatch.setattr(launcher.subprocess, "Popen", lambda *a, **kw: SimpleNamespace(poll=lambda: 0, returncode=0))
     result = run_spec(Path(p), "1", "nodes")
     assert result["status"] == "incomplete"
     assert any("final commit" in msg for msg in result["issues"])
+    m = read_json(Path(result["run_dir"]) / "measurements/measurements.json")
+    assert m["recoveries"] == m["stages"] == []
 
 
 @pytest.mark.parametrize("damage", ["missing_final", "missing_fault", "wrong_samples"])
@@ -737,7 +812,7 @@ def test_zero_exit_requires_terminal_workers_and_fault_trace(tmp_path, damage):
             return [e for e in rows if e["event"] != "victim_exit"]
         if damage == "missing_final":
             return [e for e in rows if e["event"] != "process_complete"]
-        next(e for e in rows if e["event"] == "commit" and e["iteration"] == 41)["consumed_samples"] -= 1
+        next(e for e in rows if e["event"] == "commit" and e["iteration"] == 12)["consumed_samples"] -= 1
         return rows
 
     if damage == "missing_fault":
@@ -752,7 +827,7 @@ def test_replay_must_prove_its_own_batch(tmp_path, damage):
     path = run / "attempts/1/events/rank-0.jsonl"
 
     def change(rows):
-        batch = next(e["samples"] for e in rows if e["event"] == "commit" and e["iteration"] == 21)
+        batch = next(e["samples"] for e in rows if e["event"] == "commit" and e["iteration"] == 5)
         if damage == "missing":
             batch.clear()
         elif damage == "duplicate":
@@ -767,9 +842,9 @@ def test_replay_must_prove_its_own_batch(tmp_path, damage):
 
     edit_jsonl(path, change)
     m = parse_run(run)
-    assert m["status"] == "incomplete" and any("attempt 1, step 21" in msg for msg in m["issues"])
+    assert m["status"] == "incomplete" and any("attempt 1, step 5" in msg for msg in m["issues"])
     assert m["recoveries"][0]["rollback_s"] is None
-    assert m["progress_highwater"] == 30
+    assert m["progress_highwater"] == 6
 
 
 @pytest.mark.parametrize(
@@ -786,18 +861,20 @@ def test_external_fault_must_match_actual_trace(field, value):
 def test_external_abort_and_noop_verify_physical_state():
     m, spec = external_record()
     m["case_id"] = spec["case_id"] = "continuous4"
-    second = dict(event_id=1, iteration=50, kill_ranks=[29])
+    second = dict(event_id=1, iteration=14, kill_ranks=[29])
     spec["faults"] += [
         second,
-        dict(event_id=2, iteration=70, kill_ranks=[42]),
-        dict(event_id=3, iteration=90, kill_ranks=[70]),
+        dict(event_id=2, iteration=22, kill_ranks=[42]),
+        dict(event_id=3, iteration=30, kill_ranks=[70]),
     ]
+    for stage in m["stages"]:
+        stage["effective_tokens_per_sample"] = 100
     m["recoveries"][0]["active_ranks"] = [0, 1]
     m["recoveries"].extend(
         [
             dict(
                 event_id=1,
-                iteration=50,
+                iteration=14,
                 failed_ranks=[29],
                 active_ranks=[0, 1],
                 no_active_target=True,
@@ -805,18 +882,28 @@ def test_external_abort_and_noop_verify_physical_state():
                 wall_s=0,
                 rollback_s=0,
             ),
-            dict(event_id=2, iteration=70, failed_ranks=[42], active_ranks=[], aborted=True),
+            dict(event_id=2, iteration=22, failed_ranks=[42], active_ranks=[], aborted=True),
         ]
     )
     # The third physical fault must strike an active worker for this abort.
     m["recoveries"][0]["active_ranks"].append(42)
     m["recoveries"][1]["active_ranks"].append(42)
-    m["stages"].append(m["stages"][-1])
+    m["stages"].append(m["stages"][-1].copy())
     m["status"] = "aborted"
+    external_commits(m, 22)
     validate_import(m, spec, m["evidence_identity"])
+    with pytest.raises(ValueError, match="terminal iteration"):
+        validate_import(dict(m, progress_highwater=36), spec, m["evidence_identity"])
     result = simulate(m, 600)
     assert result["status"] == "aborted" and result["window_s"] == 3000
-    assert result["timeline"][-2]["event"] == "abort"
+    from report import points
+
+    projected = list(points(result))
+    abort, end = projected[-2:]
+    assert abort["event"] == "abort" and abort["allocated_gpu_hours"] == 3 * 600 * 128 / 3600
+    assert end["active_gpu_hours"] == abort["active_gpu_hours"]
+    assert end["allocated_gpu_hours"] > abort["allocated_gpu_hours"]
+    assert end["samples"] == abort["samples"] and end["effective_tokens"] == abort["effective_tokens"]
     m["recoveries"][1]["active_ranks"] = [0, 29, 42]
     with pytest.raises(ValueError):
         validate_import(m, spec, m["evidence_identity"])
@@ -898,6 +985,12 @@ def test_cli_import_repeat_idempotence_and_conflict(tmp_path):
     summary = read_json(run.parent / "simulation/results.json")["summary"]
     assert all(r["n"] == 1 for r in summary if r["method"] == "resihp")
     assert len(list((run.parent / "imports").glob("*.json"))) == 1
+    cached = next((run.parent / "imports").glob("*.json"))
+    changed = read_json(cached)
+    changed["progress_highwater"] -= 1
+    write_json(cached, changed)
+    with pytest.raises(ValueError, match="terminal iteration"):
+        main(["simulate", "--manifest", str(manifest)])
 
 
 @pytest.mark.parametrize("method", ["soft", "ckpt_restart"])
@@ -925,20 +1018,20 @@ def test_checkpoint_abort_uses_exhausted_physical_replicas(tmp_path):
     active, history = list(range(64)), []
     for n, f in enumerate(spec["faults"][:2]):
         assert active
-        write_generation(spec, n, active, 20 * n, f["iteration"], final=False)
+        write_generation(spec, n, active, 4 * n, f["iteration"], final=False)
         active = surviving_ranks(spec, active, f["kill_ranks"])
         history.append(
             dict(
                 event_id=n,
                 iteration=f["iteration"],
                 failed_ranks=f["kill_ranks"],
-                checkpoint_iteration=20 * (n + 1),
+                checkpoint_iteration=f["iteration"] - 2,
                 restart_attempt=n + 1,
                 active_ranks=active,
                 timing_source="fixture",
             )
         )
-    history[0].update(loaded_iteration=20, recovery_wall_s=8)
+    history[0].update(loaded_iteration=4, recovery_wall_s=8)
     assert active == []
     write_json(run / "execution.json", dict(attempt=1, history=history, exit_code=1, exhausted=True))
     m = parse_run(run)
@@ -1006,7 +1099,7 @@ def train_step(forward_step_func, iteration):
 def training_log(iteration):
     clock[0]+=3
 def checkpoint_and_decide_exit(): pass
-def save_checkpoint_and_time(iteration): pass
+def save_checkpoint_and_time(iteration): clock[0]+=3
 def setup_model_and_optimizer(): pass
 def load_checkpoint(): pass
 """,
@@ -1014,11 +1107,224 @@ def load_checkpoint(): pass
     )
     events = []
     recorder = SimpleNamespace(rank=0, emit=lambda kind, **kw: events.append((kind, kw)))
-    spec = dict(method="ckpt_restart", gbs=1, faults=[])
+    spec = dict(method="ckpt_restart", gbs=1, faults=[], contract={"recompute":None})
     attempt = dict(physical_ranks=[16], next_event=1, attempt=1, directory=str(tmp_path))
     entrypoint.install_hooks(ns, spec, attempt, recorder)
     for i in (20, 21):
         ns["train_step"](None, i)
         effective.consumed_train_samples += 1
         ns["training_log"](i + 1)
+        ns["save_checkpoint_and_time"](i + 1)
     assert [r["duration_s"] for k, r in events if k == "commit"] == [5, 5]
+    assert [r["commit_interval_s"] for k, r in events if k == "commit"] == [5, 8]
+
+
+def test_compact_matrix_and_recompute(tmp_path):
+    for mode, single, continuous, plain, interval in (
+        ("formal", [6], [6, 14, 22, 30], 8, 4),
+        ("smoke", [3], [3, 7, 11, 15], 20, 2),
+    ):
+        manifest = read_json(generate(tmp_path / mode, world=64, mode=mode, repeats=1))
+        total = 0
+        for file in manifest["runs"]:
+            spec = read_json(file)
+            times = [r["iteration"] for r in spec["faults"]]
+            assert times == (
+                [] if spec["case_id"] == "no_fault" else continuous if spec["case_id"] == "continuous4" else single
+            )
+            assert spec["train_iters"] == (times[-1] + (6 if mode == "formal" else 11) if times else plain)
+            total += spec["train_iters"] if spec["method"] == "soft" else 0
+            assert spec["checkpoint_interval"] == interval
+            argv = train_argv(spec, Path(file).parent, Path(spec["output_dir"]))
+            if spec["model_name"] != "8b":
+                i = argv.index("--recompute-granularity")
+                assert argv[i : i + 6] == [
+                    "--recompute-granularity",
+                    "full",
+                    "--recompute-method",
+                    "uniform",
+                    "--recompute-num-layers",
+                    "1",
+                ]
+            assert "expandable_segments:True" not in str(spec["env"])
+        if mode == "formal":
+            assert total == 204
+
+
+@pytest.mark.parametrize(
+    "damage", ["busy", "all_zero", "missing", "duplicate", "failed", "missing_node", "bad_percent"]
+)
+def test_preflight_bare_hy_smi(tmp_path, monkeypatch, damage):
+    import preflight
+
+    snapshot = read_json(Path(__file__).resolve().parents[3] / "multi/check_nodes/matmul_peak.json")[
+        "hy_smi_at_measure"
+    ]
+    import re
+
+    idle = re.sub(r"[0-9.]+%", "0.0%", snapshot)
+    argv = preflight.command("42", "node[1-2]", 2, tmp_path / "preflight")
+
+    def srun(args, **kwargs):
+        assert args == argv and args[args.index("/opt/hyhal/bin/hy-smi") :] == ["/opt/hyhal/bin/hy-smi"]
+        for node in ("node1", "node2"):
+            if node == "node2" and damage == "missing_node":
+                continue
+            table = idle
+            if node == "node2":
+                if damage == "busy":
+                    table = snapshot
+                if damage == "missing":
+                    table = re.sub(r"(?m)^7 +.*$", "", table)
+                if damage == "duplicate":
+                    table = re.sub(r"(?m)^7 +", "6 ", table)
+                if damage == "bad_percent":
+                    table = table.replace("0.0%", "N/A", 1)
+            (tmp_path / "preflight" / (node + ".log")).write_text(table)
+        return SimpleNamespace(returncode=int(damage == "failed"), stderr="fixture")
+
+    monkeypatch.setattr(preflight.subprocess, "run", srun)
+    issues = preflight.inspect_all(tmp_path, ["node1", "node2"], argv)
+    assert bool(issues) == (damage != "all_zero")
+    assert read_json(tmp_path / "preflight/result.json")["status"] == ("blocked" if issues else "ok")
+    if damage == "busy":
+        assert "node2 HCU 3: VRAM%=0% HCU%=63.8%" in issues
+        assert "node2 HCU 5: VRAM%=37% HCU%=0%" in issues
+
+
+def test_blocked_probe_never_launches_training(tmp_path, monkeypatch):
+    import launcher
+
+    file = Path(read_json(generate(tmp_path / "blocked", world=64, repeats=1, cases=("continuous4",)))["runs"][0])
+    monkeypatch.setattr(Path, "is_relative_to", lambda *a: True)
+    monkeypatch.setattr(launcher.subprocess, "check_output", lambda *a, **kw: " ".join(f"n{i}" for i in range(8)))
+
+    def busy(run, *args):
+        write_json(run / "preflight/result.json", dict(status="blocked", issues=["n1 HCU 5: VRAM%=37% HCU%=0%"]))
+        return ["busy"]
+
+    monkeypatch.setattr(launcher.preflight, "inspect_all", busy)
+    monkeypatch.setattr(launcher, "_run_attempts", lambda *a: pytest.fail("started training on occupied device"))
+    assert launcher.run_spec(file, "42", "nodes")["status"] == "blocked"
+    m = parse_run(Path(read_json(file)["output_dir"]))
+    assert m["issues"] == ["n1 HCU 5: VRAM%=37% HCU%=0%"]
+    assert not (Path(read_json(file)["output_dir"]) / "execution.json").exists()
+    assert m["progress_highwater"] == 0 and m["stages"] == m["recoveries"] == m["steps"] == []
+
+
+def test_compact_witnesses_metrics_and_loss(tmp_path):
+    run = make_run(tmp_path)
+    log = run / "attempts/0/ranks/rank-0.log"
+    with log.open("a") as out:
+        out.write("\niteration 6/ 12 | elapsed time per iteration (ms): 2000 | lm loss: 2.75E+00 |\n")
+    m = parse_run(run)
+    assert m["status"] == "ok", m["issues"]
+    assert [s["window_iterations"] for s in m["stages"]] == [[3, 4, 5, 6], [10, 11, 12]]
+    assert m["stages"][1]["alive_gpus"] == 127 and m["stages"][1]["gbs_consistent"]
+    assert len(m["evidence_identity"]["sample_anchors"]) == 8
+    assert m["steps"][5]["loss"] == 2.75 and m["steps"][6]["loss"] is None
+    assert m["steps"][-1]["effective_tokens_per_s_alive_gpu"] == pytest.approx(128 * 2047 / 2 / 127)
+    r = m["recoveries"][0]
+    assert r["comm_rebuild_s"] == 1.25
+    assert r["detection_s"] is None and r["decision_s"] == 0.1 and r["recovery_peak_bytes"] == 123456
+    edit_jsonl(run / "attempts/0/events/rank-0.jsonl",
+               lambda rows: [e for e in rows if e["event"] != "training_groups_end"])
+    partial = parse_run(run)
+    assert partial["status"] == "incomplete" and partial["recoveries"][0]["comm_rebuild_s"] is None
+
+
+def test_matched_efficiency_and_allocated_hours():
+    from report import points
+
+    m = measured(method="ckpt_restart")
+    m["checkpoint_interval"] = 4
+    m["evidence_identity"] = external_record()[0]["evidence_identity"]
+    ref = dict(m, case_id="no_fault", recoveries=[], stages=[dict(t_s=2.0, save_s=20.0)])
+    m["recoveries"][0].update(
+        wall_s=8, rollback_s=6, recovery_credit_steps=0, failed_ranks=[13], active_ranks=list(range(13))
+    )
+    m["stages"][1].update(t_s=3.0, save_s=6.0)
+    rows, _ = sweep([m, ref])
+    plain, row = [
+        next(
+            r
+            for r in rows
+            if r["case_id"] == case and r["interval_s"] == 1800 and r["accounting"] == "with_checkpoint_saves"
+        )
+        for case in ("no_fault", "single_gpu")
+    ]
+    assert plain["no_fault_overhead_pct"] == 50
+    assert row["segments"][0]["projected_rollback_s"] == 30
+    assert row["ettr"] == row["samples_per_s"] * 2 / 128
+    assert row["throughput_retention"] == pytest.approx(3 / 3.3)
+    end = list(points(row))[-1]
+    assert (end["allocated_gpu_hours"], end["alive_gpu_hours"], end["active_gpu_hours"]) == (64, 63.5, 6.5)
+    assert sweep([m])[0][0]["ettr"] is None
+
+
+def test_recovery_breakdown_does_not_double_charge_load_or_unknown_phases():
+    from report import breakdown
+
+    restart = dict(wall_s=8, net_s=8, state_transfer_s=3, restart_init_s=4, rollback_s=6, phases_disjoint=True)
+    costs = breakdown(restart)
+    assert costs["stackable"] and costs["unattributed_s"] == 1 and costs["net_overhead_s"] == 14
+    assert costs["detection_s"] is None
+    assert not breakdown(dict(restart, phases_disjoint=False))["stackable"]
+    assert not breakdown(dict(restart, restart_init_s=6))["stackable"]
+
+
+def test_paper_projection_charges_no_rollback_for_idle_target():
+    m = measured(method="ckpt_restart")
+    m["recoveries"][0].update(no_active_target=True, wall_s=0, rollback_s=0, recovery_credit_steps=0)
+    projected = simulate(m, 100)
+    assert projected["segments"][0]["projected_rollback_s"] == 0
+    assert projected["timeline"][0]["time_s"] == 3
+
+
+@pytest.mark.parametrize("invalid", [{"active_gpus": 128}, {"gbs_consistent": False}, {"gbs": 64},
+                                     {"gpu_retention_ratio": 2}, {"active_fraction_of_initial": False}])
+def test_import_rejects_contradictory_resource_or_batch_evidence(invalid):
+    measurement, spec = external_record()
+    measurement["stages"][1].update(invalid)
+    with pytest.raises(ValueError, match="stage"):
+        validate_import(measurement, spec, measurement["evidence_identity"])
+
+
+@pytest.mark.parametrize("field,value", [
+    ("progress_highwater", 1), ("valid_steps", 1), ("window_iterations", [999]),
+    ("window_iterations", [3, 4, 4, 6]), ("window_iterations", [2, 3, 4, 5]), ("t_s", 42),
+    ("steps", []),
+])
+def test_import_checks_committed_prefix_and_window(field, value):
+    m, spec = external_record()
+    target = m if field in ("progress_highwater", "steps") else m["stages"][0]
+    target[field] = value
+    with pytest.raises(ValueError):
+        validate_import(m, spec, m["evidence_identity"])
+
+
+def test_external_smoke_retains_short_observed_windows():
+    m, spec = external_record()
+    m["mode"] = spec["mode"] = "smoke"
+    m["contract"]["steady_window"] = None
+    spec["faults"][0]["iteration"] = m["recoveries"][0]["iteration"] = 3
+    spec["train_iters"] = 14
+    external_commits(m, 14)
+    validate_import(m, spec, m["evidence_identity"])
+    assert [s["window_iterations"] for s in m["stages"]] == [[1, 2, 3], [10, 11, 12, 13, 14]]
+
+
+@pytest.mark.parametrize("field", ["input_sha256", "effective_model", "sample_anchors", None])
+def test_independent_reference_requires_matching_observations(field):
+    m = measured()
+    evidence = external_record()[0]["evidence_identity"]
+    m["evidence_identity"] = dict(evidence, **{field: {"different": "value"}}) if field else None
+    ref = dict(m, case_id="no_fault", recoveries=[], stages=m["stages"][:1], evidence_identity=evidence)
+    plain = dict(ref, method="ckpt_restart", evidence_identity=m["evidence_identity"])
+    rows, summary = sweep([m, ref, plain])
+    for r in rows:
+        if r["case_id"] != "no_fault":
+            assert r["ettr"] is r["relative_to_nofault_1800s"] is r["throughput_retention"] is None
+        elif r["method"] == "soft":
+            assert r["no_fault_overhead_pct"] is None
+    assert all(s["n_ettr"] == 0 for s in summary if s["case_id"] != "no_fault")

@@ -10,6 +10,7 @@ import sys
 import time
 from pathlib import Path
 
+import preflight
 from config import (DATA, ROOT, TOKENIZER, digest, external_dir, layout,
                     read_json, source_identity, surviving_ranks, train_argv,
                     validate_spec, write_json)
@@ -70,13 +71,17 @@ def stop_process(process: subprocess.Popen) -> None:
             process.wait()
 
 
-def finish(run, attempt, history, exit_code, *, exhausted=False):
-    """A process exit is raw evidence; only the verified measurement decides success."""
+def outcome(run):
     from parse_logs import parse_run
-    write_json(run / "execution.json", dict(attempt=attempt, history=history,
-               exit_code=exit_code, exhausted=exhausted))
     result = parse_run(run)
     return dict(run_dir=str(run), status=result["status"], issues=result["issues"])
+
+
+def finish(run, attempt, history, exit_code, *, exhausted=False):
+    """A process exit is raw evidence; only the verified measurement decides success."""
+    write_json(run / "execution.json", dict(attempt=attempt, history=history,
+               exit_code=exit_code, exhausted=exhausted))
+    return outcome(run)
 
 
 def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
@@ -84,9 +89,9 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
     """Run SOFT or a sequence of native checkpoint attempts in an existing job."""
     spec_path = spec_path.resolve()
     spec = read_json(spec_path)
-    validate_spec(spec)
     if spec["config_id"] != digest({k: v for k, v in spec.items() if k != "config_id"}):
         raise ValueError("spec fingerprint mismatch")
+    validate_spec(spec)
     if read_json(spec_path.with_name("layout.json")) != layout(spec["model"], spec["world_size"]):
         raise ValueError("layout does not match spec")
     if spec["faults"] and read_json(spec_path.with_name("faults.json")) != {
@@ -94,26 +99,38 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
     }:
         raise ValueError("fault config does not match spec")
     run = external_dir(spec["output_dir"])
+    max_attempt = len(spec["faults"]) if spec["method"] == "ckpt_restart" else 0
+    if port + max_attempt > 65535:
+        raise ValueError("restart port exceeds 65535")
     if not jobid or not nodelist or not 1024 <= port <= 65535 or timeout <= 0:
         raise ValueError("jobid, nodelist, valid port and positive timeout required")
     # Dry runs can be rendered on Windows without Slurm or cluster paths.
     placeholders = dry_run and not shutil.which("scontrol")
-    nodes = ([f"node{i}" for i in range(spec["world_size"] // 8)] if placeholders else
-             subprocess.check_output(["scontrol", "show", "hostnames", nodelist], text=True).split())
-    if len(nodes) != spec["world_size"] // 8 or len(set(nodes)) != len(nodes):
-        raise ValueError("nodelist must contain exactly world_size/8 distinct nodes")
     if not dry_run:
         for path in (ROOT, spec_path, run):
             if not path.is_relative_to(Path("/public/home/qianyj1")):
                 raise ValueError(f"cluster code/config/output must be under the configured shared mount: {path}")
         run.mkdir(parents=True, exist_ok=False)
         write_json(run / "spec.json", spec)
+    count = spec["world_size"] // 8
+    probe = preflight.command(jobid, nodelist, count, run / "preflight")
+    try:
+        nodes = [f"node{i}" for i in range(count)] if placeholders else preflight.nodes_for(nodelist, count)
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        if dry_run:
+            raise
+        preflight.probe_result(run, probe, [str(error)])
+        return outcome(run)
     try:
         if not dry_run:
+            issues = preflight.inspect_all(run, nodes, probe)
+            if issues:
+                return outcome(run)
             write_json(run / "provenance.json", dict(source=source_identity(), nodes=nodes, jobid=jobid))
         result = _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, timeout)
         if dry_run:
             result["placeholder_hosts"] = placeholders
+            result["preflight_argv"] = probe
         return result
     except (ValueError, OSError, RuntimeError) as error:
         if not dry_run and not (run / "execution.json").exists():
@@ -129,7 +146,7 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
         node_ids = sorted({r // 8 for r in active})
         attempt_dir = run / "attempts" / str(attempt_id)
         attempt = dict(attempt=attempt_id, directory=str(attempt_dir), physical_ranks=active,
-                       nodes=[nodes[i] for i in node_ids], next_event=next_event, port=port,
+                       nodes=[nodes[i] for i in node_ids], next_event=next_event, port=port + attempt_id,
                        container_name=f"soft-e2e-{spec['config_id'][:24]}-{attempt_id}")
         attempt_path = attempt_dir / "attempt.json"
         command = ["srun", f"--jobid={jobid}", "--overlap", "--kill-on-bad-exit=1",
@@ -158,7 +175,9 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
                     if (attempt_dir / "ready.json").exists() and not ready_seen:
                         ready_seen = True
                         if restart_start is not None:
-                            history[-1]["recovery_wall_s"] = time.monotonic() - restart_start
+                            now = time.monotonic()
+                            history[-1]["recovery_wall_s"] = now - restart_start
+                            history[-1]["launch_to_ready_s"] = now - start
                             history[-1]["loaded_iteration"] = read_json(attempt_dir / "ready.json")["iteration"]
                             if history[-1]["loaded_iteration"] != history[-1]["checkpoint_iteration"]:
                                 raise ValueError("loaded iteration differs from checkpoint tracker")

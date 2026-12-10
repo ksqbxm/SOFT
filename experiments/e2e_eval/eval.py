@@ -83,7 +83,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.command not in ("generate", "parse"):
         manifest = read_json(args.manifest)
         if manifest.get("schema_version") != SCHEMA_VERSION:
-            raise ValueError("regenerate the manifest for schema v2")
+            raise ValueError("regenerate the manifest for schema v3")
     if args.command == "generate":
         path = generate(args.output_dir, args.world_size, args.repeats, args.mode,
                         (args.model,) if args.model else tuple(MODELS),
@@ -101,47 +101,53 @@ def main(argv: list[str] | None = None) -> None:
         print(json.dumps({k: result[k] for k in ("status", "issues", "stages")}, ensure_ascii=False))
     else:
         output = external_dir(manifest["output_dir"])
-        if args.command == "import-measurements":
-            measurement = read_json(args.input)
-            specs = [read_json(p) for p in manifest["runs"]]
-            candidates = [s for s in specs if all(s[k] == measurement.get(k) for k in
-                          ("world_size", "model_name", "case_id", "repeat_id", "mode"))]
-            if not candidates:
-                raise ValueError("no matching case/model in manifest")
-            references = [Path(s["output_dir"]) / "measurements" / "measurements.json" for s in candidates]
-            usable = [m for p in references if p.exists() for m in [read_json(p)]
-                      if m.get("schema_version") == SCHEMA_VERSION and m.get("status") in ("ok", "aborted")]
-            check_cohort(usable)
-            evidence = usable[0]["evidence_identity"] if usable else None
-            validate_import(measurement, candidates[0], evidence)
-            imports = output / "imports"
-            key = measurement_key(measurement), sorted(measurement.get("applicable_intervals_s", []))
-            destination = imports / (digest(key) + ".json")
-            if destination.exists() and read_json(destination) == measurement:
-                print(destination)
-                return
-            index_measurements([*(read_json(p) for p in imports.glob("*.json")), measurement])
-            write_json(destination, measurement)
-            print(destination)
-            return
-        measurements = []
+        incoming = read_json(args.input) if args.command == "import-measurements" else None
+        if args.command == "import-measurements" and not isinstance(incoming, dict):
+            raise ValueError("expected an external measurement object")
+        imports = output / "imports"
+
+        def case_key(record):
+            return tuple(record.get(k) for k in ("world_size", "model_name", "case_id", "repeat_id", "mode"))
+
+        measurements, specs, references = [], {}, {}
         for filename in manifest["runs"]:
             spec = read_json(filename)
+            key = case_key(spec)
+            if incoming is not None and key != case_key(incoming):
+                continue
+            specs[key] = spec
             path = Path(spec["output_dir"]) / "measurements" / "measurements.json"
             if path.exists():
                 measured = read_json(path)
-                if measured.get("config_id") != spec["config_id"] or measured.get("contract") != spec["contract"]:
+                if (measured.get("schema_version") != SCHEMA_VERSION or measured.get("config_id") != spec["config_id"]
+                        or measured.get("method") != spec["method"] or measured.get("contract") != spec["contract"]
+                        or case_key(measured) != key):
                     raise ValueError(f"measurement does not belong to manifest: {path}")
                 measurements.append(measured)
+                if measured["status"] in ("ok", "aborted"):
+                    references[key] = measured["evidence_identity"]
             else:
                 measurements.append(dict(schema_version=SCHEMA_VERSION, status="incomplete", method=spec["method"],
                                          model_name=spec["model_name"], world_size=spec["world_size"],
                                          case_id=spec["case_id"], repeat_id=spec["repeat_id"],
                                          config_id=spec["config_id"], mode=spec["mode"], stages=[],
-                                         parallel_identity=parallel_identity(spec),
-                                         recoveries=[]))
-        measurements += [read_json(p) for p in sorted((output / "imports").glob("*.json"))]
+                                         parallel_identity=parallel_identity(spec), recoveries=[]))
         check_cohort(measurements)
+        stored = [read_json(p) for p in sorted(imports.glob("*.json"))]
+        for m in [incoming] if incoming is not None else stored:
+            key = case_key(m)
+            if key not in specs:
+                raise ValueError("no matching case/model in manifest")
+            validate_import(m, specs[key], references.get(key))
+        if incoming is not None:
+            key = measurement_key(incoming), sorted(incoming.get("applicable_intervals_s", []))
+            destination = imports / (digest(key) + ".json")
+            if not destination.exists() or read_json(destination) != incoming:
+                index_measurements([*stored, incoming])
+                write_json(destination, incoming)
+            print(destination)
+            return
+        measurements.extend(stored)
         rows, summary = sweep(measurements)
         report(output, rows, summary, plots=args.command == "report" and not args.no_plots, measurements=measurements)
         write_json(output / "simulation" / "results.json", {"rows": rows, "summary": summary})
