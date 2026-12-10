@@ -817,6 +817,23 @@ def nonuniform_parallel_boundary_logical_shape(args: Any, config: Any) -> tuple[
     return (seq_length // cp, micro_batch_size, hidden_size)
 
 
+def nonuniform_split_disabled() -> bool:
+    """Check that c10d cannot split implicitly before bootstrap or subgroup creation."""
+    if not _env_flag("NU_DISABLE_SPLIT_GROUP"):
+        return False
+    c10d = dist.distributed_c10d
+    parent = c10d._world.default_pg
+    if (parent is not None and parent.bound_device_id is not None) or c10d._use_torchcomms_enabled():
+        raise RuntimeError("NU_DISABLE_SPLIT_GROUP requires an unbound default group and TorchComms disabled")
+    return True
+
+
+def _default_world_device_kwargs(local_rank: int) -> dict:
+    if nonuniform_split_disabled():
+        return {}
+    return {"device_id": torch.device(f"cuda:{local_rank}")}
+
+
 def initialize_nonuniform_distributed(
     local_rank: int | None = None, store: Any | None = None
 ) -> None:
@@ -830,7 +847,7 @@ def initialize_nonuniform_distributed(
         resolved_local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.cuda.set_device(resolved_local_rank)
     if not dist.is_initialized():
-        init_kwargs = {"backend": "nccl", "device_id": torch.device(f"cuda:{resolved_local_rank}")}
+        init_kwargs = {"backend": "nccl", **_default_world_device_kwargs(resolved_local_rank)}
         if store is not None:
             init_kwargs.update(
                 {
@@ -941,55 +958,19 @@ def reinitialize_nonuniform_distributed_world(
     recovery_store = dist.PrefixStore(
         f"nonuniform-parallel-recovery/{rendezvous_id}", rendezvous_store
     )
+    options = dist.ProcessGroupNCCL.Options(is_high_priority_stream=False)
     dist.init_process_group(
         backend="nccl",
         store=recovery_store,
         rank=mapping.distributed_rank(logical_rank),
         world_size=mapping.world_size,
-        device_id=torch.device(f"cuda:{local_rank}"),
-        pg_options=_replacement_default_world_pg_options(mapping.world_size),
+        pg_options=options,
+        **_default_world_device_kwargs(local_rank),
     )
+    # c10d overwrites the ranks of WORLD with [] during initialization. The NCCL
+    # backend retains these options; populate them before any subgroup can split.
+    options.global_ranks_in_group = list(range(mapping.world_size))
     return mapping
-
-
-def _replacement_default_world_pg_options(world_size: int):
-    """Seed the replacement default world's ``global_ranks_in_group``.
-
-    torch's ``ProcessGroupNCCL::groupRanks()`` only synthesises the identity
-    rank mapping for the process's FIRST process group (``local_id_ == 0``,
-    from the process-wide ``process_group_id`` counter); every later default
-    world falls through to ``options_->global_ranks_in_group``, which
-    ``init_process_group`` leaves empty — only ``ProcessGroupNCCL::split()``
-    ever fills it. ``split()`` then walks ``globalRanksInGroup.emplace_back(
-    groupRanks()[rank])`` over that empty vector, i.e. dereferences
-    ``nullptr + rank * 8``: the SIGSEGV that made every survivor die the
-    moment recovery rebuilt its subgroups through ``dist.split_group``.
-
-    ``global_ranks_in_group`` is a plain pybind attribute of
-    ``ProcessGroupNCCL::Options``, so seeding the identity mapping here keeps
-    the batched split path usable across a destroy-and-rebuild. For a default
-    world the parent group ranks *are* the global ranks, which is exactly the
-    vector the ``local_id_ == 0`` fallback would have produced.
-    """
-
-    options_cls = getattr(dist, "ProcessGroupNCCL", None)
-    if options_cls is None:  # pragma: no cover - nccl builds always expose it
-        raise RuntimeError(
-            "nonuniform parallel recovery requires ProcessGroupNCCL.Options "
-            "to keep dist.split_group usable after rebuilding the default world"
-        )
-    pg_options = options_cls.Options(is_high_priority_stream=False)
-    seeded_ranks = list(range(world_size))
-    pg_options.global_ranks_in_group = seeded_ranks
-    if list(pg_options.global_ranks_in_group) != seeded_ranks:
-        # A future torch that drops the setter would send us back to the empty
-        # vector above; fail here instead of detonating inside split().
-        raise RuntimeError(
-            "ProcessGroupNCCL.Options.global_ranks_in_group did not retain the "
-            "seeded rank mapping; recovery would SIGSEGV in split_group — "
-            f"set NU_DISABLE_SPLIT_GROUP=1 and report this. world_size={world_size}"
-        )
-    return pg_options
 
 
 def _dedupe_rank_groups(rank_groups: tuple[tuple[int, ...], ...]) -> tuple[tuple[int, ...], ...]:
@@ -1021,20 +1002,14 @@ def _align_torch_process_group_name_counter() -> None:
     creation round keeps the names paired.
     """
 
-    if not dist.is_initialized() or dist.get_world_size() == 1:
-        return
-    try:
-        from torch.distributed.distributed_c10d import _world
-    except ImportError:  # pragma: no cover - future torch layout change
-        return
-    device = "cpu"
-    if dist.get_backend() == "nccl":
-        if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
-            return
-        device = "cuda"
-    counter = torch.tensor([_world.group_count], dtype=torch.long, device=device)
+    world = dist.distributed_c10d._world
+    # c10d's local-sync names are 40-character SHA-1 digests, including all-digit digests.
+    counters = (int(n) for n in world.pg_names.values() if len(n) != 40 and n.isdecimal())
+    next_name = max(world.group_count, max(counters, default=-1) + 1)
+    device = "cuda" if dist.get_backend() == "nccl" else "cpu"
+    counter = torch.tensor([next_name], dtype=torch.long, device=device)
     dist.all_reduce(counter, op=dist.ReduceOp.MAX)
-    _world.group_count = int(counter.item())
+    world.group_count = int(counter.item())
 
 
 def _create_ordered_groups(
@@ -1046,42 +1021,30 @@ def _create_ordered_groups(
     """Create process groups in deterministic globally synchronized rounds.
 
     ``batch_disjoint_groups`` batches disjoint rank groups of one round into a
-    single ``dist.split_group`` NCCL communicator split; the remaining ordered
-    ``new_group`` path serves the lazy ``get_or_create`` callers. The 6-attempt
-    "already been created" retry below belongs to that ordered path only (the
-    split path never raises it): a name-counter race between ranks would
-    otherwise deadlock recovery.
+    single ``dist.split_group`` call on a bound NCCL world. With split disabled,
+    every rank instead consumes the same numeric group names on an unbound world.
     """
 
     if not dist.is_initialized():
         return {}
-    group_by_ranks: dict[tuple[int, ...], Any] = {}
     deduped_rank_groups = _dedupe_rank_groups(rank_groups)
-    # Align the name counter only when this call will actually create
-    # something: a fully cache-hitting call must stay collective-free so
-    # ranks that already left the world (e.g. an early teardown-only rank in
-    # a recovery test or flow) cannot deadlock the survivors.
-    if any((namespace, ranks) not in _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE for ranks in deduped_rank_groups):
-        _align_torch_process_group_name_counter()
-    # split_group requires a device-bound default PG (NCCL); gloo worlds (the
-    # CPU/gloo oracle workers) have no bound device and take the ordered path,
-    # which gloo creation cost makes cheap anyway.
-    can_split = False
-    if batch_disjoint_groups and dist.is_initialized():
-        default_pg = getattr(dist.distributed_c10d._world, "default_pg", None)
-        can_split = bool(
-            default_pg is not None and getattr(default_pg, "bound_device_id", None)
-        )
-        # Experiment B: RCCL 2.22 crashed inside ProcessGroupNCCL::split when
-        # rebuilding after a peer loss; new_group serial creation is the
-        # pre-split (7a97-era) path proven on this stack.
-        can_split = can_split and not _env_flag("NU_DISABLE_SPLIT_GROUP")
-    if batch_disjoint_groups and can_split:
-        pending = [
-            ranks
-            for ranks in deduped_rank_groups
-            if (namespace, ranks) not in _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE
-        ]
+    cache = _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE
+    pending = [ranks for ranks in deduped_rank_groups if (namespace, ranks) not in cache]
+    if not pending:
+        return {ranks: cache[namespace, ranks] for ranks in deduped_rank_groups}
+
+    default_pg = dist.distributed_c10d._world.default_pg
+    bound = getattr(default_pg, "bound_device_id", None) is not None
+    disable_split = nonuniform_split_disabled()
+    group_kwargs = {}
+    if disable_split:
+        group_kwargs["use_local_synchronization"] = False
+        if dist.get_backend() == "nccl":
+            # Eagerly init the child without supplying a parent for ncclCommSplit.
+            group_kwargs["device_id"] = torch.device("cuda", torch.cuda.current_device())
+
+    _align_torch_process_group_name_counter()
+    if batch_disjoint_groups and bound and not disable_split:
         while pending:
             batch: list[tuple[int, ...]] = []
             occupied_ranks: set[int] = set()
@@ -1097,35 +1060,15 @@ def _create_ordered_groups(
                 split_ranks=[list(nonuniform_parallel_distributed_ranks(ranks)) for ranks in batch]
             )
             for ranks in batch:
-                cache_key = (namespace, ranks)
-                _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE[cache_key] = (
+                cache[namespace, ranks] = (
                     local_group if local_rank in ranks else dist.GroupMember.NON_GROUP_MEMBER
                 )
             pending = deferred
-    for ranks in deduped_rank_groups:
-        cache_key = (namespace, ranks)
-        group = _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE.get(cache_key)
-        if group is None:
-            # 组名竞态自愈：对齐竞态被二进制/时序差异暴露时，"already been
-            # created" 会阻塞初始化。捕获后递增本进程计数器重试（下一轮
-            # _align 会重新拉齐各 rank 计数）。
-            for _attempt in range(6):
-                try:
-                    group = dist.new_group(
-                        ranks=list(nonuniform_parallel_distributed_ranks(ranks)),
-                    )
-                    break
-                except ValueError as exc:
-                    if "already been created" not in str(exc) or _attempt == 5:
-                        raise
-                    try:
-                        from torch.distributed.distributed_c10d import _world as _wreg
-                        _wreg.group_count += 1
-                    except Exception:
-                        raise
-            _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE[cache_key] = group
-        group_by_ranks[ranks] = group
-    return group_by_ranks
+    for ranks in pending:
+        cache[namespace, ranks] = dist.new_group(
+            ranks=list(nonuniform_parallel_distributed_ranks(ranks)), **group_kwargs
+        )
+    return {ranks: cache[namespace, ranks] for ranks in deduped_rank_groups}
 
 
 def get_or_create_nonuniform_parallel_group(

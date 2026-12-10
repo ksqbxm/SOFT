@@ -17,8 +17,7 @@ SIGSEGV, with no failed rank involved at all:
   over that empty vector, i.e. dereferences ``nullptr + rank * 8``.
 
 ``reinitialize_nonuniform_distributed_world`` therefore hands the replacement
-world a ``ProcessGroupNCCL.Options`` with the identity mapping pre-seeded
-(``_replacement_default_world_pg_options``). This test is the RCCL-level guard
+world its identity mapping after c10d has initialized the backend. This test is the RCCL-level guard
 for that contract: it rebuilds the default world exactly like the production
 recovery path and then expects the batched split path to still be usable.
 
@@ -88,6 +87,7 @@ def _rebuild_worker(rank: int, world_size: int, port: int, result_queue) -> None
         # The child rendezvouses on its own store; the torchrun agent store
         # belongs to the outer world and must not be picked up here.
         TORCHELASTIC_USE_AGENT_STORE="False",
+        NU_DISABLE_SPLIT_GROUP="0",
     )
     try:
         local_rank = int(os.environ["LOCAL_RANK"])
@@ -107,18 +107,14 @@ def _rebuild_worker(rank: int, world_size: int, port: int, result_queue) -> None
         # process, exactly like reinitialize_nonuniform_distributed_world does
         # (PrefixStore over the captured store, identity rank mapping seeded).
         dist.destroy_process_group()
-        dist.init_process_group(
-            backend="nccl",
-            store=dist.PrefixStore(
-                "nonuniform-parallel-recovery/regression-epoch-2", rendezvous_store
-            ),
-            rank=rank,
-            world_size=world_size,
-            device_id=device_id,
-            pg_options=nonuniform_parallel._replacement_default_world_pg_options(world_size),
+        nonuniform_parallel.reinitialize_nonuniform_distributed_world(
+            tuple(range(world_size)), rendezvous_id="regression-epoch-2",
+            logical_rank=rank, local_rank=local_rank, store=rendezvous_store,
         )
         try:
             assert dist.get_world_size() == world_size
+            backend = dist.group.WORLD._get_backend(device_id)
+            assert list(backend.options.global_ranks_in_group) == list(range(world_size))
             dist.barrier()
 
             # The whole point of the seed: the batched split path must survive

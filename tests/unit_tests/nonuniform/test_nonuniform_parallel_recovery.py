@@ -1036,6 +1036,7 @@ def _install_reinitialize_mocks(monkeypatch, *, active, logical_rank):
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
 
     def fake_init_process_group(**kwargs):
+        kwargs["pg_options"].global_ranks_in_group = []  # c10d's default WORLD mapping
         inits.append(kwargs)
 
     monkeypatch.setattr(nonuniform_parallel.dist, "init_process_group", fake_init_process_group)
@@ -1143,27 +1144,6 @@ def test_reinitialize_survivor_rebuilds_on_prefix_store_of_captured_store(monkey
     assert inits[0]["store"].prefix == "nonuniform-parallel-recovery/epoch-1"
     assert inits[0]["store"].store is store
     assert mapping.distributed_rank(2) == 2
-
-
-def test_replacement_default_world_seeds_identity_group_ranks():
-    """The rebuilt world must carry the rank mapping torch's split() reads.
-
-    ``ProcessGroupNCCL::groupRanks()`` returns the iota rank mapping only for
-    the process's first process group; a default world rebuilt after a
-    destroy falls through to ``options_->global_ranks_in_group``, which is
-    empty unless ``split()`` itself filled it. ``split()`` then indexes that
-    empty vector and dies with a null dereference, which is why every survivor
-    used to SIGSEGV the moment recovery rebuilt its subgroups through
-    ``dist.split_group``.
-    """
-
-    pg_options = nonuniform_parallel._replacement_default_world_pg_options(7)
-
-    assert pg_options is not None
-    assert pg_options.global_ranks_in_group == [0, 1, 2, 3, 4, 5, 6]
-    # A fresh object each call: the options are handed to init_process_group,
-    # which keeps them for the lifetime of the replacement world.
-    assert pg_options is not nonuniform_parallel._replacement_default_world_pg_options(7)
 
 
 def test_reinitialize_unchanged_world_still_rebuilds(monkeypatch):

@@ -3,16 +3,15 @@
 """Megatron initialization."""
 import os
 import random
-import numpy as np
-import torch
-
 from datetime import timedelta
 from functools import wraps
 
-from megatron.training import get_args
-from megatron.training import inprocess_restart
+import numpy as np
+import torch
 from megatron.core import mpu, tensor_parallel
+from megatron.core.nonuniform_parallel import nonuniform_split_disabled
 from megatron.core.utils import is_torch_min_version
+from megatron.training import get_args, inprocess_restart
 from megatron.training.utils import print_rank_0, warn_rank_0
 
 
@@ -54,6 +53,7 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
     """Initialize torch.distributed and core model parallel."""
     args = get_args()
 
+    nonuniform_split_disabled()  # MPU below can also create subgroups on an externally supplied WORLD.
     device_count = torch.cuda.device_count()
     if torch.distributed.is_initialized():
 
