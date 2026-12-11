@@ -170,16 +170,6 @@
         "projection_checkpoint_interval": {
           "const": 20
         },
-        "mtbf_s": {
-          "const": [
-            600,
-            1800,
-            3600,
-            7200,
-            30960,
-            78480
-          ]
-        },
         "continuous_trace": {
           "type": "array",
           "items": {
@@ -226,6 +216,12 @@
           "maxItems": 4
         }
       },
+      "anyOf": [
+        {"properties": {"mtbf_s": {"const": [600, 1800, 3600, 7200, 30960, 78480]}}},
+        {"properties": {"mtbf_s": {"const": [4800, 14400, 28800, 57600, 247680, 627840]}, "world_size": {"const": 32}}},
+        {"properties": {"mtbf_s": {"const": [2400, 7200, 14400, 28800, 123840, 313920]}, "world_size": {"const": 64}}},
+        {"properties": {"mtbf_s": {"const": [1200, 3600, 7200, 14400, 61920, 156960]}, "world_size": {"const": 128}}}
+      ],
       "allOf": [
         {
           "$ref": "#/$defs/scale"

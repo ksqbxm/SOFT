@@ -106,7 +106,7 @@ python3 "$E/eval.py" import-measurements --manifest "$OUT/manifest.json" \
 | 实际故障 | `recoveries` 按顺序记录实际执行的前缀。每条的 event_id、iteration、failed_ranks 与物理 trace 对应，active_ranks 只能列唯一、仍物理存活的设备。目标均已空闲时记录 no_active_target=true，活动集合不变，耗时和提交数为零。真实中止的最后一条记录 aborted=true、active_ranks=[]，不填后续事件。 |
 | 阶段与成本 | `stages` 和 `recoveries` 总是数组，启动时即 OOM 可为空。`ok` 有完整故障和每个阶段，`aborted` 只提供停机前的阶段。成功阶段提供 t_s，ResiHP 还需实测 save_s 和实际保存周期（逐步保存时为 1）。可选 effective_tokens_per_sample 来自 loss mask。成功恢复提供 wall_s、rollback_s 和 recovery_credit_steps（0 或 1）。net_s 由导入器推导，提供时须与推导值一致。时间单位为秒，内存为 bytes。 |
 | 进度与采样 | 可用记录须提供从第 1 步到 progress_highwater 的连续 steps。ok 的终点为 train_iters，aborted 的终点为已观察的中止故障。导入和读入统计时均按合同从普通步的 compute_s 重算 valid_steps、window_iterations 和 t_s，并核对各阶段卡数及 GBS。启动前被阻止的记录保留安检原因，训练与恢复明细为空。 |
-| D 与重复 | Chameleon 对所有状态都填写非空的 `applicable_intervals_s`，仅列该策略实际测过的 D。其他 D 标为 missing_D_measurement。ResiHP 省略此字段，同一测量对所有计划间隔投影。方法、布局、工作负载与 repeat 标识一次重复；重复导入完全相同的记录不会增加 n，争用同一 D 的冲突记录被拒绝。 |
+| D 与重复 | Chameleon 对所有状态都填写非空的 `applicable_intervals_s`，仅列该策略实际测过的 D。其他 D 标为 missing_D_measurement。ResiHP 可显式声明适用间隔，省略时覆盖全部计划间隔。方法、布局、工作负载与 repeat 标识一次重复；重复导入完全相同的记录不会增加 n，争用同一 D 的冲突记录被拒绝。 |
 
 基线运行脚本默认从相邻的 `SOFT/experiments/e2e_eval/preflight.py` 调用同一安检，也可在登录节点设置 `SOFT_REPO` 指向本检出目录。TP、PP、DP 可以不同。Chameleon 可采用 TP=1，按显存实测寻找最小合法 PP，8b 的 PP8/16、14b 的 PP16、32b 的 PP32+recompute 是候选。实际 OOM 用 status=oom 并给出 error_evidence（设备、阶段、日志），估计不可行另标 estimated_infeasible。其他无法运行的原因先记录并确认是否改条件，不更换数据、模型或 GBS。两套外部仓库的操作指令见 [Chameleon 计划](../../docs/e2e_eval/chameleon_e2e_eval_plan.md)和 [ResiHP 计划](../../docs/e2e_eval/resihp_e2e_eval_plan.md)。
 

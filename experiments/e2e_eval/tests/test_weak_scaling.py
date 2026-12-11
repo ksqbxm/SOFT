@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from atomic_projection import continuous
 from config import (ATOMIC, INTERVALS, WORLD_SIZES, actual_intervals, digest,
                     generate, parallel_identity, read_json, surviving_ranks,
                     write_json)
@@ -108,19 +109,20 @@ def test_fixed_window_costs_and_missing_metrics(tmp_path):
     assert missing["soft_recovery_wall_s"] == 12
 
 
-def test_partial_interval_and_overlapping_recovery(tmp_path):
+@pytest.mark.parametrize("method", ["chameleon", "resihp"])
+def test_partial_interval_and_overlapping_recovery(tmp_path, method):
     manifest = read_json(generate(tmp_path, 64, 1, ATOMIC, methods=("soft",)))
     specs = [s for _, s in manifest_runs(manifest)]
-    records = [synthetic(s, "chameleon") for s in specs]
+    records = [synthetic(s, method) for s in specs]
     for record in records:
         record["applicable_intervals_s"] = [2400, 7200]
     records[1]["recoveries"][0]["wall_s"] = 2500
-    rows = [r for r in weak_rows(records, specs, [64]) if r["method"] == "chameleon"]
+    rows = [r for r in weak_rows(records, specs, [64]) if r["method"] == method]
     assert rows[0]["reason"] == "unmeasured_overlapping_faults" and rows[0]["recovery_wall_s"] is None
     assert rows[1]["status"] == "ok" and rows[1]["recovery_wall_s"] == 5000
     assert rows[2]["reason"] == "interval_not_declared" and rows[2]["ettr"] is None
     records[1]["recoveries"] = []
-    missing = next(r for r in weak_rows(records, specs, [64]) if r["method"] == "chameleon")
+    missing = next(r for r in weak_rows(records, specs, [64]) if r["method"] == method)
     assert missing["reason"] == "missing_atomic_stage_or_recovery" and missing["recovery_wall_s"] is None
 
 
@@ -157,6 +159,7 @@ def test_four_scale_cli(tmp_path):
         fingerprints = {}
         for _, spec in manifest_runs(manifest):
             validate_document("spec", spec)
+            assert spec["contract"]["mtbf_s"] == list(actual_intervals(world))
             normalized = dict(spec, output_dir="/weak-scaling-fingerprint/" + spec["run_id"])
             del normalized["config_id"]
             fingerprints[spec["run_id"]] = [spec["workload_id"], digest(normalized)]
@@ -171,6 +174,16 @@ def test_four_scale_cli(tmp_path):
             if spec["method"] == "soft":
                 for method in ("chameleon", "resihp"):
                     external = synthetic(spec, method)
+                    if method == "resihp":
+                        external["applicable_intervals_s"] = list(actual_intervals(world))
+                        if spec["faults"]:
+                            weak = [dict(event_id=i, kill_ranks=[r]) for i, r in enumerate(fault_ranks(world))]
+                            primary = synthetic_rank_policy(weak, world)
+                            if world == 256:
+                                legacy = synthetic_rank_policy(spec["contract"]["continuous_trace"], world)
+                                external["continuous_policies"] = {p["trace_hash"]: p for p in (primary, legacy)}
+                                primary = legacy
+                            external["continuous_policy"] = primary
                     record = root / f"synthetic-{method}-{spec['case_id']}.json"
                     write_json(record, external)
                     run("import-measurements", "--input", record, "--manifest", path)
@@ -212,3 +225,33 @@ def test_four_scale_cli(tmp_path):
     for metric in ("ettr", "effective_tokens_per_s"):
         assert (combined / f"figures/weak_scaling_{metric}.png").read_bytes().startswith(b"\x89PNG")
         assert (combined / f"figures/weak_scaling_{metric}.pdf").read_bytes().startswith(b"%PDF")
+
+
+def synthetic_rank_policy(trace, world):
+    active = set(range(world))
+    after = []
+    for event in trace:
+        active.difference_update(event["kill_ranks"])
+        after.append(sorted(active))
+    return dict(rule="rank_trace", trace_hash=digest(trace), active_after=after)
+
+
+def test_trace_binding_and_legacy_contract(tmp_path):
+    specs = [s for _, s in manifest_runs(read_json(generate(tmp_path, 64, 1, ATOMIC, methods=("soft",))))]
+    ref, atom = (synthetic(s, "resihp") for s in specs)
+    spec = specs[1]
+    legacy = spec["contract"]["continuous_trace"]
+    weak = [dict(event_id=i, kill_ranks=[r]) for i, r in enumerate(fault_ranks(64))]
+    four, two = (synthetic_rank_policy(trace, 64) for trace in (legacy, weak))
+    two["active_after"][1].remove(0)
+    atom.update(continuous_policy=four, continuous_policies={digest(weak): two})
+    validate_document("measurements", atom)
+    assert continuous(spec, atom, ref)["recoveries"][-1]["active_ranks"] == four["active_after"][-1]
+    assert continuous(spec, atom, ref, weak)["recoveries"][-1]["active_ranks"] == two["active_after"][-1]
+    for bad in (dict(two, active_after=four["active_after"]), dict(two, trace_hash=digest(legacy))):
+        with pytest.raises(ValueError, match="fingerprint|length"):
+            validate_document("measurements", dict(atom, continuous_policies={digest(weak):bad}))
+    old = dict(spec, contract=dict(spec["contract"], mtbf_s=list(INTERVALS)))
+    old["workload_id"] = digest(old["contract"])
+    old["config_id"] = digest({k:v for k,v in old.items() if k != "config_id"})
+    validate_document("spec", old)

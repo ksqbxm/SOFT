@@ -38,9 +38,10 @@ def simulate(measurement: dict, interval_s: float, include_saves: bool = True) -
         parallel_identity=m.get("parallel_identity"),
         timeline=[], segments=[],
     )
-    if m["method"] == "chameleon" and interval_s not in m["applicable_intervals_s"]:
-        result.update(status="missing_D_measurement", config_id=None)
-        return result
+    if m["method"] == "chameleon" or (m["method"] == "resihp" and "applicable_intervals_s" in m):
+        if interval_s not in measured_intervals(m):
+            result.update(status="missing_D_measurement", config_id=None)
+            return result
     if m["mode"] not in ("formal", ATOMIC) or m["status"] not in ("ok", "aborted"):
         result["status"] = "smoke_excluded" if m["mode"] not in ("formal", ATOMIC) else m["status"]
         return result
@@ -160,7 +161,9 @@ def measurement_key(m):
 
 def measured_intervals(m):
     intervals = paper_intervals(m)
-    if m["method"] == "chameleon":
+    if m["method"] == "chameleon" or "applicable_intervals_s" in m:
+        if m["method"] not in ("chameleon", "resihp"):
+            raise ValueError("interval-specific measurements require Chameleon or ResiHP")
         ds = m.get("applicable_intervals_s")
         if (
             not isinstance(ds, list)
@@ -168,10 +171,8 @@ def measured_intervals(m):
             or any(type(d) is not int or d not in intervals for d in ds)
             or len(ds) != len(set(ds))
         ):
-            raise ValueError("invalid Chameleon applicable_intervals_s")
+            raise ValueError("invalid applicable_intervals_s")
         intervals = ds
-    elif "applicable_intervals_s" in m:
-        raise ValueError("only Chameleon has D-specific measurements")
     return intervals
 
 

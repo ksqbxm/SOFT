@@ -42,6 +42,15 @@ def actual_intervals(world):
     return tuple(d * (256 // world) for d in INTERVALS)
 
 
+def fault_ranks(world):
+    candidates = [rank for rank in range(8, world) if rank != 13]
+    return [13, *random.Random(1234).sample(candidates, world // 32 - 1)]
+
+
+def weak_trace(ranks):
+    return [dict(event_id=i, kill_ranks=[rank]) for i, rank in enumerate(ranks)]
+
+
 def atomic_case(world, name, case):
     if world == 256:
         return name == "14b" or case in ("no_fault", "single_gpu")
@@ -189,7 +198,11 @@ def validate_spec(spec: dict) -> None:
         raise ValueError("configuration differs from required recompute policy")
     if atomic and (spec.get("workload_id") != digest(spec.get("contract")) or spec["fault_seed"] != 1234):
         raise ValueError("atomic workload fingerprint or shared fault seed differs")
-    if spec.get("contract") != contract(spec):
+    expected = contract(spec)
+    if atomic and spec["contract"].get("mtbf_s") == list(INTERVALS):
+        # Small-scale manifests from 3033b3a signed the six reference intervals.
+        expected["mtbf_s"] = list(INTERVALS)
+    if spec.get("contract") != expected:
         raise ValueError("configuration differs from workload contract")
     expected_faults = fault_trace(m, world, spec["case_id"], spec["mode"], spec["fault_seed"])
     if digest(expected_faults) != spec["contract"]["fault_trace_hash"]:
@@ -215,7 +228,7 @@ def contract(spec: dict) -> dict:
     if spec["mode"] == ATOMIC:
         workload.update(measurement_semantics=ATOMIC, lr_decay_iters=18, dataset_iters=18,
                         continuous_trace=fault_trace(spec["model"], spec["world_size"], "continuous4", ATOMIC, spec["fault_seed"]),
-                        projection_checkpoint_interval=PAPER_CKPT_INTERVAL, mtbf_s=list(INTERVALS),
+                        projection_checkpoint_interval=PAPER_CKPT_INTERVAL, mtbf_s=list(actual_intervals(spec["world_size"])),
                         steady_window=[atomic_window(spec["case_id"], i) for i in range(len(spec["faults"]) + 1)])
     return workload
 

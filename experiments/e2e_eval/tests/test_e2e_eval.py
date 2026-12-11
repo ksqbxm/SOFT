@@ -976,8 +976,9 @@ def test_method_specific_repeat_identity_and_D_coverage():
 
     a, spec = external_record(method="resihp")
     a["applicable_intervals_s"] = [600]
-    with pytest.raises(ValueError, match="only Chameleon"):
-        validate_import(a, spec, a["evidence_identity"])
+    validate_import(a, spec, a["evidence_identity"])
+    rows, _ = sweep([a])
+    assert all(r["status"] == ("ok" if r["interval_s"] == 600 else "missing_D_measurement") for r in rows)
     del a["applicable_intervals_s"]
     with pytest.raises(ValueError, match="duplicate"):
         sweep([a, dict(a, config_id="different file")])
@@ -1017,8 +1018,8 @@ def test_cli_import_repeat_idempotence_and_conflict(tmp_path):
     write_json(path, external)
     main(args)
     main(args)
-    write_json(path, dict(external, applicable_intervals_s=[600]))
-    with pytest.raises(ValueError, match="only Chameleon"):
+    write_json(path, dict(external, applicable_intervals_s=[1800]))
+    with pytest.raises(ValueError, match="duplicate"):
         main(args)
     write_json(path, dict(external, config_id="second-config"))
     with pytest.raises(ValueError, match="duplicate"):

@@ -2,11 +2,11 @@
 
 import json
 import math
-import random
 from collections import defaultdict
 
 from atomic_projection import continuous, matched
-from config import ATOMIC, INTERVALS, PAPER_CKPT_INTERVAL, actual_intervals
+from config import (ATOMIC, INTERVALS, PAPER_CKPT_INTERVAL, actual_intervals,
+                    fault_ranks, weak_trace)
 from report import write_csv
 from simulate import index_measurements
 
@@ -14,16 +14,11 @@ BASELINES = ("ckpt_restart", "chameleon", "resihp")
 METRICS = ("effective_tokens_per_s", "ettr", "recovery_wall_s")
 
 
-def fault_ranks(world):
-    candidates = [rank for rank in range(8, world) if rank != 13]
-    return [13, *random.Random(1234).sample(candidates, world // 32 - 1)]
-
-
 def project_window(spec, atom, ref, row):
     """Charge lifecycle, recovery, replay and amortized saves on one absolute clock."""
     horizon = row["total_time_s"]
     times, ranks = row["fault_times_s"], row["fault_ranks"]
-    trace = [dict(event_id=i, kill_ranks=[rank]) for i, rank in enumerate(ranks)]
+    trace = weak_trace(ranks)
     modeled = continuous(spec, atom, ref, trace)
     stages = modeled["stages"]
     initial = stages[0]

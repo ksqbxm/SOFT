@@ -6,18 +6,9 @@ import math
 import statistics
 
 from config import ATOMIC, atomic_window, digest
-from evidence import (
-    active_after,
-    boolean,
-    fields,
-    formal_window,
-    net_pause,
-    rank_list,
-    seconds,
-    string,
-    uint,
-    workload_evidence,
-)
+from evidence import (active_after, boolean, fields, formal_window, net_pause,
+                      rank_list, seconds, string, uint,
+                      validate_continuous_policies, workload_evidence)
 from simulate import measured_intervals
 
 STATUSES = {"ok", "oom", "aborted", "failed", "incomplete", "blocked", "unsupported", "estimated_infeasible"}
@@ -201,8 +192,10 @@ def validate_import(m: dict, spec: dict, reference_evidence: dict | None = None)
                 raise ValueError(f"invalid recovery timing at event {i}")
     if (m["status"] == "aborted") != aborted:
         raise ValueError("inconsistent abort status")
-    if (usable and m["case_id"] == "single_gpu" and m.get("continuous_policy", {}).get("rule") == "all_survivors"
-            and active != alive):
+    if spec["mode"] == ATOMIC:
+        validate_continuous_policies(m)
+    elif (usable and m["case_id"] == "single_gpu" and m.get("continuous_policy", {}).get("rule") == "all_survivors"
+          and active != alive):
         raise ValueError("single fault contradicts all-survivors rule")
     needed = len(recs) + int(not aborted)
     if len(stages) > needed or (usable and len(stages) != needed):

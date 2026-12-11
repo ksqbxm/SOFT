@@ -27,7 +27,13 @@ def continuous(spec, atom, ref, trace=None):
         trace = spec["contract"]["continuous_trace"]
     m = dict(atom, case_id="continuous4", stages=[ref["stages"][0]], recoveries=[])
     active = set(range(world))
-    policy = atom.get("continuous_policy", {})
+    fingerprint = digest(trace)
+    policies = atom.get("continuous_policies", {})
+    policy = policies.get(fingerprint, atom.get("continuous_policy", {}))
+    if policy.get("rule") == "rank_trace":
+        declared = policy.get("trace_hash", fingerprint if fingerprint in policies else None)
+        if declared != fingerprint or len(policy.get("active_after", [])) != len(trace):
+            raise ValueError("rank transition policy does not match the selected trajectory")
     for i, fault in enumerate(trace):
         ranks = fault["kill_ranks"]
         hits = active.intersection(ranks)
@@ -43,9 +49,7 @@ def continuous(spec, atom, ref, trace=None):
             if set(first["active_ranks"]) != set(range(world)) - set(first["failed_ranks"]):
                 raise ValueError("single fault contradicts all-survivors rule")
             next_active = sorted(active - hits)
-        elif policy.get("rule") == "rank_trace" and len(policy.get("active_after", [])) == len(trace):
-            if policy.get("trace_hash") != digest(trace):
-                raise ValueError("rank transition trace fingerprint mismatch")
+        elif policy.get("rule") == "rank_trace":
             next_active = policy["active_after"][i]
         else:
             raise ValueError("missing continuous rank transition rule")

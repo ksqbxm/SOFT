@@ -31,11 +31,11 @@ python "$E/eval.py" report --manifest "$OUT/manifest.json" --no-plots
 
 `generate --world-size N` 默认生成 v4。32、64、128 卡各生成 4 份配置，256 卡生成原有的 20 份。四规模比较均取 8b 的 no_fault 和 single_gpu，TP=4、PP=4、DP=N/16、GBS=N，关闭重算。no_fault 运行 5 步并取 3–5 步。single_gpu 在第 3 步前移除 rank 13，运行 7 步并取 5–7 步。每个方法运行一次。
 
-对合同 `mtbf_s` 中的每档参考 MTBF D，四个规模共用总墙钟 H=8D。规模 N 的实际间隔 Δ=D×256/N，在 (j+0.5)Δ 注入第 j+1 次故障，共 N/32 次。从物理 rank 13 开始，后续使用种子 1234，从升序排列的非控制节点幸存 rank 中无放回抽取。各方法共用这条轨迹。每次移除永久生效，命中 Ckpt 已闲置的物理卡仍会减少幸存卡数。
+对参考 MTBF D 的六档取值（600、1800、3600、7200、30960、78480 秒），四个规模共用总墙钟 H=8D。新合同的 `mtbf_s` 列出规模 N 的实际间隔 Δ=D×256/N，在 (j+0.5)Δ 注入第 j+1 次故障，共 N/32 次。从物理 rank 13 开始，后续使用种子 1234，从升序排列的非控制节点幸存 rank 中无放回抽取。各方法共用这条轨迹。每次移除永久生效，命中 Ckpt 已闲置的物理卡仍会减少幸存卡数。
 
 首段使用该方法 no_fault 的纯计算步时、启动与退出耗时。首次故障采用 single_gpu 的实测活动集合和恢复成本。后续命中按方法策略决定活动集合，步时按首次恢复后的活动卡数与当前活动卡数之比缩放。Ckpt 保留能维持 GBS 的完整副本，每步摊销保存成本的 1/20，每次活动命中计 10 个恢复后步时的重放。新增提交的有效 token 数除以 H 得到有效吞吐。ETTR 为新增提交数乘本方法无故障纯计算步时，再除以 H。
 
-Chameleon 可在固定 1800 秒决策策略下各提交一份 no_fault 和 single_gpu 记录。`applicable_intervals_s` 填本规模的实际 Δ，可声明其中一档或多档。single_gpu 可声明 `continuous_policy.rule = "all_survivors"`。例如 32 卡时，参考 D=1800 秒对应记录中的 14400 秒。导入仍需与本规模同用例的实测证据匹配。
+Chameleon 可在固定 1800 秒决策策略下各提交一份 no_fault 和 single_gpu 记录。`applicable_intervals_s` 填本规模的实际 Δ，可声明其中一档或多档。single_gpu 可声明 `continuous_policy.rule = "all_survivors"`。例如 32 卡时，参考 D=1800 秒对应记录中的 14400 秒。ResiHP 可用同一字段声明实际适用间隔，省略时覆盖该规模全部六档。导入仍需与本规模同用例的实测证据匹配。
 
 以下 PowerShell 命令使用绝对路径 `$OUT` 作为各规模的共同父目录。先生成矩阵，收齐测量后再执行最后两条命令。外部记录逐份通过上文的 `import-measurements` 导入对应规模的 manifest。
 
@@ -76,7 +76,7 @@ python $E report @manifests --output-dir $combined
 
 对 600、1800、3600、7200、30960、78480 秒逐档计算。单故障从故障开始观察 Δ，连续故障含一个初始区间和四个故障后区间，共 5Δ。端到端总时间为同方法、同模型独立 no_fault 的启动时间 + 观察窗 + 退出时间。恢复计入观察窗。Ckpt 主表摊销 T_save/20，每次命中活动卡增加 10 个恢复后步时的预期重放。短验证按真实 iter 2 快照计算实际重放。
 
-连续故障投影仅从相同模型、方法、布局和适用 MTBF 的 no_fault 与 single_gpu 取成本。每次实际命中使用单故障恢复墙钟，稳态步时按首次故障后活动卡数 / 当前活动卡数缩放。SOFT 按可行恢复覆盖所有幸存卡的假设计算，Ckpt 根据完整副本与固定 GBS 决定活动集合。外仓在 single_gpu 记录中声明 `continuous_policy.rule=all_survivors`，或提供 `rank_trace`、四个事件后的 `active_after` 和连续轨迹的 `trace_hash`。缺少适用规则、恢复重叠、缺测或 OOM 保留状态和空值。Chameleon 仅在其声明的 `applicable_intervals_s` 上投影。14b 实测验证点单列在 `continuous_validation.csv`，包含活动卡数、恢复耗时、步时及同一短段墙钟下的进度误差。
+连续故障投影仅从相同模型、方法、布局和适用 MTBF 的 no_fault 与 single_gpu 取成本。每次实际命中使用单故障恢复墙钟，稳态步时按首次故障后活动卡数 / 当前活动卡数缩放。SOFT 按可行恢复覆盖所有幸存卡的假设计算，Ckpt 根据完整副本与固定 GBS 决定活动集合。外仓在 single_gpu 记录中声明 `continuous_policy.rule=all_survivors`，或提供 `rank_trace`、每个事件后的 `active_after` 和连续轨迹的 `trace_hash`。一份记录覆盖多条轨迹时，使用 `continuous_policies[trace_hash]` 选择策略，单策略记录沿用 `continuous_policy`。弱扩展按规模匹配 1/2/4/8 次事件，原 continuous4 合同按其四次事件独立匹配。缺少适用规则、恢复重叠、缺测或 OOM 保留状态和空值。Chameleon 仅在其声明的 `applicable_intervals_s` 上投影。14b 实测验证点单列在 `continuous_validation.csv`，包含活动卡数、恢复耗时、步时及同一短段墙钟下的进度误差。
 
 平均有效 tokens/s 用新增样本的 loss-mask token 数除以总墙钟。每幸存卡指标使用分段积分的幸存卡秒。分配 GPU-hours 始终按初始 256 卡乘墙钟计算。ETTR 为新增提交数 × 本方法无故障纯计算步时 / 总墙钟。恢复后保持率比较相同保存口径下的稳态吞吐；无故障开销比较等量工作的稳态步时与扣除保存后的 Ckpt 普通 Megatron 步时。`timeline.csv`、`segments.csv`、`loss.csv` 及恢复表保留各自证据。`monotonicity.csv` 逐基线、MTBF、场景和指标列出 8b/14b/32b 的原始加速比、相邻差及 pass/fail/insufficient_data/not_applicable。单次重复不绘制误差条。
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 import re
 
+from config import digest, fault_ranks, weak_trace
+
 
 def uint(value):
     return type(value) is int and value >= 0
@@ -22,6 +24,53 @@ def active_after(previous, killed, active, *, aborted=False):
     if not rank_list(active) or not set(active) <= set(previous) - set(killed) or (not active) != aborted:
         raise ValueError("invalid active_ranks after physical fault")
     return set(active)
+
+
+def validate_continuous_policies(m):
+    """Bind each exported rank sequence to its physical trajectory before indexing it."""
+    by_fingerprint = m.get("continuous_policies", {})
+    if not isinstance(by_fingerprint, dict):
+        raise ValueError("continuous_policies must map trajectory fingerprints to policies")
+    policies = list(by_fingerprint.items())
+    if "continuous_policy" in m:
+        policies.append((None, m["continuous_policy"]))
+    if not policies:
+        return
+    world = m["world_size"]
+    traces = [m["contract"]["continuous_trace"]]
+    if m["model_name"] == "8b":
+        traces.append(weak_trace(fault_ranks(world)))
+    by_hash = {digest(trace): trace for trace in traces}
+    for key, policy in policies:
+        if not isinstance(policy, dict) or policy.get("rule") not in ("rank_trace", "all_survivors"):
+            raise ValueError("unknown continuous policy rule")
+        fingerprint = policy.get("trace_hash", key)
+        if key is not None and (key not in by_hash or key != fingerprint):
+            raise ValueError("continuous policy map key differs from trajectory fingerprint")
+        if policy["rule"] == "all_survivors":
+            if m["case_id"] == "single_gpu" and m["status"] in ("ok", "aborted"):
+                if not m.get("recoveries"):
+                    raise ValueError("missing single fault for all-survivors rule")
+                first = m["recoveries"][0]
+                if not rank_list(first["active_ranks"]) or set(first["active_ranks"]) != set(range(world)) - set(first["failed_ranks"]):
+                    raise ValueError("single fault contradicts all-survivors rule")
+            continue
+        trace = by_hash.get(fingerprint) if isinstance(fingerprint, str) else None
+        after = policy.get("active_after")
+        if trace is None or not isinstance(after, list) or len(after) != len(trace):
+            raise ValueError("rank_trace fingerprint or active_after length differs from trajectory")
+        active = set(range(world))
+        for i, (event, ranks) in enumerate(zip(trace, after)):
+            killed = event["kill_ranks"]
+            previous = active
+            active = active_after(previous, killed, ranks, aborted=not ranks)
+            if previous.isdisjoint(killed) and active != previous:
+                raise ValueError("rank_trace changes active ranks on an idle target")
+            if i == 0 and m["case_id"] == "single_gpu" and m["status"] in ("ok", "aborted") and m.get("recoveries"):
+                observed = m["recoveries"][0]
+                if killed == observed["failed_ranks"] and (not rank_list(observed["active_ranks"])
+                                                          or active != set(observed["active_ranks"])):
+                    raise ValueError("rank_trace active_after contradicts the observed first fault")
 
 
 def witnesses(value):

@@ -9,6 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from config import digest, read_json, validate_spec
+from evidence import validate_continuous_policies
 
 CONTRACT = Path(__file__).with_name("contracts") / "v4"
 
@@ -41,6 +42,9 @@ def validate_document(kind, data):
         validate_spec(data)
         if data["config_id"] != digest({k: v for k, v in data.items() if k != "config_id"}):
             raise ValueError("spec config_id mismatch")
+    else:
+        for record in data.get("records", [data]):
+            validate_continuous_policies(record)
 
 
 if __name__ == "__main__":
