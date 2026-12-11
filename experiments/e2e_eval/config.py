@@ -78,12 +78,17 @@ def read_json(path: str | Path) -> dict:
     return parse_json(Path(path).read_text(encoding="utf-8"))
 
 
-def write_json(path: str | Path, value: object) -> None:
+def write_json(path: str | Path, value: object, *, fsync: bool = False) -> None:
     """Atomically replace a JSON artifact."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+    data = json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    with temp.open("w", encoding="utf-8") as stream:
+        stream.write(data)
+        if fsync:
+            stream.flush()
+            os.fsync(stream.fileno())
     temp.replace(path)
 
 

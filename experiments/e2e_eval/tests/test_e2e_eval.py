@@ -789,14 +789,26 @@ def train():
     ref, plain = setup()
     trace = []
     recorder = SimpleNamespace(rank=0, runtime_identity={}, emit=lambda name, **kw: trace.append((name, kw)))
-    spec = dict(method="soft", gbs=1, faults=[], contract={"recompute":None}, output_dir=str(tmp_path))
+    spec = dict(method="soft", mode=entrypoint.ATOMIC, train_iters=2, gbs=1, faults=[],
+                contract={"recompute":None}, output_dir=str(tmp_path))
     attempt = dict(physical_ranks=[0], next_event=0, attempt=0, directory=str(tmp_path / "attempts/0"))
+    marker = Path(attempt["directory"]) / "terminal_commit.json"
+    fsync = entrypoint.os.fsync
+
+    def check_flushed_marker(fd):
+        assert not marker.exists()
+        assert read_json(marker.with_suffix(".json.tmp")) == {"iteration": 2}
+        fsync(fd)
+
     entrypoint.install_hooks(wrapped, spec, attempt, recorder)
     for i in range(2):
         assert wrapped["train_step"](w, None, iteration=i) == plain["train_step"](ref, None, iteration=i)
         effective.consumed_train_samples = i + 1
-        assert wrapped["training_log"](i + 1) == plain["training_log"](i + 1)
+        with patch.object(entrypoint.os, "fsync", side_effect=check_flushed_marker) as sync:
+            assert wrapped["training_log"](i + 1) == plain["training_log"](i + 1)
+            assert sync.call_count == int(i + 1 == spec["train_iters"])
         assert torch.equal(w, ref)
+    assert read_json(marker) == {"iteration": 2}
     assert [e["consumed_samples"] for name, e in trace if name == "commit"] == [1, 2]
     # The native path launches donor and local waves on the same handle, awaiting each.
     fault = SimpleNamespace(iteration=6, kill_ranks=[13])

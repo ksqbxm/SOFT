@@ -207,7 +207,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                           peak_allocated_bytes=torch.cuda.max_memory_allocated())
             pending.update(previous_commit=now, saved_s=0.0, step=None)
             if spec.get("mode") == ATOMIC and rank == 0 and iteration == spec["train_iters"]:
-                write_json(Path(attempt["directory"]) / "terminal_commit.json", {"iteration": iteration})
+                write_json(Path(attempt["directory"]) / "terminal_commit.json", {"iteration": iteration}, fsync=True)
             if pending["fault"]:
                 recorder.emit("recovery_commit", iteration=iteration, valid=not state["skipped"])
                 pending["fault"] = False

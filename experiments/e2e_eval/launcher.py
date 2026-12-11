@@ -165,17 +165,24 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
         raise
 
 
-def late_fault_request(directory, timeout=5.0):
+def wait_for_marker_mtime(path: Path, timeout: float) -> float | None:
+    """Refresh the shared directory until the published marker is visible or time runs out."""
     deadline = time.monotonic() + timeout
     while True:
-        os.listdir(directory)
-        request = directory / "fault_request.json"
-        if request.exists():
-            return read_json(request)
+        os.listdir(path.parent)
+        try:
+            return path.stat().st_mtime
+        except FileNotFoundError:
+            pass
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
         time.sleep(min(0.1, remaining))
+
+
+def late_fault_request(directory, timeout=5.0):
+    request = directory / "fault_request.json"
+    return read_json(request) if wait_for_marker_mtime(request, timeout) is not None else None
 
 
 def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, timeout):
@@ -208,6 +215,7 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
                    docker=docker_command(spec, attempt, spec_path, attempt_path, 0),
                    torchrun=torch_command(spec, attempt, spec_path, attempt_path, 0, "python3")))
         fault = None
+        terminal_marker = attempt_dir / "terminal_commit.json"
         terminal_seen = None
         visibility_wait = 0.0
         ready_seen = False
@@ -228,10 +236,11 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
                             if history[-1]["loaded_iteration"] != history[-1]["checkpoint_iteration"]:
                                 raise ValueError("loaded iteration differs from checkpoint tracker")
                             restart_start = None
-                    if atomic and terminal_seen is None and (attempt_dir / "terminal_commit.json").exists():
+                    if atomic and terminal_seen is None and terminal_marker.exists():
                         terminal_seen = time.monotonic()
                     request = attempt_dir / "fault_request.json"
                     exit_code = process.poll()
+                    exit_wall_s = time.time() if atomic and exit_code == 0 and terminal_seen is None else None
                     if request.exists():
                         fault = read_json(request)
                     elif exit_code not in (None, 0) and spec["method"] == "ckpt_restart":
@@ -261,9 +270,16 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
         finished_at = time.monotonic() if atomic else None
         write_json(attempt_dir / "exit.json", {"srun_returncode": process.returncode})
         if atomic:
+            source = "supervisor monotonic marker receipt"
             if terminal_seen is not None:
                 lifecycle["teardown_s"] = finished_at - terminal_seen
-            write_json(run / "lifecycle.json", dict(lifecycle, source="supervisor monotonic marker receipt"))
+            elif fault is None and exit_wall_s is not None:
+                terminal_mtime = wait_for_marker_mtime(terminal_marker, 2.0)
+                if terminal_mtime is not None:
+                    lifecycle["teardown_s"] = max(0.05, exit_wall_s - terminal_mtime)
+                    source = ("init_s from supervisor monotonic marker receipt, teardown_s estimated from "
+                              "supervisor exit wall clock minus terminal_commit.json mtime (0.05 s floor)")
+            write_json(run / "lifecycle.json", dict(lifecycle, source=source))
         if fault is None:
             return finish(run, attempt_id, history, process.returncode)
         if atomic:

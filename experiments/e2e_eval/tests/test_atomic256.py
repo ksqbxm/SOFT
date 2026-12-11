@@ -194,6 +194,66 @@ def test_late_fault_refresh(tmp_path, monkeypatch):
     assert clock[0] == pytest.approx(5.2)
 
 
+@pytest.mark.parametrize(
+    "visibility_delay,mtime_age,expected", [(0, -1, 0.05), (0.2, 0.25, 0.25), (None, 0, None)],
+    ids=["visible-at-exit", "delayed-visibility", "missing-marker"],
+)
+def test_fast_srun_exit_terminal_timing(tmp_path, monkeypatch, visibility_delay, mtime_age, expected):
+    import launcher
+
+    manifest = read_json(
+        generate(tmp_path, 32, 1, ATOMIC, models=("8b",), methods=("soft",), cases=("no_fault",))
+    )
+    spec_path = Path(manifest["runs"][0])
+    spec = read_json(spec_path)
+    run = Path(spec["output_dir"])
+    directory = run / "attempts/0"
+    write_json(run / "spec.json", spec)
+    write_generation(spec, 0, list(range(32)), 0, 5, final=True)
+    write_json(directory / "ready.json", {"iteration": 0})
+    (directory / "ranks").mkdir()
+    (directory / "ranks/rank-0.log").write_text("".join(
+        f"iteration {i}/ 5 elapsed time per iteration (ms): 2000 lm loss : 1.0\n" for i in range(1, 6)
+    ))
+
+    marker = directory / "terminal_commit.json"
+    pending = marker.with_suffix(".pending")
+    clock = [0.0]
+    epoch = 1_700_000_000
+
+    def sleep(dt):
+        clock[0] += dt
+        if visibility_delay is not None and clock[0] >= visibility_delay and pending.exists():
+            pending.replace(marker)
+
+    class Process:
+        returncode = None
+
+        def poll(self):
+            if self.returncode is None:
+                target = marker if visibility_delay == 0 else pending
+                write_json(target, {"iteration": 5})
+                launcher.os.utime(target, (epoch - mtime_age, epoch - mtime_age))
+                self.returncode = 0
+            return self.returncode
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", lambda *args, **kwargs: Process())
+    monkeypatch.setattr(launcher.time, "time", lambda: epoch + clock[0])
+    monkeypatch.setattr(launcher.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(launcher.time, "sleep", sleep)
+    nodes = [f"node{i}" for i in range(4)]
+    result = launcher._run_attempts(spec, spec_path, run, nodes, "7", ",".join(nodes), False, 29500, 10)
+    lifecycle = read_json(run / "lifecycle.json")
+    if expected is None:
+        assert result["status"] == "incomplete" and "missing supervisor lifecycle timing" in result["issues"]
+        assert "teardown_s" not in lifecycle and 1 <= clock[0] <= 2
+    else:
+        assert result["status"] == "ok", result["issues"]
+        assert lifecycle["teardown_s"] == pytest.approx(expected)
+        assert "mtime" in lifecycle["source"]
+        assert read_json(run / "measurements/measurements.json")["lifecycle"] == lifecycle
+
+
 def test_shared_snapshot_rejects_changed_prefix_or_shards(tmp_path):
     manifest = read_json(
         generate(

@@ -68,7 +68,9 @@ python $E report @manifests --output-dir $combined
 
 ## 采集和共享检查点
 
-`lifecycle.init_s/teardown_s` 使用监督器观测首个训练启动至 ready、末次提交标记至进程退出的单调时钟，分辨率受 0.1 秒轮询与共享文件可见性影响。排除巡检与离线解析。阶段 `t_s/save_s` 以秒计；恢复条目中的 `wall_s` 包含检测与恢复，SOFT 到首个有效恢复提交，Ckpt 到新 attempt 的 ready。`decision_s/comm_rebuild_s/state_transfer_s/restart_init_s/load_s` 分别保留可验证的阶段证据，加载包含在恢复墙钟内。SOFT 检测为注入到恢复 setup 的同进程间隔。不能独立测量的阶段留 null。步骤保存 loss、计时与数据证据；峰值显存以字节计。SOFT 的 split 门禁核对所有初始 rank 的 RCCL INIT 日志，以及每次恢复后活动 rank 的新通信器日志。
+`lifecycle.init_s/teardown_s` 通常使用监督器观测首个训练启动至 ready、末次提交标记至进程退出的单调时钟，分辨率受 0.1 秒轮询与共享文件可见性影响。如果 `srun` 正常退出时末次提交标记尚不可见，监督器最多补查 2 秒。找到标记后，以观测退出时的墙钟减去标记的 mtime 估算 `teardown_s`，下限为 0.05 秒，并在 `source` 标明估算来源。超时仍缺标记时保留缺测。两段生命周期计时均排除巡检、补查等待和离线解析。
+
+阶段 `t_s/save_s` 以秒计；恢复条目中的 `wall_s` 包含检测与恢复，SOFT 到首个有效恢复提交，Ckpt 到新 attempt 的 ready。`decision_s/comm_rebuild_s/state_transfer_s/restart_init_s/load_s` 分别保留可验证的阶段证据，加载包含在恢复墙钟内。SOFT 检测为注入到恢复 setup 的同进程间隔。不能独立测量的阶段留 null。步骤保存 loss、计时与数据证据；峰值显存以字节计。SOFT 的 split 门禁核对所有初始 rank 的 RCCL INIT 日志，以及每次恢复后活动 rank 的新通信器日志。
 
 每模型唯一写入者为 Ckpt no_fault 的 iter 2。来源保存完成的 tracker、每个 TP/PP 的非空 shard 清单与文件元数据指纹、生产 run、模型/数据指纹、两个完整 GBS 的样本摘要和一次保存耗时。故障运行先校验已发布来源，独立执行两步预热，再核对样本与模型并只读恢复模型、优化器、调度器和 RNG。检查发现不一致即停止。重放保留 attempt 和数据证据，计入耗时但不计新增工作。
 
