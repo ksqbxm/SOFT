@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "SOFT atomic256 observed run or assembled collection",
+  "title": "SOFT atomic v4 observed run or assembled collection",
   "$defs": {
     "record": {
       "type": "object",
@@ -35,7 +35,12 @@
           "const": "atomic256"
         },
         "world_size": {
-          "const": 256
+          "enum": [
+            32,
+            64,
+            128,
+            256
+          ]
         },
         "model_name": {
           "enum": [
@@ -185,14 +190,7 @@
         "applicable_intervals_s": {
           "type": "array",
           "items": {
-            "enum": [
-              600,
-              1800,
-              3600,
-              7200,
-              30960,
-              78480
-            ]
+            "type": "integer"
           },
           "uniqueItems": true,
           "minItems": 1
@@ -281,6 +279,52 @@
               }
             }
           }
+        },
+        {
+          "if": {"properties": {"world_size": {"const": 32}}},
+          "then": {
+            "properties": {
+              "contract": {"properties": {"world_size": {"const": 32}}},
+              "stages": {"items": {"properties": {"initial_gpus": {"const": 32}}}},
+              "applicable_intervals_s": {"items": {"enum": [4800, 14400, 28800, 57600, 247680, 627840]}},
+              "model_name": {"const": "8b"},
+              "case_id": {"enum": ["no_fault", "single_gpu"]}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"world_size": {"const": 64}}},
+          "then": {
+            "properties": {
+              "contract": {"properties": {"world_size": {"const": 64}}},
+              "stages": {"items": {"properties": {"initial_gpus": {"const": 64}}}},
+              "applicable_intervals_s": {"items": {"enum": [2400, 7200, 14400, 28800, 123840, 313920]}},
+              "model_name": {"const": "8b"},
+              "case_id": {"enum": ["no_fault", "single_gpu"]}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"world_size": {"const": 128}}},
+          "then": {
+            "properties": {
+              "contract": {"properties": {"world_size": {"const": 128}}},
+              "stages": {"items": {"properties": {"initial_gpus": {"const": 128}}}},
+              "applicable_intervals_s": {"items": {"enum": [1200, 3600, 7200, 14400, 61920, 156960]}},
+              "model_name": {"const": "8b"},
+              "case_id": {"enum": ["no_fault", "single_gpu"]}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"world_size": {"const": 256}}},
+          "then": {
+            "properties": {
+              "contract": {"properties": {"world_size": {"const": 256}}},
+              "stages": {"items": {"properties": {"initial_gpus": {"const": 256}}}},
+              "applicable_intervals_s": {"items": {"enum": [600, 1800, 3600, 7200, 30960, 78480]}}
+            }
+          }
         }
       ]
     },
@@ -327,7 +371,12 @@
           "minimum": 0
         },
         "initial_gpus": {
-          "const": 256
+          "enum": [
+            32,
+            64,
+            128,
+            256
+          ]
         },
         "alive_gpus": {
           "type": "integer",

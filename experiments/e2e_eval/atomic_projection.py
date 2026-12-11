@@ -17,28 +17,33 @@ from report import write_csv
 from simulate import index_measurements, measurement_key, simulate
 
 
-def continuous(spec, atom, ref):
+def continuous(spec, atom, ref, trace=None):
     """Replay a shared trace. Unknown method-specific rank transitions stay unavailable."""
-    model = model_preset(spec["model_name"], 256, ATOMIC)
-    trace = spec["contract"]["continuous_trace"]
-    m = dict(atom, case_id="continuous4", stages=[ref["stages"][0]], recoveries=[])
-    active = set(range(256))
+    world = spec["world_size"]
+    model = model_preset(spec["model_name"], world, ATOMIC)
     first = atom["recoveries"][0]
+    observed_first = trace is not None and trace[0]["kill_ranks"] == first["failed_ranks"]
+    if trace is None:
+        trace = spec["contract"]["continuous_trace"]
+    m = dict(atom, case_id="continuous4", stages=[ref["stages"][0]], recoveries=[])
+    active = set(range(world))
     policy = atom.get("continuous_policy", {})
     for i, fault in enumerate(trace):
         ranks = fault["kill_ranks"]
         hits = active.intersection(ranks)
-        projected = dict(first, event_id=i, iteration=fault["iteration"], failed_ranks=ranks)
-        if not hits:
+        projected = dict(first, event_id=i, iteration=fault.get("iteration"), failed_ranks=ranks)
+        if i == 0 and observed_first:
+            next_active = first["active_ranks"]
+        elif not hits:
             projected.update(no_active_target=True, wall_s=0, rollback_s=0, recovery_credit_steps=0)
             next_active = sorted(active)
         elif atom["method"] == "ckpt_restart":
             next_active = surviving_ranks(dict(model=model, gbs=spec["gbs"]), sorted(active), ranks)
         elif atom["method"] == "soft" or policy.get("rule") == "all_survivors":
-            if set(first["active_ranks"]) != set(range(256)) - set(first["failed_ranks"]):
+            if set(first["active_ranks"]) != set(range(world)) - set(first["failed_ranks"]):
                 raise ValueError("single fault contradicts all-survivors rule")
             next_active = sorted(active - hits)
-        elif policy.get("rule") == "rank_trace" and len(policy.get("active_after", [])) == 4:
+        elif policy.get("rule") == "rank_trace" and len(policy.get("active_after", [])) == len(trace):
             if policy.get("trace_hash") != digest(trace):
                 raise ValueError("rank transition trace fingerprint mismatch")
             next_active = policy["active_after"][i]
@@ -49,10 +54,12 @@ def continuous(spec, atom, ref):
         m["recoveries"].append(projected)
         if not active:
             m["status"] = "aborted"
-            projected.update(wall_s=None, rollback_s=None, recovery_credit_steps=0)
+            if i != 0 or not observed_first:
+                projected.update(wall_s=None, rollback_s=None, recovery_credit_steps=0)
             break
         post = atom["stages"][1]
-        m["stages"].append(dict(post, t_s=post["t_s"] * len(first["active_ranks"]) / len(active)))
+        step = post["t_s"]
+        m["stages"].append(dict(post, t_s=step * len(first["active_ranks"]) / len(active) if step is not None else None))
     return m
 
 

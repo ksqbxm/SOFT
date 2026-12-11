@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "SOFT atomic256 generated specification",
+  "title": "SOFT atomic v4 generated specification",
   "$defs": {
     "workload": {
       "type": "object",
@@ -65,10 +65,16 @@
           ]
         },
         "world_size": {
-          "const": 256
+          "enum": [
+            32,
+            64,
+            128,
+            256
+          ]
         },
         "gbs": {
           "enum": [
+            32,
             64,
             128,
             256
@@ -219,7 +225,27 @@
           "minItems": 4,
           "maxItems": 4
         }
-      }
+      },
+      "allOf": [
+        {
+          "$ref": "#/$defs/scale"
+        }
+      ]
+    },
+    "scale": {
+      "oneOf": [
+        {"properties": {"world_size": {"const": 32}, "model_name": {"const": "8b"}, "gbs": {"const": 32}}},
+        {"properties": {"world_size": {"const": 64}, "model_name": {"const": "8b"}, "gbs": {"const": 64}}},
+        {"properties": {"world_size": {"const": 128}, "model_name": {"const": "8b"}, "gbs": {"const": 128}}},
+        {
+          "properties": {"world_size": {"const": 256}},
+          "oneOf": [
+            {"properties": {"model_name": {"const": "8b"}, "gbs": {"const": 256}}},
+            {"properties": {"model_name": {"const": "14b"}, "gbs": {"const": 128}}},
+            {"properties": {"model_name": {"const": "32b"}, "gbs": {"const": 64}}}
+          ]
+        }
+      ]
     }
   },
   "type": "object",
@@ -255,7 +281,12 @@
       "const": "atomic256"
     },
     "world_size": {
-      "const": 256
+      "enum": [
+        32,
+        64,
+        128,
+        256
+      ]
     },
     "model_name": {
       "enum": [
@@ -391,6 +422,7 @@
     },
     "gbs": {
       "enum": [
+        32,
         64,
         128,
         256
@@ -459,9 +491,6 @@
               "tp": 4,
               "pp": 4
             }
-          },
-          "gbs": {
-            "const": 256
           },
           "recompute": {
             "const": false
@@ -766,6 +795,9 @@
           }
         }
       }
+    },
+    {
+      "$ref": "#/$defs/scale"
     }
   ]
 }

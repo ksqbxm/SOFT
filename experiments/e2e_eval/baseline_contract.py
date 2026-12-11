@@ -201,6 +201,9 @@ def validate_import(m: dict, spec: dict, reference_evidence: dict | None = None)
                 raise ValueError(f"invalid recovery timing at event {i}")
     if (m["status"] == "aborted") != aborted:
         raise ValueError("inconsistent abort status")
+    if (usable and m["case_id"] == "single_gpu" and m.get("continuous_policy", {}).get("rule") == "all_survivors"
+            and active != alive):
+        raise ValueError("single fault contradicts all-survivors rule")
     needed = len(recs) + int(not aborted)
     if len(stages) > needed or (usable and len(stages) != needed):
         raise ValueError("stage count differs from observed trace")

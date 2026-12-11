@@ -495,7 +495,7 @@ def test_cli_end_to_end_with_missing_measurements_and_dry_runs(tmp_path):
         assert result.returncode == 0, result.stderr
         return result.stdout
 
-    invoke("generate", "--world-size", "64", "--output-dir", output)
+    invoke("generate", "--world-size", "64", "--mode", "formal", "--output-dir", output)
     manifest = output / "manifest.json"
     lines = invoke("run", "--manifest", manifest, "--jobid", "123", "--nodelist", "nodes", "--dry-run").splitlines()
     assert len(lines) == 72

@@ -22,7 +22,7 @@ MODELS = {
     "14b": dict(layers=40, hidden=5120, ffn=17408, heads=40, groups=8, kv=128, tp=4, pp=4),
     "32b": dict(layers=64, hidden=5120, ffn=25600, heads=64, groups=8, kv=128, tp=8, pp=4),
 }
-WORLD_SIZES = (64, 128, 256)
+WORLD_SIZES = (32, 64, 128, 256)
 TOPOLOGY_256 = {"8b": (8, 4), "14b": (4, 8), "32b": (8, 8)}
 ENV = dict(
     PYTHONUNBUFFERED="1", LAUNCH_BACKEND="torchrun", NU_DISABLE_SPLIT_GROUP="1",
@@ -36,6 +36,16 @@ ENV = dict(
 CASES = ("no_fault", "single_gpu", "same_node_double", "cross_node_double", "node_failure", "continuous4")
 METHODS = ("soft", "ckpt_restart")
 INTERVALS = (600, 1800, 3600, 7200, 30960, 78480)
+
+
+def actual_intervals(world):
+    return tuple(d * (256 // world) for d in INTERVALS)
+
+
+def atomic_case(world, name, case):
+    if world == 256:
+        return name == "14b" or case in ("no_fault", "single_gpu")
+    return name == "8b" and case in ("no_fault", "single_gpu")
 
 
 def digest(value: object) -> str:
@@ -156,14 +166,14 @@ def validate_spec(spec: dict) -> None:
     """Check batch, head, layer and fault invariants without GPU imports."""
     atomic = spec["mode"] == ATOMIC
     if atomic:
-        if (spec["world_size"] != 256 or spec["repeat_id"] != 0 or spec["image"] != IMAGE
+        if (spec["repeat_id"] != 0 or spec["image"] != IMAGE
                 or spec["env"] != dict(ENV, NCCL_DEBUG="INFO", NCCL_DEBUG_SUBSYS="INIT")
-                or spec["case_id"] not in ("no_fault", "single_gpu") and spec["model_name"] != "14b"):
+                or not atomic_case(spec["world_size"], spec["model_name"], spec["case_id"])):
             raise ValueError("invalid atomic256 topology, environment or matrix")
     if spec.get("schema_version") != (ATOMIC_VERSION if atomic else SCHEMA_VERSION):
         raise ValueError("regenerate experiment configuration for the selected protocol")
     m, world = spec["model"], spec["world_size"]
-    if world not in WORLD_SIZES or spec["method"] not in METHODS:
+    if world not in WORLD_SIZES or (world == 32 and not atomic) or spec["method"] not in METHODS:
         raise ValueError("unsupported world size or method")
     if m != model_preset(spec["model_name"], world, spec["mode"]):
         raise ValueError("model differs from the reference topology or dimensions")
@@ -204,7 +214,7 @@ def contract(spec: dict) -> dict:
                 measurement_semantics="compact-committed-batch-v3")
     if spec["mode"] == ATOMIC:
         workload.update(measurement_semantics=ATOMIC, lr_decay_iters=18, dataset_iters=18,
-                        continuous_trace=fault_trace(spec["model"], 256, "continuous4", ATOMIC, spec["fault_seed"]),
+                        continuous_trace=fault_trace(spec["model"], spec["world_size"], "continuous4", ATOMIC, spec["fault_seed"]),
                         projection_checkpoint_interval=PAPER_CKPT_INTERVAL, mtbf_s=list(INTERVALS),
                         steady_window=[atomic_window(spec["case_id"], i) for i in range(len(spec["faults"]) + 1)])
     return workload
@@ -242,8 +252,8 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
         env[key] = os.environ.get(key, env[key])
     version = SCHEMA_VERSION
     if mode == ATOMIC:
-        if world != 256 or repeats != 1:
-            raise ValueError("atomic256 requires 256 devices and one repeat")
+        if repeats != 1:
+            raise ValueError("atomic v4 requires one repeat")
         env = dict(ENV, NCCL_DEBUG="INFO", NCCL_DEBUG_SUBSYS="INIT")
         version = ATOMIC_VERSION
     manifest = dict(schema_version=version, output_dir=str(output), world_size=world, mode=mode,
@@ -254,7 +264,7 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
             for case in cases:
                 if name != "14b" and case in ("same_node_double", "cross_node_double", "node_failure"):
                     continue
-                if mode == ATOMIC and case == "continuous4" and name != "14b":
+                if mode == ATOMIC and not atomic_case(world, name, case):
                     continue
                 _, end, interval = run_window(mode, case)
                 for repeat in range(repeats):

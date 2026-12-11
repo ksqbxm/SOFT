@@ -7,7 +7,8 @@ import math
 import statistics
 from collections import defaultdict
 
-from config import ATOMIC, ATOMIC_VERSION, INTERVALS, PAPER_CKPT_INTERVAL, SCHEMA_VERSION, digest
+from config import (ATOMIC, ATOMIC_VERSION, INTERVALS, PAPER_CKPT_INTERVAL,
+                    SCHEMA_VERSION, actual_intervals, digest)
 from evidence import workload_evidence
 
 
@@ -136,7 +137,7 @@ def simulate(measurement: dict, interval_s: float, include_saves: bool = True) -
 
 def paper_intervals(m):
     if m["mode"] == ATOMIC:
-        return INTERVALS
+        return actual_intervals(m["world_size"])
     if m["model_name"] == "14b":
         if m["case_id"] == "continuous4":
             return INTERVALS[:-1]
