@@ -344,6 +344,17 @@ def reconfigure_nonuniform_parallel_process_groups(
         namespace=_ACTIVE_PROCESS_GROUP_NAMESPACE,
         batch_disjoint_groups=force_recreate,
     )[active_group_ranks]
+    if force_recreate:
+        _abort_retired_process_groups_async()
+        with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
+            _abort_threads = list(_NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS)
+        _deadline = time.monotonic() + 25.0
+        for _t in _abort_threads:
+            _rem = max(0.0, _deadline - time.monotonic())
+            if _rem > 0.0:
+                _t.join(timeout=_rem)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     for namespace, new_groups in new_specs.items():
         if namespace == _ACTIVE_PROCESS_GROUP_NAMESPACE:
             continue

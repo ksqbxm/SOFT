@@ -33,7 +33,7 @@ def docker_command(spec: dict, attempt: dict, spec_path: Path, attempt_path: Pat
             "-w", str(ROOT)]
     for key, value in spec["env"].items():
         args += ["-e", f"{key}={value}"]
-    cache = Path(spec["output_dir"]) / "cache"
+    cache = Path("/tmp") / attempt["container_name"]
     for key, subdir in (("XDG_CACHE_HOME", "xdg"), ("TORCH_EXTENSIONS_DIR", "torch_extensions"),
                         ("HF_HOME", "hf"), ("TRITON_CACHE_DIR", "triton")):
         args += ["-e", f"{key}={cache / subdir}"]

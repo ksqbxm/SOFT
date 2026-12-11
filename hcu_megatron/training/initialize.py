@@ -67,6 +67,14 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
         # Manually set the device ids.
         if device_count > 0:
             torch.cuda.set_device(args.local_rank)
+            _prealloc_gb = int(__import__("os").environ.get("NU_PREALLOC_VRAM_GB", "0") or 0)
+            if _prealloc_gb > 0:
+                try:
+                    _bufs = [torch.empty((1024 ** 3,), dtype=torch.float32, device="cuda") for _ in range(_prealloc_gb // 4)]
+                    del _bufs
+                    torch.cuda.reset_peak_memory_stats()
+                except Exception:
+                    pass
             device_id = torch.device(f'cuda:{args.local_rank}')
         else:
             device_id = None

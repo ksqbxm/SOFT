@@ -29,7 +29,7 @@ ENV = dict(
     NCCL_PXN_DISABLE="0", NCCL_PLUGIN_P2P="ib", NCCL_SOCKET_IFNAME="eno1",
     GLOO_SOCKET_IFNAME="eno1", NCCL_NET_PLUGIN="shca", RCCL_PXN_GPU_BALANCE="1",
     SHCA_DEBUG_MASK="0", SHCA_CMR_LOG_LEVEL="1", UCX_IB_NUM_PATHS="1",
-    NU_RECOVERY_WAVE_MB="64", NU_RECOVERY_SYNC_WAVES="0",
+    NU_RECOVERY_WAVE_MB="32", NU_RECOVERY_SYNC_WAVES="1", NU_PREALLOC_VRAM_GB="36", NCCL_DEBUG="WARN", RCCL_DELAY_UNLINK_SHM="1",
 )
 CASES = ("no_fault", "single_gpu", "same_node_double", "cross_node_double", "node_failure", "continuous4")
 METHODS = ("soft", "ckpt_restart")
@@ -244,7 +244,7 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
     --swiglu --normalization RMSNorm --disable-bias-linear --qk-layernorm
     --untie-embeddings-and-output-weights --group-query-attention --num-query-groups 8 --kv-channels 128
     --attention-softmax-in-fp32 --no-masked-softmax-fusion --no-gradient-accumulation-fusion
-    --bf16 --micro-batch-size 1 --context-parallel-size 1 --eval-iters 0 --log-interval 1
+    --bf16 --micro-batch-size 1 --context-parallel-size 1 --eval-iters 0 --eval-interval 100000 --log-interval 1
     --no-align-grad-reduce --optimizer adam --lr 1e-5 --min-lr 1e-6 --lr-decay-style cosine
     --lr-warmup-iters 0 --adam-beta1 0.9 --adam-beta2 0.999 --adam-eps 1e-8
     --weight-decay 0.01 --clip-grad 1 --init-method-std 0.02 --attention-dropout 0.1
