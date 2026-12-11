@@ -20,7 +20,6 @@ from config import (
     external_dir,
     layout,
     read_json,
-    snapshot_dir,
     source_identity,
     surviving_ranks,
     train_argv,
@@ -234,7 +233,7 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
                             history[-1]["launch_to_ready_s"] = now - start
                             history[-1]["loaded_iteration"] = read_json(attempt_dir / "ready.json")["iteration"]
                             if history[-1]["loaded_iteration"] != history[-1]["checkpoint_iteration"]:
-                                raise ValueError("loaded iteration differs from checkpoint tracker")
+                                raise ValueError("loaded iteration differs from the selected checkpoint")
                             restart_start = None
                     if atomic and terminal_seen is None and terminal_marker.exists():
                         terminal_seen = time.monotonic()
@@ -286,12 +285,14 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
             from atomic_checkpoint import verify_snapshot
             receipt = verify_snapshot(spec, run)
             write_json(attempt_dir / "snapshot.json", receipt)
-        tracker = (snapshot_dir(spec) if atomic else run / "checkpoints") / "latest_checkpointed_iteration.txt"
-        if not tracker.exists():
-            raise RuntimeError("fault occurred without a completed checkpoint tracker")
-        saved = int(tracker.read_text().strip())
+            saved = receipt["iteration"]
+        else:
+            tracker = run / "checkpoints" / "latest_checkpointed_iteration.txt"
+            if not tracker.exists():
+                raise RuntimeError("fault occurred without a completed checkpoint tracker")
+            saved = int(tracker.read_text().strip())
         if not 0 < saved <= fault["iteration"]:
-            raise RuntimeError("checkpoint tracker is not a valid rollback point")
+            raise RuntimeError("selected checkpoint is not a valid rollback point")
         history.append(dict(event_id=fault["event_id"], iteration=fault["iteration"],
                             restart_attempt=attempt_id + 1,
                             checkpoint_iteration=saved, failed_ranks=fault["kill_ranks"],

@@ -294,6 +294,17 @@ def test_shared_snapshot_rejects_changed_prefix_or_shards(tmp_path):
     shard.write_bytes(b"changed")
     with pytest.raises(ValueError, match="snapshot"):
         producer_receipt(consumer)
+    for invalid in ("1", "release"):
+        (root / "latest_checkpointed_iteration.txt").write_text(invalid)
+        with pytest.raises(ValueError, match="tracker"):
+            producer_receipt(consumer)
+    (root / "latest_checkpointed_iteration.txt").write_text("5")
+    shard.write_bytes(b"")
+    with pytest.raises(ValueError, match="shards"):
+        producer_receipt(consumer)
+    shard.unlink()
+    with pytest.raises(ValueError, match="shards"):
+        producer_receipt(consumer)
 
 
 def test_projection_uses_one_clock_and_physical_transitions():
@@ -398,16 +409,17 @@ def test_pg_rebuild_drains_retired_groups_before_allocation(timed_out):
         assert calls == ["abort", ("join", 25.0), "empty", "create", "create"]
 
 
-def test_ckpt_fault_from_shared_snapshot_to_verified_commit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("world,model,latest", [(256, "14b", 2), (32, "8b", 5)])
+def test_ckpt_fault_from_shared_snapshot_to_verified_commit(tmp_path, monkeypatch, world, model, latest):
     import launcher
 
     manifest = read_json(
         generate(
             tmp_path,
-            256,
+            world,
             1,
             ATOMIC,
-            models=("14b",),
+            models=(model,),
             methods=("ckpt_restart",),
             cases=("no_fault", "single_gpu"),
         )
@@ -416,7 +428,7 @@ def test_ckpt_fault_from_shared_snapshot_to_verified_commit(tmp_path, monkeypatc
     producer, consumer = map(read_json, (producer_path, consumer_path))
     run = Path(producer["output_dir"])
     write_json(run / "spec.json", producer)
-    write_generation(producer, 0, list(range(256)), 0, 5, final=True)
+    write_generation(producer, 0, list(range(world)), 0, 5, final=True)
 
     def print_losses(directory, start, stop):
         logs = directory / "ranks"
@@ -442,16 +454,21 @@ def test_ckpt_fault_from_shared_snapshot_to_verified_commit(tmp_path, monkeypatc
     adjust_events(attempt_dir, producer=True)
     print_losses(attempt_dir, 1, 5)
     root = snapshot_dir(producer)
-    for tp in range(4):
-        for pp in range(8):
-            shard = root / f"iter_0000002/mp_rank_{tp:02d}_{pp:03d}/model_optim_rng.pt"
-            shard.parent.mkdir(parents=True)
-            shard.write_bytes(b"observed shard fixture")
-    (root / "latest_checkpointed_iteration.txt").write_text("2")
+    for step in sorted({2, latest}):
+        for tp in range(producer["model"]["tp"]):
+            for pp in range(producer["model"]["pp"]):
+                shard = root / f"iter_{step:07d}/mp_rank_{tp:02d}_{pp:03d}/model_optim_rng.pt"
+                shard.parent.mkdir(parents=True)
+                shard.write_text(str(step))
+    tracker = root / "latest_checkpointed_iteration.txt"
+    tracker.write_text(str(latest))
     write_json(run / "lifecycle.json", dict(init_s=10, teardown_s=2, source="synthetic supervisor"))
     write_json(run / "execution.json", dict(attempt=0, history=[], exhausted=False, exit_code=0))
-    observed = parse_run(run)
+    main(["parse", "--run-dir", str(run)])
+    observed = read_json(run / "measurements/measurements.json")
     assert observed["status"] == "ok", observed["issues"]
+    assert read_json(root / "snapshot.json") == observed["snapshot"]
+    assert observed["snapshot"]["iteration"] == 2
     assert observed["snapshot"]["save_s"] == 1.0
 
     commands = []
@@ -460,7 +477,7 @@ def test_ckpt_fault_from_shared_snapshot_to_verified_commit(tmp_path, monkeypatc
     monkeypatch.setattr(launcher.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
     monkeypatch.setattr(Path, "is_relative_to", lambda *args: True)
     monkeypatch.setattr(
-        launcher.preflight, "select_idle", lambda *args: ("7", [f"node{i:02}" for i in range(32)], [])
+        launcher.preflight, "select_idle", lambda *args: ("7", [f"node{i:02}" for i in range(world // 8)], [])
     )
     monkeypatch.setattr(launcher, "source_identity", lambda: {})
 
@@ -470,7 +487,16 @@ def test_ckpt_fault_from_shared_snapshot_to_verified_commit(tmp_path, monkeypatc
             commands.append(plan)
             directory = Path(plan["directory"])
             n = plan["attempt"]
-            a, b = (0, 2) if n == 0 else (2, 7)
+            argv = read_json(directory / "commands.json")["torchrun"]
+            if n:
+                load_dir = Path(argv[argv.index("--load") + 1])
+                step = int(argv[argv.index("--ckpt-step") + 1])
+                assert load_dir == root and step == 2
+                a = int((load_dir / f"iter_{step:07d}/mp_rank_00_000/model_optim_rng.pt").read_text())
+                b = 7
+            else:
+                assert "--load" not in argv and "--ckpt-step" not in argv
+                a, b = 0, 2
             write_generation(consumer, n, plan["physical_ranks"], a, b, final=bool(n))
             print_losses(directory, a + 1, b)
             write_json(directory / "ready.json", {"iteration": a})
@@ -492,6 +518,9 @@ def test_ckpt_fault_from_shared_snapshot_to_verified_commit(tmp_path, monkeypatc
     result = run_spec(consumer_path, None, None)
     assert result["status"] == "ok", result["issues"]
     assert [p["port"] for p in commands] == [29500, 29501]
+    history = read_json(Path(consumer["output_dir"]) / "execution.json")["history"]
+    assert history[0]["loaded_iteration"] == history[0]["checkpoint_iteration"] == 2
+    assert tracker.read_text() == str(latest)
     measured = read_json(Path(consumer["output_dir"]) / "measurements/measurements.json")
     assert measured["snapshot"] == observed["snapshot"]
     rec = measured["recoveries"][0]

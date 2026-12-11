@@ -21,15 +21,20 @@ def prefix(events, gbs):
 
 
 def inventory(root, model):
-    if (root / "latest_checkpointed_iteration.txt").read_text().strip() != "2":
-        raise ValueError("expected completed checkpoint tracker at iteration 2")
+    tracker = (root / "latest_checkpointed_iteration.txt").read_text().strip()
+    try:
+        latest = int(tracker)
+    except ValueError as error:
+        raise ValueError(f"invalid checkpoint tracker: {tracker!r}") from error
+    if latest < 2:
+        raise ValueError(f"checkpoint tracker has not reached iteration 2: {latest}")
     files = sorted((root / "iter_0000002").rglob("*.pt"))
     expected = {
         root / "iter_0000002" / f"mp_rank_{tp:02d}_{pp:03d}" / "model_optim_rng.pt"
         for tp in range(model["tp"])
         for pp in range(model["pp"])
     }
-    if set(files) != expected or any(p.stat().st_size <= 0 for p in files):
+    if set(files) != expected or any(not p.is_file() or p.stat().st_size <= 0 for p in files):
         raise ValueError("incomplete TP/PP model, optimizer and RNG shards")
     return digest([(str(p.relative_to(root)), p.stat().st_size, p.stat().st_mtime_ns) for p in files])
 
