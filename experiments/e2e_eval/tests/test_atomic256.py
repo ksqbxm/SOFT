@@ -78,11 +78,13 @@ def test_cli_matrix_and_empty_coverage(tmp_path):
             and argv[argv.index("--eval-interval") + 1] == "100000"
         )
         assert "--lr-decay-iters" in argv
+        assert "--override-opt_param-scheduler" not in argv
         if spec["method"] == "ckpt_restart":
             assert ("--save" in argv) == (spec["case_id"] == "no_fault")
             if spec["faults"]:
                 restart = train_argv(spec, Path(filename).parent, Path(spec["output_dir"]), load=True)
                 assert Path(restart[restart.index("--load") + 1]) == snapshot_dir(spec)
+                assert "--override-opt_param-scheduler" in restart
         if len(spec["faults"]) == 4:
             assert [f["kill_ranks"] for f in spec["faults"]] == [[22], [39], [64], [101]]
     main(["simulate", "--manifest", str(tmp_path / "manifest.json")])
@@ -466,8 +468,45 @@ def test_pg_rebuild_drains_retired_groups_before_allocation(timed_out):
         assert calls == ["abort", ("join", 25.0), "empty", "create", "create"]
 
 
-@pytest.mark.parametrize("world,model,latest", [(256, "14b", 2), (32, "8b", 5)])
-def test_ckpt_fault_from_shared_snapshot_to_verified_commit(tmp_path, monkeypatch, world, model, latest):
+def test_atomic_restart_restores_scheduler_progress_with_consumer_horizon(tmp_path, monkeypatch):
+    import runpy
+    from types import SimpleNamespace
+
+    from config import ROOT
+
+    # Use Megatron's scheduler on CPU, replacing only its distributed logger.
+    monkeypatch.setitem(sys.modules, "megatron.core.utils", SimpleNamespace(log_single_rank=lambda *args: None))
+    module = runpy.run_path(str(ROOT / "Megatron-LM/megatron/core/optimizer_param_scheduler.py"))
+    scheduler = module["OptimizerParamScheduler"]
+    manifest = read_json(generate(tmp_path, 32, 1, ATOMIC, models=("8b",), methods=("ckpt_restart",),
+                                  cases=("no_fault", "single_gpu")))
+    producer, consumer = map(Path, manifest["runs"])
+
+    def make_scheduler(path, load):
+        spec = read_json(path)
+        argv = train_argv(spec, path.parent, Path(spec["output_dir"]), load=load)
+        batch = int(argv[argv.index("--global-batch-size") + 1])
+        return scheduler(optimizer=SimpleNamespace(param_groups=[{}]), init_lr=0, max_lr=1e-5, min_lr=1e-6,
+                         lr_warmup_steps=0, lr_decay_style="cosine", start_wd=0.01, end_wd=0.01,
+                         lr_decay_steps=int(argv[argv.index("--lr-decay-iters") + 1]) * batch,
+                         wd_incr_steps=int(argv[argv.index("--train-iters") + 1]) * batch, wd_incr_style="constant",
+                         use_checkpoint_opt_param_scheduler=False,
+                         override_opt_param_scheduler="--override-opt_param-scheduler" in argv)
+
+    source = make_scheduler(producer, load=False)
+    source.step(2 * 32)
+    restart = make_scheduler(consumer, load=True)
+    restart.load_state_dict(source.state_dict())
+    assert (source.wd_incr_steps, restart.wd_incr_steps) == (160, 224)
+    assert source.num_steps == restart.num_steps == 64
+    assert source.lr_decay_steps == restart.lr_decay_steps == 18 * 32
+    assert source.optimizer.param_groups == restart.optimizer.param_groups
+
+
+@pytest.mark.parametrize(
+    "world,model,latest,fail_load", [(256, "14b", 2, False), (32, "8b", 5, False), (32, "8b", 5, True)]
+)
+def test_ckpt_fault_from_shared_snapshot_to_verified_commit(tmp_path, monkeypatch, world, model, latest, fail_load):
     import launcher
 
     manifest = read_json(
@@ -549,10 +588,18 @@ def test_ckpt_fault_from_shared_snapshot_to_verified_commit(tmp_path, monkeypatc
                 load_dir = Path(argv[argv.index("--load") + 1])
                 step = int(argv[argv.index("--ckpt-step") + 1])
                 assert load_dir == root and step == 2
+                if fail_load:
+                    self.returncode = 1
+                    (directory / "events").mkdir()
+                    error = dict(event="error", rank=0, attempt=n, sequence=1, clock_id="fixture",
+                                 monotonic_ns=1, wall_ns=1, status="failed", message="scheduler load failed")
+                    (directory / "events/rank-0.jsonl").write_text(json.dumps(error) + "\n")
+                    return
                 a = int((load_dir / f"iter_{step:07d}/mp_rank_00_000/model_optim_rng.pt").read_text())
                 b = 7
             else:
                 assert "--load" not in argv and "--ckpt-step" not in argv
+                assert "--override-opt_param-scheduler" not in argv
                 a, b = 0, 2
             write_generation(consumer, n, plan["physical_ranks"], a, b, final=bool(n))
             print_losses(directory, a + 1, b)
@@ -573,15 +620,50 @@ def test_ckpt_fault_from_shared_snapshot_to_verified_commit(tmp_path, monkeypatc
 
     monkeypatch.setattr(launcher.subprocess, "Popen", Process)
     result = run_spec(consumer_path, None, None)
-    assert result["status"] == "ok", result["issues"]
     assert [p["port"] for p in commands] == [29500, 29501]
-    history = read_json(Path(consumer["output_dir"]) / "execution.json")["history"]
-    assert history[0]["loaded_iteration"] == history[0]["checkpoint_iteration"] == 2
-    assert not (Path(consumer["output_dir"]) / "checkpoints").exists()
+    consumer_run = Path(consumer["output_dir"])
+    execution = read_json(consumer_run / "execution.json")
+    history = execution["history"]
+    assert not (consumer_run / "checkpoints").exists()
     assert tracker.read_text() == str(latest)
-    measured = read_json(Path(consumer["output_dir"]) / "measurements/measurements.json")
+    measured = read_json(consumer_run / "measurements/measurements.json")
     assert measured["snapshot"] == observed["snapshot"]
     rec = measured["recoveries"][0]
+    if world == 32:
+        assert rec["failed_ranks"] == [13]
+        assert rec["active_ranks"] == history[0]["active_ranks"] == commands[1]["physical_ranks"]
+        assert rec["active_ranks"] == list(range(16, 32))
+        main(["report", "--manifest", str(tmp_path / "manifest.json"), "--no-plots"])
+        rows = [r for r in read_json(tmp_path / "simulation/results.json")["rows"] if r["method"] == "ckpt_restart"]
+        assert len(rows) == 6
+        for row in rows:
+            if fail_load:
+                assert row["status"] == "failed" and row["effective_tokens_per_s"] is None and row["ettr"] is None
+            else:
+                assert row["status"] == "ok" and row["events"][0]["active_gpus"] == 16
+    if fail_load:
+        assert result["status"] == "failed" and "loaded_iteration" not in history[0]
+        assert rec["wall_s"] is None and rec["rollback_s"] is None and rec["load_s"] is None
+        assert measured["progress_highwater"] == 2
+        assert measured["error_evidence"][0]["message"] == "scheduler load failed"
+        assert any("loaded_iteration" in issue for issue in result["issues"])
+        assert not any("invalid active_ranks" in issue for issue in result["issues"])
+        return
+    assert result["status"] == "ok", result["issues"]
+    assert history[0]["loaded_iteration"] == history[0]["checkpoint_iteration"] == 2
     assert rec["rollback_steps"] == 0 and rec["load_s"] == 4 and rec["restart_init_s"] == 6
     assert rec["recovery_peak_bytes"] == 1234 and measured["progress_highwater"] == 7
     assert measured["stages"][1]["window_iterations"] == [5, 6, 7]
+    if world == 32:
+        assert (measured["stages"][1]["alive_gpus"], measured["stages"][1]["active_gpus"]) == (31, 16)
+        # This set excludes rank 13 but mixes two incomplete TP x PP replicas.
+        history[0]["active_ranks"][0] = 0
+        write_json(consumer_run / "execution.json", execution)
+        rejected = parse_run(consumer_run)
+        assert rejected["status"] == "incomplete"
+        assert "event 0: invalid active_ranks after physical fault" in rejected["issues"]
+        assert rejected["recoveries"][0]["active_ranks"] is None
+        history[0]["active_ranks"] = list(range(16, 32))
+        history[0]["loaded_iteration"] = history[0]["checkpoint_iteration"] = 1
+        write_json(consumer_run / "execution.json", execution)
+        assert "checkpoint fault evidence differs from trace at event 0" in parse_run(consumer_run)["issues"]

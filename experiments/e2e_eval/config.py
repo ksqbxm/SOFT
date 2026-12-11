@@ -349,7 +349,9 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
         if spec["case_id"] == "no_fault":
             args += ["--save", str(snapshot_dir(spec)), "--save-interval", "2"]
         if load:
-            args += ["--load", str(snapshot_dir(spec)), "--ckpt-step", "2", "--exit-on-missing-checkpoint"]
+            # Restore consumed samples from iter 2 using the fault run's longer scheduler horizon.
+            args += ["--load", str(snapshot_dir(spec)), "--ckpt-step", "2", "--exit-on-missing-checkpoint",
+                     "--override-opt_param-scheduler"]
     else:
         args += ["--ckpt-format", "torch", "--save", str(run_dir / "checkpoints"),
                  "--save-interval", str(spec["checkpoint_interval"])]

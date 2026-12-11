@@ -461,9 +461,9 @@ def parse_attempts(run: Path, spec: dict):
                 evidence["failed_ranks"] != f["kill_ranks"]
                 or evidence["iteration"] != f["iteration"]
                 or evidence["restart_attempt"] != attempt_id + 1
+                or (spec["mode"] == ATOMIC and evidence["checkpoint_iteration"] != 2)
                 or not starts
                 or not targets
-                or evidence["active_ranks"] != surviving_ranks(spec, sorted(previous), f["kill_ranks"])
             ):
                 issues.append(f"checkpoint fault evidence differs from trace at event {k}")
             if spec["mode"] == ATOMIC:
@@ -479,6 +479,9 @@ def parse_attempts(run: Path, spec: dict):
                 for e in primary
             ):
                 issues.append(f"missing source checkpoint for event {k}")
+            # The supervisor selects physical replicas before any worker loads the checkpoint.
+            if evidence["active_ranks"] == surviving_ranks(spec, sorted(previous), f["kill_ranks"]):
+                rec["active_ranks"] = evidence["active_ranks"]
             loaded = evidence.get("loaded_iteration")
             if loaded is not None:
                 replay = [
@@ -492,7 +495,6 @@ def parse_attempts(run: Path, spec: dict):
                     net_s=evidence.get("recovery_wall_s"),
                     rollback_steps=lost,
                     restart_attempt=evidence["restart_attempt"],
-                    active_ranks=evidence["active_ranks"],
                 )
                 if loaded != evidence.get("checkpoint_iteration") or lost < 0:
                     issues.append(f"invalid loaded checkpoint evidence for event {k}")
@@ -509,8 +511,8 @@ def parse_attempts(run: Path, spec: dict):
                 ):
                     rec["rollback_s"] = sum(e["duration_s"] for e in replay)
                 rec["timing_source"] = evidence["timing_source"]
-            elif not evidence["active_ranks"]:
-                rec.update(aborted=True, active_ranks=[])
+            elif rec["active_ranks"] == []:
+                rec["aborted"] = True
         elif noop:
             rec.update(wall_s=0.0, net_s=0.0, rollback_s=0.0, rollback_steps=0, no_active_target=True)
         if not rec.get("no_active_target") and (starts or evidence):
@@ -667,11 +669,14 @@ def parse_attempts(run: Path, spec: dict):
             if highwater != begin:
                 issues.append("abort does not match last committed iteration")
             break
-        if evidence and loaded is not None:
+        if spec["method"] == "ckpt_restart" and evidence:
             attempt_id += 1
             placement = sorted(active)
-            begin = loaded
-            check_ready(loaded)
+            begin = evidence["checkpoint_iteration"]
+            check_ready(begin)
+            if loaded is None:
+                issues.append(f"missing supervisor loaded_iteration for restart attempt {attempt_id}")
+                break
     stopped = {h["restart_attempt"] - 1 for h in history.values()}
     covered_abort = any(r.get("reason") == "native planner: COVERAGE_GAP" for r in recoveries)
     invalid = any(
