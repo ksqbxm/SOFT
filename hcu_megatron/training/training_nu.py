@@ -747,6 +747,7 @@ def pretrain(
         if (
             not cfg_container.validation.skip_train
             and cfg_container.checkpoint.save
+            and cfg_container.checkpoint.save_interval
             and iteration != 0
             and iteration % cfg_container.checkpoint.save_interval != 0
         ):

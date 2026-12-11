@@ -175,6 +175,63 @@ def test_job_and_node_selection():
         idle_nodes("\n".join(rows), nodes, 3)
 
 
+def test_optional_save_interval_in_training_loops():
+    import ast
+    from types import SimpleNamespace
+
+    from config import ROOT
+
+    # Exercise the production conditions without importing the GPU training runtime.
+    def save_interval_guard(filename, function):
+        path = ROOT / "hcu_megatron/training" / filename
+        tree = ast.parse(path.read_bytes())
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == function)
+        guards = [node.test for node in ast.walk(fn) if isinstance(node, ast.If)]
+        condition, = [guard for guard in guards if any(
+            getattr(attr, "attr", None) == "save_interval" for attr in ast.walk(guard)
+        )]
+        return compile(ast.Expression(condition), str(path), "eval")
+
+    sample_time = save_interval_guard("training.py", "train_step")
+    for enabled, interval, step, expected in (
+        (False, None, 10, False), (True, None, 10, False), (True, 0, 10, False),
+        (False, 20, 30, False), (True, 20, 30, True), (True, 20, 31, False),
+    ):
+        args = SimpleNamespace(enable_dynamic_grad_comp=enabled, save_interval=interval, curr_iteration=step)
+        assert bool(eval(sample_time, {"args": args})) == expected
+
+    final_save = save_interval_guard("training_nu.py", "pretrain")
+    for interval, step, expected in ((None, 5, False), (0, 5, False), (2, 4, False), (2, 5, True)):
+        cfg = SimpleNamespace(validation=SimpleNamespace(skip_train=False),
+                              checkpoint=SimpleNamespace(save="checkpoints", save_interval=interval))
+        assert bool(eval(final_save, {"cfg_container": cfg, "iteration": step})) == expected
+
+
+@pytest.mark.parametrize("method", ["ckpt_restart", "soft"])
+def test_host_creates_only_enabled_checkpoint_directory_before_slurm(tmp_path, monkeypatch, method):
+    import launcher
+
+    manifest = read_json(generate(tmp_path, 32, 1, ATOMIC, models=("8b",), methods=(method,), cases=("no_fault",)))
+    path = Path(manifest["runs"][0])
+    run = Path(read_json(path)["output_dir"])
+    preview = run_spec(path, None, None, dry_run=True)
+    assert not run.exists()
+
+    def select_idle(*args):
+        if method == "ckpt_restart":
+            argv = preview["training_argv"]
+            directory = Path(argv[argv.index("--save") + 1])
+            assert directory == run / "checkpoints" and directory.is_dir()
+            write_json(directory / "snapshot.json", {"iteration": 2})
+        else:
+            assert not (run / "checkpoints").exists()
+        raise ValueError("synthetic preflight stop")
+
+    monkeypatch.setattr(Path, "is_relative_to", lambda *args: True)
+    monkeypatch.setattr(launcher.preflight, "select_idle", select_idle)
+    assert run_spec(path, None, None)["issues"] == ["synthetic preflight stop"]
+
+
 def test_late_fault_refresh(tmp_path, monkeypatch):
     import launcher
 
@@ -520,6 +577,7 @@ def test_ckpt_fault_from_shared_snapshot_to_verified_commit(tmp_path, monkeypatc
     assert [p["port"] for p in commands] == [29500, 29501]
     history = read_json(Path(consumer["output_dir"]) / "execution.json")["history"]
     assert history[0]["loaded_iteration"] == history[0]["checkpoint_iteration"] == 2
+    assert not (Path(consumer["output_dir"]) / "checkpoints").exists()
     assert tracker.read_text() == str(latest)
     measured = read_json(Path(consumer["output_dir"]) / "measurements/measurements.json")
     assert measured["snapshot"] == observed["snapshot"]

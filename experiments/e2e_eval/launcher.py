@@ -125,6 +125,10 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
                 raise ValueError(f"cluster code/config/output must be under the configured shared mount: {path}")
         run.mkdir(parents=True, exist_ok=False)
         write_json(run / "spec.json", spec)
+        training_args = train_argv(spec, spec_path.parent, run)
+        if "--save" in training_args:
+            # Keep the save directory host-owned so the supervisor can publish snapshot.json.
+            Path(training_args[training_args.index("--save") + 1]).mkdir(parents=True, exist_ok=True)
     count = spec["world_size"] // 8
     probe = []
     try:

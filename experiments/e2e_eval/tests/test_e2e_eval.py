@@ -455,7 +455,7 @@ def test_supervisor_restart_uses_actual_checkpoint_and_maps_nodes(tmp_path, monk
             self.returncode = 1 if attempt["attempt"] == 0 else 0
             if attempt["attempt"] == 0:
                 write_generation(spec, 0, attempt["physical_ranks"], 0, 6, final=False)
-                (run / "checkpoints").mkdir()
+                assert (run / "checkpoints").is_dir()
                 (run / "checkpoints/latest_checkpointed_iteration.txt").write_text("4")
                 write_json(directory / "fault_request.json", spec["faults"][0])
                 write_json(directory / "ready.json", {"iteration": 0})

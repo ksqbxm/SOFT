@@ -1373,7 +1373,7 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
     if args.empty_unused_memory_level >= 1:
         torch.cuda.empty_cache()
 
-    if args.curr_iteration % args.save_interval == 10 and args.enable_dynamic_grad_comp:
+    if args.enable_dynamic_grad_comp and args.save_interval and args.curr_iteration % args.save_interval == 10:
         total_time = config.timers('edgc-backward-compute', log_level=0).elapsed(reset=True) * 1000.0
         args.per_microbatch_time = total_time / get_num_microbatches()
 
