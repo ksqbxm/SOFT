@@ -1,6 +1,7 @@
 """Read bare hy-smi tables on every allocated node before starting any container."""
 
 import argparse
+import getpass
 import json
 import re
 import subprocess
@@ -8,6 +9,60 @@ import sys
 from pathlib import Path
 
 from config import external_dir, write_json
+
+IDLE_SCRIPT = "/public/home/qianyj1/harry/lxh/e2e_runs/check_idle.py"
+BLACKLIST = set("a12r1n09 a14r4n12 a14r4n14 a14r4n15 a14r4n17 f14r1n11 a12r3n01 a12r3n02 a12r4n05".split())
+
+
+def allocation(table, count, jobid=None):
+    eligible = []
+    for line in table.splitlines():
+        job, size, hosts = line.split()
+        if job.isdecimal() and int(size) >= count and (jobid is None or jobid == job):
+            eligible.append((int(size), int(job), hosts))
+    if not eligible:
+        raise ValueError(f"no eligible RUNNING allocation with {count} nodes")
+    size, job, hosts = max(eligible)
+    return str(job), size, hosts
+
+
+def idle_nodes(output, expected, count):
+    states = {}
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or parts[0] in states:
+            raise ValueError("invalid or duplicate check_idle node record")
+        states[parts[0]] = parts[1]
+    if set(states) != set(expected):
+        raise ValueError("check_idle did not report the selected allocation exactly once")
+    idle = sorted(node for node in states if states[node] == "TRUE_IDLE" and node not in BLACKLIST)
+    if len(idle) < count:
+        raise ValueError(f"only {len(idle)} eligible idle nodes; need {count}")
+    return idle[:count]
+
+
+def idle_command(job, hosts, count):
+    return ["srun", "--overlap", f"--jobid={job}", "-w", hosts, "-N", str(count),
+            "--ntasks-per-node=1", "python3", IDLE_SCRIPT]
+
+
+def select_idle(run, count, jobid, nodelist):
+    table = subprocess.check_output(["squeue", "-h", "-u", getpass.getuser(), "-t", "RUNNING",
+                                     "-o", "%i %D %N"], text=True)
+    job, size, hosts = allocation(table, count, jobid)
+    nodes = nodes_for(hosts, size)
+    if nodelist:
+        subset = subprocess.check_output(["scontrol", "show", "hostnames", nodelist], text=True).split()
+        if not subset or not set(subset) <= set(nodes) or len(subset) != len(set(subset)):
+            raise ValueError("requested nodes outside allocation or duplicated")
+        nodes, hosts = subset, nodelist
+    argv = idle_command(job, hosts, len(nodes))
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+    write_json(run / "preflight/probe.json", dict(job=job, argv=argv, stdout=result.stdout,
+                                                  stderr=result.stderr, exit_code=result.returncode))
+    if result.returncode:
+        raise ValueError(f"check_idle exited {result.returncode}")
+    return job, idle_nodes(result.stdout, nodes, count), argv
 
 
 def devices(table):

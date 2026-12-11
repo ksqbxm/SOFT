@@ -377,7 +377,7 @@ def write_generation(spec, attempt, ranks, start, stop, *, final):
                 if soft:
                     add("training_groups_end", now, iteration=i, duration_s=0.75)
         if final and not (soft and physical in killed):
-            add("process_complete", stop * 3)
+            add("process_complete", max(stop * 3, now + 1))
         (directory / "events" / f"rank-{rank}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
 
 

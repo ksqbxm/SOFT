@@ -9,11 +9,31 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
-from config import (PAPER_CKPT_INTERVAL, parallel_identity, parse_json,
-                    read_json, surviving_ranks, validate_spec, write_json)
-from evidence import (active_after, boolean, fields, formal_window, net_pause,
-                      rank_list, seconds, string, uint, validate_event,
-                      workload_evidence)
+from config import (
+    ATOMIC,
+    PAPER_CKPT_INTERVAL,
+    atomic_window,
+    digest,
+    parallel_identity,
+    parse_json,
+    read_json,
+    surviving_ranks,
+    validate_spec,
+    write_json,
+)
+from evidence import (
+    active_after,
+    boolean,
+    fields,
+    formal_window,
+    net_pause,
+    rank_list,
+    seconds,
+    string,
+    uint,
+    validate_event,
+    workload_evidence,
+)
 
 ITERATION = re.compile(r"iteration\s+(\d+)/\s*\d+.*?elapsed time per iteration \(ms\):\s*(\d+(?:\.\d+)?)")
 
@@ -232,6 +252,11 @@ def measured_stages(spec, commits, events, primary):
         ]
         window = (formal_window(rows, spec["contract"]["steady_window"]) if spec["mode"] == "formal"
                   else rows[5:10] if len(rows) >= 10 else [])
+        if spec["mode"] == ATOMIC:
+            wanted = atomic_window(spec["case_id"], k)
+            window = [e for e in rows if e["iteration"] in wanted]
+            if [e["iteration"] for e in window] != wanted:
+                window = []
         tokens = statistics.mean(e["effective_tokens"] for e in window) / spec["gbs"] if window else None
         peaks = [
             e["peak_allocated_bytes"]
@@ -441,7 +466,13 @@ def parse_attempts(run: Path, spec: dict):
                 or evidence["active_ranks"] != surviving_ranks(spec, sorted(previous), f["kill_ranks"])
             ):
                 issues.append(f"checkpoint fault evidence differs from trace at event {k}")
-            if not any(
+            if spec["mode"] == ATOMIC:
+                from atomic_checkpoint import check_receipt
+                try:
+                    check_receipt(spec, run, attempt_id)
+                except (ValueError, OSError, KeyError) as error:
+                    issues.append(f"invalid shared snapshot: {error}")
+            elif not any(
                 e["event"] == "checkpoint_end"
                 and e["attempt"] == attempt_id
                 and e["iteration"] == evidence["checkpoint_iteration"]
@@ -563,6 +594,13 @@ def parse_attempts(run: Path, spec: dict):
         rec["recovery_peak_bytes"] = max(peaks, default=None)
         if spec["method"] == "soft" and rec.get("recovery_credit_steps") and (not timings or not peaks):
             issues.append(f"missing recovery decision timing or peak memory for event {k}")
+        if spec["mode"] == ATOMIC and loaded is not None:
+            ready_peaks = [e.get("peak_allocated_bytes") for e in events if e["event"] == "train_ready"
+                           and e["attempt"] == evidence["restart_attempt"]]
+            if ready_peaks and all(uint(p) for p in ready_peaks):
+                rec["recovery_peak_bytes"] = max(ready_peaks)
+            else:
+                issues.append(f"missing restart peak memory at event {k}")
         rec["load_s"] = next(
             (
                 e["duration_s"]
@@ -598,8 +636,17 @@ def parse_attempts(run: Path, spec: dict):
             else None,
             rollback_loss_s=rec["rollback_s"],
         )
+        if spec["mode"] == ATOMIC and clock_rank is not None:
+            start = next((s for s in starts if s["rank"] == clock_rank), None)
+            setup = next((e for e in events if e["event"] == "recovery_setup_start"
+                          and e.get("iteration") == f["iteration"] and e["rank"] == clock_rank
+                          and start and e["clock_id"] == start["clock_id"]
+                          and e["sequence"] > start["sequence"]), None)
+            if setup:
+                rec["detection_s"] = (setup["monotonic_ns"] - start["monotonic_ns"]) / 1e9
         rec["phases_disjoint"] = True
         rec["phase_sources"] = dict(
+            detection_s="injected fault to recovery setup on the same survivor clock",
             decision_s="native decide_ms",
             comm_rebuild_s="timing rank world rebuild plus training and active group installation",
             state_transfer_s="checkpoint load"
@@ -669,6 +716,18 @@ def parse_attempts(run: Path, spec: dict):
         issues.append("exhaustion differs from verified checkpoint abort")
     if aborted_at is not None and status.get("attempt") != attempt_id:
         issues.append("abort does not match terminal attempt")
+    if spec["mode"] == ATOMIC:
+        for i, stage in enumerate(needed_stages):
+            if stage["window_iterations"] != atomic_window(spec["case_id"], i):
+                issues.append(f"missing required atomic window at stage {i}")
+        if spec["method"] == "ckpt_restart":
+            saves = [e["iteration"] for e in primary if e["event"] == "checkpoint_end"]
+            if spec["case_id"] == "no_fault":
+                per_rank = [e["rank"] for e in events if e["event"] == "checkpoint_end" and e["iteration"] == 2]
+                if sorted(per_rank) != list(range(spec["world_size"])):
+                    issues.append("incomplete checkpoint save evidence across ranks")
+            if saves != ([2] if spec["case_id"] == "no_fault" else []):
+                issues.append("incorrect atomic checkpoint save schedule")
     if formal and any(s["t_s"] is None for s in needed_stages):
         issues.append("insufficient ordinary steps after warmup in a required stage")
     if any(
@@ -700,6 +759,59 @@ def parse_attempts(run: Path, spec: dict):
     ), events, commits
 
 
+def atomic_evidence(spec, run, result):
+    lifecycle_path = run / "lifecycle.json"
+    lifecycle = read_json(lifecycle_path) if lifecycle_path.exists() else {}
+    usable = result["status"] in ("ok", "aborted")
+    issues = result["issues"]
+    result["lifecycle"] = {k: lifecycle.get(k) for k in ("init_s", "teardown_s", "source")}
+    if usable and (not seconds(lifecycle.get("init_s")) or
+                   result["status"] == "ok" and not seconds(lifecycle.get("teardown_s"))):
+        issues.append("missing supervisor lifecycle timing")
+    result["fault_steps"] = [f["inject_step"] for f in spec["faults"]]
+    result["workload_id"] = digest(spec["contract"])
+    result["kind"] = "validation" if spec["case_id"] == "continuous4" else "atomic"
+    if spec["method"] == "soft" and spec["faults"]:
+        observed, split = set(), set()
+        rebuilt = defaultdict(set)
+        for path in (run / "attempts/0/ranks").glob("rank-*.log"):
+            rank = int(path.stem.split("-")[-1])
+            event_id = None
+            for line in lines(path):
+                lower = line.lower()
+                marker = re.fullmatch(r"atomic256 recovery event (\d+)", line.strip())
+                if marker:
+                    event_id = int(marker[1])
+                if "init complete" in lower and ("nccl info" in lower or "rccl info" in lower):
+                    if event_id is None:
+                        observed.add(rank)
+                    else:
+                        rebuilt[event_id].add(rank)
+                if "nocolor split" in lower or "split from parent comm" in lower:
+                    split.add(rank)
+        result["split_gate"] = dict(observed_ranks=sorted(observed), split_ranks=sorted(split),
+                                    ranks_with_split=len(split),
+                                    rebuilt_ranks={str(i): sorted(v) for i,v in rebuilt.items()})
+        missing = any(not set(rec["active_ranks"] or []) <= rebuilt[rec["event_id"]]
+                      for rec in result["recoveries"] if not rec.get("no_active_target"))
+        if usable and (missing or split or observed != set(range(spec["world_size"]))):
+            issues.append("split detected or incomplete per-rank RCCL INIT diagnostic coverage")
+    if usable and any(step["loss"] is None for step in result["steps"]
+                      if not step["recovery"] and not step["replay"]):
+        issues.append("missing native loss for ordinary commit")
+    for rec in result["recoveries"]:
+        rec["inject_step"] = rec["iteration"] + 1
+        rec["missing_phase_reasons"] = {k: "no independent same-clock measurement" for k in
+            ("detection_s", "decision_s", "comm_rebuild_s", "state_transfer_s", "restart_init_s", "load_s")
+            if rec.get(k) is None}
+    if spec["method"] == "ckpt_restart" and spec["faults"] and result.get("recoveries"):
+        file = run / "attempts/0/snapshot.json"
+        if file.exists():
+            result["snapshot"] = read_json(file)
+    if usable and issues:
+        result["status"] = "incomplete"
+
+
 def parse_run(run: Path) -> dict:
     """Export the observed outcome, including runs stopped before any training."""
     spec = read_json(run / "spec.json")
@@ -715,6 +827,15 @@ def parse_run(run: Path) -> dict:
                                         "case_id", "repeat_id", "config_id", "mode", "contract", "checkpoint_interval")})
     result.update(source_run=str(run), parallel_identity=parallel_identity(spec))
     add_step_metrics(result, commits)
+    if spec["mode"] == ATOMIC:
+        atomic_evidence(spec, run, result)
+        if result["status"] == "ok" and spec["method"] == "ckpt_restart" and spec["case_id"] == "no_fault":
+            from atomic_checkpoint import publish_snapshot
+            try:
+                result["snapshot"] = publish_snapshot(spec, result, events)
+            except (OSError, ValueError) as error:
+                result["status"] = "incomplete"
+                result["issues"].append(f"invalid checkpoint: {error}")
     combined = run / "measurements" / "events.jsonl"
     combined.parent.mkdir(parents=True, exist_ok=True)
     with combined.open("w", encoding="utf-8") as stream:

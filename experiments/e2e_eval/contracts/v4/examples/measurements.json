@@ -1,0 +1,216 @@
+{
+  "schema_version": 4,
+  "mode": "atomic256",
+  "world_size": 256,
+  "model_name": "14b",
+  "case_id": "no_fault",
+  "repeat_id": 0,
+  "config_id": "97810461d3133309fa1b06386b8750850fd889054e4e073f6a65d24a623cd1cc",
+  "workload_id": "421025e69f5a67e17d2ff46c476019ce44e2e5b3dcba7539a815d9f17de70903",
+  "checkpoint_interval": 20,
+  "method": "chameleon",
+  "kind": "atomic",
+  "status": "ok",
+  "parallel_identity": {
+    "tp": 1,
+    "pp": 16,
+    "dp": 16
+  },
+  "contract": {
+    "model": {
+      "layers": 40,
+      "hidden": 5120,
+      "ffn": 17408,
+      "heads": 40,
+      "groups": 8,
+      "kv": 128
+    },
+    "model_name": "14b",
+    "world_size": 256,
+    "gbs": 128,
+    "mbs": 1,
+    "seq_length": 2048,
+    "dtype": "bf16",
+    "seed": 1234,
+    "tokenizer": "/public/home/qianyj1/yuhui/models/Qwen3-8B",
+    "data_path": "/public/home/qianyj1/yuhui/data/qwen-alpaca/alpaca_text_document",
+    "split": "98,1,1",
+    "recompute": {
+      "granularity": "full",
+      "method": "uniform",
+      "num_layers": 1
+    },
+    "steady_window": [
+      [
+        3,
+        4,
+        5
+      ]
+    ],
+    "fault_trace_hash": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "architecture": {
+      "position": "rope",
+      "rotary_base": 1000000,
+      "attention": "GQA",
+      "activation": "swiglu",
+      "normalization": "RMSNorm",
+      "qk_layernorm": true,
+      "bias_linear": false,
+      "tied_embeddings": false,
+      "attention_softmax_in_fp32": true
+    },
+    "optimizer": {
+      "name": "adam",
+      "lr": 1e-05,
+      "min_lr": 1e-06,
+      "betas": [
+        0.9,
+        0.999
+      ],
+      "eps": 1e-08,
+      "weight_decay": 0.01,
+      "clip_grad": 1,
+      "decay": "cosine",
+      "warmup_iters": 0,
+      "init_std": 0.02,
+      "hidden_dropout": 0.1,
+      "attention_dropout": 0.1
+    },
+    "measurement_semantics": "atomic256",
+    "lr_decay_iters": 18,
+    "dataset_iters": 18,
+    "continuous_trace": [
+      {
+        "event_id": 0,
+        "iteration": 2,
+        "kill_ranks": [
+          22
+        ],
+        "inject_step": 3
+      },
+      {
+        "event_id": 1,
+        "iteration": 6,
+        "kill_ranks": [
+          39
+        ],
+        "inject_step": 7
+      },
+      {
+        "event_id": 2,
+        "iteration": 10,
+        "kill_ranks": [
+          64
+        ],
+        "inject_step": 11
+      },
+      {
+        "event_id": 3,
+        "iteration": 14,
+        "kill_ranks": [
+          101
+        ],
+        "inject_step": 15
+      }
+    ],
+    "projection_checkpoint_interval": 20,
+    "mtbf_s": [
+      600,
+      1800,
+      3600,
+      7200,
+      30960,
+      78480
+    ]
+  },
+  "progress_highwater": 5,
+  "applicable_intervals_s": [
+    600,
+    1800,
+    3600,
+    7200,
+    30960,
+    78480
+  ],
+  "lifecycle": {
+    "init_s": 10.0,
+    "teardown_s": 2.0,
+    "source": "synthetic example"
+  },
+  "issues": [],
+  "fault_steps": [],
+  "recoveries": [],
+  "evidence_identity": {
+    "input_sha256": {
+      "example": "synthetic"
+    },
+    "effective_model": {
+      "example": "fixture"
+    },
+    "sample_anchors": {
+      "0": "synthetic"
+    }
+  },
+  "stages": [
+    {
+      "t_s": 2.0,
+      "save_s": null,
+      "window_iterations": [
+        3,
+        4,
+        5
+      ],
+      "valid_steps": 5,
+      "initial_gpus": 256,
+      "alive_gpus": 256,
+      "active_gpus": 256,
+      "gpu_retention_ratio": 1.0,
+      "active_fraction_of_initial": 1.0,
+      "gbs": 128,
+      "gbs_consistent": true,
+      "effective_tokens_per_sample": 2047
+    }
+  ],
+  "steps": [
+    {
+      "iteration": 1,
+      "compute_s": 2.0,
+      "commit_interval_s": 2.0,
+      "loss": 1.0,
+      "batch_verified": true,
+      "gbs_consistent": true
+    },
+    {
+      "iteration": 2,
+      "compute_s": 2.0,
+      "commit_interval_s": 2.0,
+      "loss": 1.0,
+      "batch_verified": true,
+      "gbs_consistent": true
+    },
+    {
+      "iteration": 3,
+      "compute_s": 2.0,
+      "commit_interval_s": 2.0,
+      "loss": 1.0,
+      "batch_verified": true,
+      "gbs_consistent": true
+    },
+    {
+      "iteration": 4,
+      "compute_s": 2.0,
+      "commit_interval_s": 2.0,
+      "loss": 1.0,
+      "batch_verified": true,
+      "gbs_consistent": true
+    },
+    {
+      "iteration": 5,
+      "compute_s": 2.0,
+      "commit_interval_s": 2.0,
+      "loss": 1.0,
+      "batch_verified": true,
+      "gbs_consistent": true
+    }
+  ]
+}

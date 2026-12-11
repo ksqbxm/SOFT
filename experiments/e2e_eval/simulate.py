@@ -7,7 +7,7 @@ import math
 import statistics
 from collections import defaultdict
 
-from config import INTERVALS, PAPER_CKPT_INTERVAL, SCHEMA_VERSION, digest
+from config import ATOMIC, ATOMIC_VERSION, INTERVALS, PAPER_CKPT_INTERVAL, SCHEMA_VERSION, digest
 from evidence import workload_evidence
 
 
@@ -40,8 +40,8 @@ def simulate(measurement: dict, interval_s: float, include_saves: bool = True) -
     if m["method"] == "chameleon" and interval_s not in m["applicable_intervals_s"]:
         result.update(status="missing_D_measurement", config_id=None)
         return result
-    if m["mode"] != "formal" or m["status"] not in ("ok", "aborted"):
-        result["status"] = "smoke_excluded" if m["mode"] != "formal" else m["status"]
+    if m["mode"] not in ("formal", ATOMIC) or m["status"] not in ("ok", "aborted"):
+        result["status"] = "smoke_excluded" if m["mode"] not in ("formal", ATOMIC) else m["status"]
         return result
     batch, seq = m["contract"]["gbs"], m["contract"]["seq_length"]
     period = PAPER_CKPT_INTERVAL if m["method"] == "ckpt_restart" else m["checkpoint_interval"]
@@ -135,6 +135,8 @@ def simulate(measurement: dict, interval_s: float, include_saves: bool = True) -
 
 
 def paper_intervals(m):
+    if m["mode"] == ATOMIC:
+        return INTERVALS
     if m["model_name"] == "14b":
         if m["case_id"] == "continuous4":
             return INTERVALS[:-1]
@@ -176,7 +178,7 @@ def index_measurements(measurements):
     """One observation per method/layout/repeat/D. Used on import and on read."""
     index = defaultdict(dict)
     for m in measurements:
-        if m.get("schema_version") != SCHEMA_VERSION:
+        if m.get("schema_version") != (ATOMIC_VERSION if m["mode"] == ATOMIC else SCHEMA_VERSION):
             raise ValueError("measurement schema v3 required")
         slots = index[measurement_key(m)]
         for delta in measured_intervals(m):

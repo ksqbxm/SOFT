@@ -11,9 +11,22 @@ import time
 from pathlib import Path
 
 import preflight
-from config import (DATA, ROOT, TOKENIZER, digest, external_dir, layout,
-                    read_json, source_identity, surviving_ranks, train_argv,
-                    validate_spec, write_json)
+from config import (
+    ATOMIC,
+    DATA,
+    ROOT,
+    TOKENIZER,
+    digest,
+    external_dir,
+    layout,
+    read_json,
+    snapshot_dir,
+    source_identity,
+    surviving_ranks,
+    train_argv,
+    validate_spec,
+    write_json,
+)
 
 
 def docker_argv(spec_path: Path, attempt_path: Path, node_rank: int) -> list[str]:
@@ -102,10 +115,11 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
     max_attempt = len(spec["faults"]) if spec["method"] == "ckpt_restart" else 0
     if port + max_attempt > 65535:
         raise ValueError("restart port exceeds 65535")
-    if not jobid or not nodelist or not 1024 <= port <= 65535 or timeout <= 0:
+    atomic = spec["mode"] == ATOMIC
+    if ((not atomic and (not jobid or not nodelist)) or not 1024 <= port <= 65535 or timeout <= 0):
         raise ValueError("jobid, nodelist, valid port and positive timeout required")
     # Dry runs can be rendered on Windows without Slurm or cluster paths.
-    placeholders = dry_run and not shutil.which("scontrol")
+    placeholders = dry_run and (atomic or not shutil.which("scontrol"))
     if not dry_run:
         for path in (ROOT, spec_path, run):
             if not path.is_relative_to(Path("/public/home/qianyj1")):
@@ -113,17 +127,30 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
         run.mkdir(parents=True, exist_ok=False)
         write_json(run / "spec.json", spec)
     count = spec["world_size"] // 8
-    probe = preflight.command(jobid, nodelist, count, run / "preflight")
+    probe = []
     try:
-        nodes = [f"node{i}" for i in range(count)] if placeholders else preflight.nodes_for(nodelist, count)
-    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        if atomic and dry_run:
+            jobid = jobid or "<selected-job>"
+            nodes = [f"node{i:02}" for i in range(count)]
+            probe = preflight.idle_command(jobid, nodelist or "<allocated-nodes>", "<candidate-node-count>")
+            nodelist = ",".join(nodes)
+        elif atomic:
+            if spec["method"] == "ckpt_restart" and spec["faults"]:
+                from atomic_checkpoint import producer_receipt
+                producer_receipt(spec)
+            jobid, nodes, probe = preflight.select_idle(run, count, jobid, nodelist)
+            nodelist = ",".join(nodes)
+        else:
+            probe = preflight.command(jobid, nodelist, count, run / "preflight")
+            nodes = [f"node{i}" for i in range(count)] if placeholders else preflight.nodes_for(nodelist, count)
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
         if dry_run:
             raise
         preflight.probe_result(run, probe, [str(error)])
         return outcome(run)
     try:
         if not dry_run:
-            issues = preflight.inspect_all(run, nodes, probe)
+            issues = preflight.probe_result(run, probe, []) if atomic else preflight.inspect_all(run, nodes, probe)
             if issues:
                 return outcome(run)
             write_json(run / "provenance.json", dict(source=source_identity(), nodes=nodes, jobid=jobid))
@@ -138,10 +165,25 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
         raise
 
 
+def late_fault_request(directory, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        os.listdir(directory)
+        request = directory / "fault_request.json"
+        if request.exists():
+            return read_json(request)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(0.1, remaining))
+
+
 def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, timeout):
     active, next_event, attempt_id = list(range(spec["world_size"])), 0, 0
     history = []
     restart_start = None
+    atomic = spec["mode"] == ATOMIC
+    lifecycle = {}
     while active:
         node_ids = sorted({r // 8 for r in active})
         attempt_dir = run / "attempts" / str(attempt_id)
@@ -166,6 +208,8 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
                    docker=docker_command(spec, attempt, spec_path, attempt_path, 0),
                    torchrun=torch_command(spec, attempt, spec_path, attempt_path, 0, "python3")))
         fault = None
+        terminal_seen = None
+        visibility_wait = 0.0
         ready_seen = False
         start = time.monotonic()
         with (attempt_dir / "controller.log").open("w", encoding="utf-8") as out:
@@ -174,6 +218,8 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
                 while True:
                     if (attempt_dir / "ready.json").exists() and not ready_seen:
                         ready_seen = True
+                        if atomic and attempt_id == 0:
+                            lifecycle["init_s"] = time.monotonic() - start
                         if restart_start is not None:
                             now = time.monotonic()
                             history[-1]["recovery_wall_s"] = now - restart_start
@@ -182,13 +228,22 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
                             if history[-1]["loaded_iteration"] != history[-1]["checkpoint_iteration"]:
                                 raise ValueError("loaded iteration differs from checkpoint tracker")
                             restart_start = None
-                    if (attempt_dir / "fault_request.json").exists():
-                        fault = read_json(attempt_dir / "fault_request.json")
+                    if atomic and terminal_seen is None and (attempt_dir / "terminal_commit.json").exists():
+                        terminal_seen = time.monotonic()
+                    request = attempt_dir / "fault_request.json"
+                    exit_code = process.poll()
+                    if request.exists():
+                        fault = read_json(request)
+                    elif exit_code not in (None, 0) and spec["method"] == "ckpt_restart":
+                        failed_at = time.monotonic()
+                        fault = late_fault_request(attempt_dir)
+                        visibility_wait = time.monotonic() - failed_at
+                    if fault is not None:
                         if fault not in spec["faults"][next_event:]:
                             raise ValueError("fault request does not match pending trace")
                         if any(set(e["kill_ranks"]).intersection(active) for e in spec["faults"][next_event:fault["event_id"]]):
                             raise ValueError("fault request skipped an active target")
-                        restart_start = time.monotonic()
+                        restart_start = time.monotonic() - visibility_wait
                         # Give the requested SIGKILL time to occur before cleaning up
                         # survivors; never convert the requested fault into our stop.
                         try:
@@ -196,17 +251,26 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
                         except subprocess.TimeoutExpired:
                             pass
                         break
-                    if process.poll() is not None:
+                    if exit_code is not None:
                         break
                     if time.monotonic() - start > timeout:
                         raise TimeoutError(f"attempt {attempt_id} exceeded {timeout}s")
                     time.sleep(0.1)
             finally:
                 stop_process(process)
+        finished_at = time.monotonic() if atomic else None
         write_json(attempt_dir / "exit.json", {"srun_returncode": process.returncode})
+        if atomic:
+            if terminal_seen is not None:
+                lifecycle["teardown_s"] = finished_at - terminal_seen
+            write_json(run / "lifecycle.json", dict(lifecycle, source="supervisor monotonic marker receipt"))
         if fault is None:
             return finish(run, attempt_id, history, process.returncode)
-        tracker = run / "checkpoints" / "latest_checkpointed_iteration.txt"
+        if atomic:
+            from atomic_checkpoint import verify_snapshot
+            receipt = verify_snapshot(spec, run)
+            write_json(attempt_dir / "snapshot.json", receipt)
+        tracker = (snapshot_dir(spec) if atomic else run / "checkpoints") / "latest_checkpointed_iteration.txt"
         if not tracker.exists():
             raise RuntimeError("fault occurred without a completed checkpoint tracker")
         saved = int(tracker.read_text().strip())
@@ -215,7 +279,8 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
         history.append(dict(event_id=fault["event_id"], iteration=fault["iteration"],
                             restart_attempt=attempt_id + 1,
                             checkpoint_iteration=saved, failed_ranks=fault["kill_ranks"],
-                            timing_source="supervisor monotonic; shared-file receipt, poll <=0.1s"))
+                            fault_visibility_wait_s=visibility_wait,
+                            timing_source="supervisor monotonic; request receipt or observed exit pending NFS visibility"))
         active = surviving_ranks(spec, active, fault["kill_ranks"])
         history[-1]["active_ranks"] = active
         next_event = fault["event_id"] + 1

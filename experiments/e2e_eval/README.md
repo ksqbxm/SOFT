@@ -1,5 +1,9 @@
 # SOFT 端到端实验
 
+本分支默认使用 [256 卡方案 C 原子评测合同 v4](atomic256.md)。生成器、实测、外仓导入及报告命令见该文档。以下内容仅适用于显式选择的历史 formal/smoke 协议。
+
+## 历史 v3 协议
+
 本目录实现[主实验计划](../../docs/e2e_eval/soft_e2e_eval_plan.md)。默认 128 卡（16 节点），同一入口支持 64 卡（8 节点）和 256 卡（32 节点）。每节点 8 张 Hygon DCU。两个本地方法为 SOFT 原生 planner 和普通 Megatron 同步 checkpoint 重启。Chameleon 与 ResiHP 只导入测量，不在这里启动或修改。
 
 ## 从分配到第一组结果

@@ -5,9 +5,19 @@ from __future__ import annotations
 import math
 import statistics
 
-from config import SCHEMA_VERSION, digest
-from evidence import (active_after, boolean, fields, formal_window, net_pause,
-                      rank_list, seconds, string, uint, workload_evidence)
+from config import ATOMIC, atomic_window, digest
+from evidence import (
+    active_after,
+    boolean,
+    fields,
+    formal_window,
+    net_pause,
+    rank_list,
+    seconds,
+    string,
+    uint,
+    workload_evidence,
+)
 from simulate import measured_intervals
 
 STATUSES = {"ok", "oom", "aborted", "failed", "incomplete", "blocked", "unsupported", "estimated_infeasible"}
@@ -21,6 +31,20 @@ def validate_progress(m, spec):
         bounds.append(spec["train_iters"])
     end = bounds[-1]
     steps = m.get("steps")
+    if spec["mode"] == ATOMIC and isinstance(steps, list):
+        unique = []
+        for step in steps:
+            if not isinstance(step, dict):
+                raise ValueError("invalid committed step")
+            if step.get("replay"):
+                n = step.get("iteration")
+                if (not uint(n) or not 0 < n <= len(unique) or not step.get("batch_verified")
+                        or not step.get("gbs_consistent") or not uint(step.get("attempt"))
+                        or step["attempt"] <= unique[n-1].get("attempt", 0)):
+                    raise ValueError("unverified replay of a previously committed step")
+            else:
+                unique.append(step)
+        steps = unique
     if (not uint(m.get("progress_highwater")) or m["progress_highwater"] != end
             or not isinstance(steps, list) or len(steps) != end):
         raise ValueError("committed progress must reach the verified terminal iteration")
@@ -30,7 +54,15 @@ def validate_progress(m, spec):
             fields(step, {"iteration": uint, "commit_interval_s": lambda t: seconds(t) and t > 0})
             if step["iteration"] != n or "compute_s" not in step:
                 raise ValueError(f"missing or out-of-order step evidence at iteration {n}")
+            if spec["mode"] == ATOMIC:
+                loss = step.get("loss")
+                if (not step.get("batch_verified") or not step.get("gbs_consistent")
+                        or loss is None and not step.get("loss_missing_reason")
+                        or loss is not None and (type(loss) not in (int,float) or not math.isfinite(loss))):
+                    raise ValueError("invalid step loss or batch evidence")
             crossed = i > 0 and n == lo + 1 and (m["method"] == "resihp" or not recs[i-1].get("no_active_target"))
+            if spec["mode"] == ATOMIC and i > 0:
+                crossed = n == lo + 1 and recs[i-1].get("recovery_credit_steps") == 1
             t = step["compute_s"]
             if crossed:
                 if t is not None:
@@ -39,7 +71,17 @@ def validate_progress(m, spec):
                 raise ValueError(f"invalid ordinary step time at iteration {n}")
             else:
                 ordinary.append(step)
-        if m["mode"] == "formal":
+        if m["mode"] == ATOMIC:
+            wanted = atomic_window(spec["case_id"], i)
+            window = [s for s in ordinary if s["iteration"] in wanted]
+            if [s["iteration"] for s in window] != wanted:
+                raise ValueError("missing required atomic window")
+            if not wanted:
+                stage = m["stages"][i]
+                if stage.get("t_s") is not None or stage.get("window_iterations") != [] or stage.get("valid_steps") != len(ordinary):
+                    raise ValueError("prefault warmup cannot supply a steady estimate")
+                continue
+        elif m["mode"] == "formal":
             window = formal_window(ordinary, spec["contract"]["steady_window"])
         else:
             window = ordinary[5:10] if len(ordinary) >= 10 else ordinary
@@ -62,7 +104,7 @@ def validate_import(m: dict, spec: dict, reference_evidence: dict | None = None)
             repeat_id=uint,
         ),
     )
-    if m.get("schema_version") != SCHEMA_VERSION or m.get("status") not in STATUSES:
+    if m.get("schema_version") != spec.get("schema_version", 3) or m.get("status") not in STATUSES:
         raise ValueError("invalid measurement schema/status")
     if m["method"] not in ("resihp", "chameleon"):
         raise ValueError("external method must be resihp or chameleon")
@@ -83,6 +125,22 @@ def validate_import(m: dict, spec: dict, reference_evidence: dict | None = None)
         raise ValueError("measured OOM requires device, stage and log evidence")
 
     usable = m["status"] in ("ok", "aborted")
+    if spec["mode"] == ATOMIC:
+        if (m.get("workload_id") != digest(expected)
+                or m.get("fault_steps") != [f["inject_step"] for f in spec["faults"]]
+                or m.get("kind") != ("validation" if spec["case_id"] == "continuous4" else "atomic")):
+            raise ValueError("invalid atomic measurement identity")
+        parallel = m["parallel_identity"]
+        if not all(uint(parallel.get(k)) and parallel[k] for k in ("tp", "pp", "dp")) or (
+                parallel["tp"] * parallel["pp"] * parallel["dp"] != spec["world_size"]):
+            raise ValueError("invalid observed parallel topology")
+        if m.get("checkpoint_interval") != 20:
+            raise ValueError("atomic projection checkpoint interval must be 20")
+        if not isinstance(m.get("lifecycle"), dict) or not isinstance(m.get("steps"), list):
+            raise ValueError("missing v4 lifecycle or step evidence")
+        if usable and (not seconds(m.get("lifecycle", {}).get("init_s")) or
+                       m["status"] == "ok" and not seconds(m["lifecycle"].get("teardown_s"))):
+            raise ValueError("missing lifecycle timing")
     if usable and (
         not reference_evidence
         or workload_evidence(m.get("evidence_identity")) != workload_evidence(reference_evidence)
@@ -162,9 +220,10 @@ def validate_import(m: dict, spec: dict, reference_evidence: dict | None = None)
                 if not seconds(s.get(key)) or not math.isclose(s[key], ratio):
                     raise ValueError(f"{key} contradicts measured stage {i}")
         t = s.get("t_s")
-        if (usable or t is not None) and (not seconds(t) or not t):
+        required_time = usable and (spec["mode"] != ATOMIC or atomic_window(spec["case_id"], i))
+        if (required_time or t is not None) and (not seconds(t) or not t):
             raise ValueError("invalid measured step time")
-        if (usable and m["method"] == "resihp" or s.get("save_s") is not None) and not seconds(s.get("save_s")):
+        if (usable and m["method"] == "resihp" and (spec["mode"] != ATOMIC or spec["case_id"] == "no_fault") or s.get("save_s") is not None) and not seconds(s.get("save_s")):
             raise ValueError("invalid checkpoint save cost")
         rate = s.get("effective_tokens_per_sample")
         if rate is not None and (not seconds(rate) or rate > actual["seq_length"]):

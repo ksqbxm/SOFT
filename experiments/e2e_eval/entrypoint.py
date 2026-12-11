@@ -14,7 +14,7 @@ import sys
 import time
 from pathlib import Path
 
-from config import DATA, ROOT, TOKENIZER, read_json, write_json
+from config import ATOMIC, DATA, ROOT, TOKENIZER, read_json, write_json
 
 
 def fingerprint_inputs() -> dict:
@@ -144,7 +144,14 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                                 runtime=recorder.runtime_identity,
                                 effective_model={k: str(getattr(effective, k, None)) for k in fields}))
             pending["previous_commit"] = time.perf_counter()
-            recorder.emit("train_ready", iteration=iteration, consumed_samples=int(effective.consumed_train_samples))
+            ready_metrics = {}
+            if spec.get("mode") == ATOMIC and attempt["attempt"]:
+                if any(getattr(effective, flag, False) for flag in ("no_load_optim", "no_load_rng", "finetune")):
+                    raise ValueError("restart must restore optimizer, scheduler and RNG")
+                import torch
+                ready_metrics["peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
+            recorder.emit("train_ready", iteration=iteration, consumed_samples=int(effective.consumed_train_samples),
+                          **ready_metrics)
             if rank == 0:
                 write_json(Path(attempt["directory"]) / "ready.json", {"iteration": iteration,
                            "consumed_train_samples": int(effective.consumed_train_samples)})
@@ -189,6 +196,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         state = pending["step"]
         if state is not None:
             import torch
+
             from megatron.training import get_args
             now = time.perf_counter()
             # Commit-to-commit includes data, host and optimizer overhead. Synchronous
@@ -198,6 +206,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                           train_step_s=state["duration_s"], consumed_samples=int(get_args().consumed_train_samples),
                           peak_allocated_bytes=torch.cuda.max_memory_allocated())
             pending.update(previous_commit=now, saved_s=0.0, step=None)
+            if spec.get("mode") == ATOMIC and rank == 0 and iteration == spec["train_iters"]:
+                write_json(Path(attempt["directory"]) / "terminal_commit.json", {"iteration": iteration})
             if pending["fault"]:
                 recorder.emit("recovery_commit", iteration=iteration, valid=not state["skipped"])
                 pending["fault"] = False
@@ -212,6 +222,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             pending["fault"] = True
             pending["fault_iteration"] = event.iteration
             event_id = next(e["event_id"] for e in spec["faults"] if e["iteration"] == event.iteration)
+            if spec.get("mode") == ATOMIC:
+                print(f"atomic256 recovery event {event_id}", flush=True)
             recorder.emit("fault_start", iteration=event.iteration, event_id=event_id)
             if physical in event.kill_ranks:
                 recorder.emit("victim_exit", physical_rank=physical, event_id=event_id)
@@ -265,6 +277,10 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             check_space["save_checkpoint_and_time"], recorder, "checkpoint")
         @functools.wraps(measured_save)
         def save(*args, **kwargs):
+            if spec.get("mode") == ATOMIC:
+                iteration = kwargs.get("iteration", args[0] if args else None)
+                if iteration != 2 or attempt["attempt"] or spec["case_id"] != "no_fault":
+                    return None
             start = time.perf_counter()
             result = measured_save(*args, **kwargs)
             pending["saved_s"] += time.perf_counter() - start
@@ -283,6 +299,17 @@ def main() -> None:
     spec, attempt = read_json(opts.spec), read_json(opts.attempt)
     rank = int(os.environ["RANK"])
     directory = Path(attempt["directory"])
+    if spec["mode"] == ATOMIC:
+        if (any(os.environ.get(k) != v for k, v in spec["env"].items())
+                or os.getenv("NCCL_SHM_DISABLE") == "1"
+                or any("expandable_segments:true" in os.getenv(k, "").replace(" ", "").lower()
+                       for k in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF"))):
+            raise ValueError("worker environment conflicts with atomic256 recovery settings")
+        cache = Path("/tmp") / f"e2e_{spec['config_id'][:16]}_a{attempt['attempt']}_r{rank}"
+        for key, name in (("TRITON_CACHE_DIR", "triton"), ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
+                          ("TORCH_EXTENSIONS_DIR", "extensions"), ("TORCH_HOME", "torch"),
+                          ("XDG_CACHE_HOME", "xdg"), ("HF_HOME", "hf")):
+            os.environ[key] = str(cache / name)
     (directory / "ranks").mkdir(parents=True, exist_ok=True)
     stream = (directory / "ranks" / f"rank-{rank}.log").open("a", buffering=1)
     os.dup2(stream.fileno(), 1)
@@ -296,8 +323,15 @@ def main() -> None:
         # Load normal imports/adaptors before choosing the actual training globals.
         namespace = runpy.run_path(str(script), run_name="e2e_bootstrap")
         tag_training_samples(namespace["GPTDataset"])
-        import megatron.training.training as vanilla
         import torch
+
+        import megatron.training.training as vanilla
+        if spec["mode"] == ATOMIC:
+            original_counts = vanilla.get_train_valid_test_num_samples
+            def fixed_sample_counts():
+                _, valid, test = original_counts()
+                return [spec["contract"]["dataset_iters"] * spec["gbs"], valid, test]
+            vanilla.get_train_valid_test_num_samples = fixed_sample_counts
         if spec["method"] == "soft":
             import hcu_megatron.training.training_nu as training
         else:

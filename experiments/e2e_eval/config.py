@@ -10,6 +10,8 @@ import subprocess
 from pathlib import Path
 
 SCHEMA_VERSION = 3
+ATOMIC = "atomic256"
+ATOMIC_VERSION = 4
 PAPER_CKPT_INTERVAL = 20
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146"
@@ -78,6 +80,11 @@ def external_dir(value: str | Path) -> Path:
 
 
 def run_window(mode, case):
+    if mode == ATOMIC and case in CASES:
+        # Native iteration counts already committed steps.
+        if case == "continuous4":
+            return [2, 6, 10, 14], 18, PAPER_CKPT_INTERVAL
+        return ([], 5, PAPER_CKPT_INTERVAL) if case == "no_fault" else ([2], 7, PAPER_CKPT_INTERVAL)
     if mode not in ("formal", "smoke") or case not in CASES:
         raise ValueError("unknown experiment mode or case")
     formal = mode == "formal"
@@ -105,7 +112,8 @@ def fault_trace(model: dict, world: int, case: str, mode: str, seed: int) -> lis
             rank = rng.choice(candidates)
             used.add(rank)
             kills.append([rank])
-    return [dict(event_id=i, iteration=times[i], kill_ranks=ranks) for i, ranks in enumerate(kills)]
+    return [dict(event_id=i, iteration=times[i], kill_ranks=ranks,
+                 **({"inject_step": times[i] + 1} if mode == ATOMIC else {})) for i, ranks in enumerate(kills)]
 
 
 def layout(model: dict, world: int) -> dict:
@@ -120,22 +128,44 @@ def layout(model: dict, world: int) -> dict:
         for d in range(world // (tp * pp))]}
 
 
-def model_preset(name: str, world: int) -> dict:
+def atomic_window(case, stage):
+    if case == "no_fault":
+        return [3, 4, 5]
+    if stage == 0:
+        return []
+    if case == "continuous4":
+        # Validation only: the two ordinary commits after recovery/warmup.
+        end = 4 * stage + 2
+        return [end - 1, end]
+    return [5, 6, 7]
+
+
+def snapshot_dir(spec):
+    return Path(spec["output_dir"]).parent / f"ckpt_restart-{spec['model_name']}-no_fault-r0" / "checkpoints"
+
+
+def model_preset(name: str, world: int, mode="formal") -> dict:
     model = MODELS[name]
     if world == 256:
-        tp, pp = TOPOLOGY_256[name]
+        tp, pp = (4, 4) if mode == ATOMIC and name == "8b" else TOPOLOGY_256[name]
         return dict(model, tp=tp, pp=pp)
     return dict(model)
 
 
 def validate_spec(spec: dict) -> None:
     """Check batch, head, layer and fault invariants without GPU imports."""
-    if spec.get("schema_version") != SCHEMA_VERSION:
-        raise ValueError("regenerate experiment configuration for schema v3")
+    atomic = spec["mode"] == ATOMIC
+    if atomic:
+        if (spec["world_size"] != 256 or spec["repeat_id"] != 0 or spec["image"] != IMAGE
+                or spec["env"] != dict(ENV, NCCL_DEBUG="INFO", NCCL_DEBUG_SUBSYS="INIT")
+                or spec["case_id"] not in ("no_fault", "single_gpu") and spec["model_name"] != "14b"):
+            raise ValueError("invalid atomic256 topology, environment or matrix")
+    if spec.get("schema_version") != (ATOMIC_VERSION if atomic else SCHEMA_VERSION):
+        raise ValueError("regenerate experiment configuration for the selected protocol")
     m, world = spec["model"], spec["world_size"]
     if world not in WORLD_SIZES or spec["method"] not in METHODS:
         raise ValueError("unsupported world size or method")
-    if m != model_preset(spec["model_name"], world):
+    if m != model_preset(spec["model_name"], world, spec["mode"]):
         raise ValueError("model differs from the reference topology or dimensions")
     tp, pp = m["tp"], m["pp"]
     if any(x % tp for x in (m["heads"], m["groups"], m["hidden"], m["ffn"])):
@@ -147,6 +177,8 @@ def validate_spec(spec: dict) -> None:
         raise ValueError("configuration differs from experiment window")
     if spec["recompute"] is not (spec["model_name"] in ("14b", "32b")):
         raise ValueError("configuration differs from required recompute policy")
+    if atomic and (spec.get("workload_id") != digest(spec.get("contract")) or spec["fault_seed"] != 1234):
+        raise ValueError("atomic workload fingerprint or shared fault seed differs")
     if spec.get("contract") != contract(spec):
         raise ValueError("configuration differs from workload contract")
     expected_faults = fault_trace(m, world, spec["case_id"], spec["mode"], spec["fault_seed"])
@@ -156,7 +188,7 @@ def validate_spec(spec: dict) -> None:
 
 def contract(spec: dict) -> dict:
     """Comparable workload fields; parallel layout is deliberately excluded."""
-    return dict(model={k: v for k, v in spec["model"].items() if k not in ("tp", "pp")},
+    workload = dict(model={k: v for k, v in spec["model"].items() if k not in ("tp", "pp")},
                 model_name=spec["model_name"], world_size=spec["world_size"],
                 gbs=spec["gbs"], mbs=1, seq_length=2048, dtype="bf16", seed=spec["seed"],
                 tokenizer=TOKENIZER, data_path=DATA, split="98,1,1",
@@ -170,6 +202,12 @@ def contract(spec: dict) -> dict:
                                eps=1e-8, weight_decay=0.01, clip_grad=1, decay="cosine",
                                warmup_iters=0, init_std=0.02, hidden_dropout=0.1, attention_dropout=0.1),
                 measurement_semantics="compact-committed-batch-v3")
+    if spec["mode"] == ATOMIC:
+        workload.update(measurement_semantics=ATOMIC, lr_decay_iters=18, dataset_iters=18,
+                        continuous_trace=fault_trace(spec["model"], 256, "continuous4", ATOMIC, spec["fault_seed"]),
+                        projection_checkpoint_interval=PAPER_CKPT_INTERVAL, mtbf_s=list(INTERVALS),
+                        steady_window=[atomic_window(spec["case_id"], i) for i in range(len(spec["faults"]) + 1)])
+    return workload
 
 
 def surviving_ranks(spec: dict, active: list[int], killed: list[int]) -> list[int]:
@@ -195,32 +233,42 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
              seed: int = 1234, fault_seed: int = 1234) -> Path:
     """Generate a de-duplicated matrix; JSON files are also valid YAML."""
     output = external_dir(output)
-    if world not in WORLD_SIZES or repeats < 1 or mode not in ("formal", "smoke"):
+    if world not in WORLD_SIZES or repeats < 1 or mode not in ("formal", "smoke", ATOMIC):
         raise ValueError("invalid world size, repeats or mode")
     if (output / "manifest.json").exists():
         raise FileExistsError("manifest already exists; choose a new output directory")
     env = dict(ENV)
     for key in ("NU_RECOVERY_WAVE_MB", "NU_RECOVERY_SYNC_WAVES"):
         env[key] = os.environ.get(key, env[key])
-    manifest = dict(schema_version=SCHEMA_VERSION, output_dir=str(output), world_size=world, mode=mode,
+    version = SCHEMA_VERSION
+    if mode == ATOMIC:
+        if world != 256 or repeats != 1:
+            raise ValueError("atomic256 requires 256 devices and one repeat")
+        env = dict(ENV, NCCL_DEBUG="INFO", NCCL_DEBUG_SUBSYS="INIT")
+        version = ATOMIC_VERSION
+    manifest = dict(schema_version=version, output_dir=str(output), world_size=world, mode=mode,
                     image=IMAGE, env=env, runs=[])
     for name in models:
-        m = model_preset(name, world)
+        m = model_preset(name, world, mode)
         for method in methods:
             for case in cases:
                 if name != "14b" and case in ("same_node_double", "cross_node_double", "node_failure"):
+                    continue
+                if mode == ATOMIC and case == "continuous4" and name != "14b":
                     continue
                 _, end, interval = run_window(mode, case)
                 for repeat in range(repeats):
                     run_id = f"{method}-{name}-{case}-r{repeat}"
                     faults = fault_trace(m, world, case, mode, fault_seed)
-                    spec = dict(schema_version=SCHEMA_VERSION, run_id=run_id, method=method, model_name=name,
+                    spec = dict(schema_version=version, run_id=run_id, method=method, model_name=name,
                                 model=m, world_size=world, gbs=16 * world // (m["tp"] * m["pp"]),
                                 repeat_id=repeat, mode=mode, case_id=case, seed=seed, faults=faults,
                                 fault_seed=fault_seed, checkpoint_interval=interval, train_iters=end,
                                 recompute=name in ("14b", "32b"),
                                 image=IMAGE, env=env, output_dir=str(output / run_id))
                     spec["contract"] = contract(spec)
+                    if mode == ATOMIC:
+                        spec["workload_id"] = digest(spec["contract"])
                     validate_spec(spec)
                     spec["config_id"] = digest(spec)
                     directory = output / "configs" / run_id
@@ -232,6 +280,8 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                     manifest["runs"].append(str(directory / "spec.json"))
     if not manifest["runs"]:
         raise ValueError("the requested model and case are not in the paper matrix")
+    if mode == ATOMIC:
+        manifest["runs"].sort(key=lambda p: Path(p).parent.name != "soft-14b-single_gpu-r0")
     write_json(output / "manifest.json", manifest)
     return output / "manifest.json"
 
@@ -259,11 +309,19 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
         args += [f"--{key}", str(value)]
     if spec["recompute"]:
         args += ["--recompute-granularity", "full", "--recompute-method", "uniform", "--recompute-num-layers", "1"]
+    if spec["mode"] == ATOMIC:
+        args += ["--lr-decay-iters", "18"]
     if spec["method"] == "soft":
         args += ["--nonuniform-parallel-layout", str(config_dir / "layout.json"),
                  "--recovery-engine", "planner", "--recovery-calibration-root", str(run_dir / "calibration")]
         if spec["faults"]:
             args += ["--nonuniform-parallel-prototype-elastic-config", str(config_dir / "faults.json")]
+    elif spec["mode"] == ATOMIC:
+        args += ["--ckpt-format", "torch"]
+        if spec["case_id"] == "no_fault":
+            args += ["--save", str(snapshot_dir(spec)), "--save-interval", "2"]
+        if load:
+            args += ["--load", str(snapshot_dir(spec)), "--exit-on-missing-checkpoint"]
     else:
         args += ["--ckpt-format", "torch", "--save", str(run_dir / "checkpoints"),
                  "--save-interval", str(spec["checkpoint_interval"])]

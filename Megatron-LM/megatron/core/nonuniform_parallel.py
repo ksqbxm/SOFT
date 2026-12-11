@@ -206,13 +206,8 @@ def _destroy_cached_process_groups(
         _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE.pop(key, None)
 
 
-# E3 (ported from soft_v0.2's double-fault SIGSEGV lesson): old-generation
-# process groups are DETACHED from torch's registry and aborted only AFTER
-# the replacement world and all its subgroups exist — a concurrent abort of
-# the previous generation while new communicators are being built corrupts
-# RCCL/NCCL internal state and detonates later (NULL deref inside split).
-# Aborts run on a daemon thread; the NEXT recovery generation joins it with a
-# bounded wait (abort can block indefinitely on a dead communicator).
+# Keep detached handles until the recovery thread can abort them. The subgroup
+# rebuild joins the workers before it allocates replacement communicators.
 _NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS: list = []
 _NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS: set = set()
 _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK = threading.Lock()
@@ -247,7 +242,7 @@ def _detach_all_process_groups_from_registry() -> list:
 
 
 def _abort_retired_process_groups_async() -> None:
-    """Abort old-generation groups after replacement communicators are ready."""
+    """Start aborting detached old-generation communicators."""
 
     with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
         if not _NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS:
@@ -339,21 +334,23 @@ def reconfigure_nonuniform_parallel_process_groups(
     if dist.is_initialized() and get_nonuniform_parallel_logical_rank() not in active_group_ranks:
         return
 
+    if force_recreate:
+        _abort_retired_process_groups_async()
+        with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
+            threads = tuple(_NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS)
+        deadline = time.monotonic() + 25.0
+        for thread in threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                raise RuntimeError("retired process group abort exceeded 25s before rebuild")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     active_group = _create_ordered_groups(
         (active_group_ranks,),
         namespace=_ACTIVE_PROCESS_GROUP_NAMESPACE,
         batch_disjoint_groups=force_recreate,
     )[active_group_ranks]
-    if force_recreate:
-        _abort_retired_process_groups_async()
-        with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
-            _abort_threads = list(_NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS)
-        _deadline = time.monotonic() + 25.0
-        for _t in _abort_threads:
-            _rem = max(0.0, _deadline - time.monotonic())
-            if _rem > 0.0:
-                _t.join(timeout=_rem)
-    if torch.cuda.is_available():
+    if not force_recreate and torch.cuda.is_available():
         torch.cuda.empty_cache()
     for namespace, new_groups in new_specs.items():
         if namespace == _ACTIVE_PROCESS_GROUP_NAMESPACE:
@@ -367,11 +364,6 @@ def reconfigure_nonuniform_parallel_process_groups(
         )
     if not force_recreate:
         dist.barrier(group=active_group)
-    else:
-        # E3 (soft's ordering, restored for the destroy-rebuild path): every
-        # replacement subgroup now exists — retire the previous generation's
-        # comms in the background instead of racing them against this build.
-        _abort_retired_process_groups_async()
 
 
 def apply_nonuniform_parallel_topology_to_args(
@@ -940,12 +932,8 @@ def reinitialize_nonuniform_distributed_world(
     # must not overlap this generation's world replacement (SIGSEGV class).
     wait_for_retired_process_group_aborts()
 
-    # E3 ordering: detach old-generation groups from torch's registry WITHOUT
-    # aborting them. Only the default world is destroyed here; the detached
-    # subgroups are aborted after the replacement world and every new subgroup
-    # exist (end of force_recreate reconfigure). Aborting in-flight comms of
-    # the failed generation while new communicators are being built corrupts
-    # RCCL state and crashes the rebuild (NULL deref inside split_group).
+    # Detach failed-generation subgroups while replacing WORLD. The subgroup
+    # rebuild drains the retired list before allocating any replacement group.
     retired = _detach_all_process_groups_from_registry()
     with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
         _NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS.extend(retired)
@@ -962,7 +950,7 @@ def reinitialize_nonuniform_distributed_world(
 
     if dist.is_initialized():
         # Aborts the default world's comm only; every other old comm is now
-        # unregistered and handled by the post-rebuild retired-abort pass.
+        # unregistered and handled by the retired-abort pass.
         dist.destroy_process_group()
 
     torch.cuda.set_device(local_rank)

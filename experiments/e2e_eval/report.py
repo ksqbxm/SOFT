@@ -74,6 +74,8 @@ def report(output: Path, rows: list[dict], summary: list[dict], plots=True, meas
               for r in rows for p in points(r)), [*keys,"interval_s","accounting","time_s","event","samples","effective_tokens","allocated_gpu_hours","alive_gpu_hours","active_gpu_hours"])
     write_csv(sim/"segments.csv", (dict(**ident(r),interval_s=r["interval_s"],accounting=r["accounting"],**s)
               for r in rows for s in r["segments"]))
+    if any(m["mode"] == "atomic256" for m in measurements):
+        write_csv(sim / "loss.csv", (dict(**ident(m), **s) for m in measurements for s in m.get("steps", [])))
     write_csv(sim / "coverage.csv", (dict(**ident(m), status=m["status"], issues=m.get("issues"),
               parallel_identity=m.get("parallel_identity"), applicable_intervals_s=m.get("applicable_intervals_s"),
               error_evidence=m.get("error_evidence"),
@@ -103,7 +105,7 @@ def report(output: Path, rows: list[dict], summary: list[dict], plots=True, meas
         "applicable_intervals_s",
     )
     for b in breakdowns:
-        if b["mode"] == "formal" and b["status"] in ("ok", "aborted"):
+        if b["mode"] in ("formal", "atomic256") and b["status"] in ("ok", "aborted"):
             cohorts[tuple(json.dumps(b[k], sort_keys=True) for k in phase_keys)].append(b)
     averages = []
     for group in cohorts.values():
@@ -153,7 +155,7 @@ def report(output: Path, rows: list[dict], summary: list[dict], plots=True, meas
         if r["accounting"] != "with_checkpoint_saves" or not r["n"]:
             continue
         w, case, model, delta = (r[k] for k in ("world_size","case_id","model_name","interval_s"))
-        if case == "no_fault":
+        if case == "no_fault" and (r["mode"] != "atomic256" or delta == 1800):
             groups[(w,"no-fault","Model")].append((model,r))
         if model == "14b" and case in ("single_gpu","continuous4"):
             groups[(w,f"interval-{case}","Interval (s)")].append((delta,r))
@@ -191,7 +193,7 @@ def report(output: Path, rows: list[dict], summary: list[dict], plots=True, meas
             finish(fig,f"{world}-{name}-{metric}")
     phase_groups = defaultdict(list)
     for b in breakdowns:
-        if b["mode"] == "formal" and b["stackable"] and b["status"] in ("ok", "aborted"):
+        if b["mode"] in ("formal", "atomic256") and b["stackable"] and b["status"] in ("ok", "aborted"):
             phase_groups[b["model_name"], b["world_size"], b["case_id"], b["event_id"]].append(b)
     for (model, world, case, event), group in phase_groups.items():
         group.sort(key=lambda b: (b["method"], b["repeat_id"], str(b["config_id"])))
