@@ -69,7 +69,9 @@ def test_grid_fit_audit_and_runtime_path(tmp_path, monkeypatch):
                        ("HSA_OVERRIDE_GFX_VERSION", "DTK_VERSION", "TORCH_COMPILE_DISABLE")})
     pairs = {f"{i}->{j}": (4 if i // 2 == j // 2 else 1) for i in range(4) for j in range(4) if i != j}
     p2p.update(single_pair_idle_gb_s=pairs, pair_latency_us={k: 2 for k in pairs})
+    p2p.update(boundary_payload_bytes=2**24, boundary_broadcast_us={"2": 900.0})
     comm = section_comm(p2p)
+    assert comm["boundary_broadcast_us"] == {"2": 900.0}
     assert comm["p2p_intra_bytes_per_s"] == 4 * 2**30 and comm["p2p_inter_bytes_per_s"] == 2**30
     timer = audit_run(next((tmp_path / "raw").glob("holdout-*/*")), comm)
     assert timer["steps"] == 1 and 0 < timer["median_compute_ratio"] < 1

@@ -5,8 +5,9 @@ non-interleaved 1F1B (``schedules.py`` ``forward_backward_pipelining_without_int
 warmup forwards ``min(P - s - 1, b)`` at stage ``s``, a steady state pairing
 one forward with one backward, and a cooldown draining the warmup backwards.
 Three op kinds per stage: recv-wait (dependency not yet met), local compute
-tau, and the boundary send (priced as one link latency here; the reshard
-volume component rides the same term via calibration).
+tau, and the directional boundary delay. The caller supplies one delay for
+each edge and direction, including the receiving TP group's broadcast when
+the activation is replicated.
 
 Ops run serially per stage in schedule order; dependencies are
 ``fwd(m, s) >= fwd(m, s-1) + link`` and ``bwd(m, s) >= bwd(m, s+1) + link``
@@ -26,6 +27,7 @@ class ReplicaSimSpec:
     per_stage_backward: tuple[float, ...]
     num_microbatches: int
     link_latency: float | tuple[float, ...] = 0.0
+    backward_link_latency: tuple[float, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -67,6 +69,9 @@ def simulate_replica(spec: ReplicaSimSpec) -> ReplicaSimResult:
             raise ValueError("one link latency required per pipeline boundary")
     else:
         links = (links,) * (num_stages - 1)
+    backward_links = links if spec.backward_link_latency is None else spec.backward_link_latency
+    if len(backward_links) != num_stages - 1:
+        raise ValueError("one backward link latency required per pipeline boundary")
     b = spec.num_microbatches
     if b < 1:
         raise ValueError("num_microbatches must be >= 1")
@@ -94,7 +99,7 @@ def simulate_replica(spec: ReplicaSimSpec) -> ReplicaSimResult:
             own = completed.get((stage, "fwd", _next_mb(stage, "bwd")))
             return None if own is None else own
         downstream = completed.get((stage + 1, "bwd", _next_mb(stage, "bwd")))
-        return None if downstream is None else downstream + links[stage]
+        return None if downstream is None else downstream + backward_links[stage]
 
     def _next_mb(stage: int, kind: str) -> int:
         return orders[stage][pointers[stage]][1] if pointers[stage] < len(orders[stage]) else -1

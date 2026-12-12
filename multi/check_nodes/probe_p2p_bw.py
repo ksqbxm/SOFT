@@ -197,8 +197,13 @@ def main():
                 args.mbytes / 1024 / (ms / 1e3), 3
             )
 
+    # Full-sized training activation for the fixed 8b calibration grid
+    # (2048 tokens x 4096 hidden x BF16). Warm the subgroup before sampling.
+    activation = torch.empty(2048 * 4096, device="cuda", dtype=torch.bfloat16)
+    result["boundary_payload_bytes"] = activation.numel() * activation.element_size()
+    result["boundary_broadcast_us"] = {}
     # --- broadcast primitive ------------------------------------------------
-    for size in sorted({n for n in (2, 4, world) if n <= world}):
+    for size in sorted({n for n in (2, 4, 8, world) if n <= world}):
         members = list(range(size))
         key = f"bcast{len(members)}"
         sub = dist.new_group(ranks=members, backend="nccl")
@@ -217,11 +222,28 @@ def main():
         if times and rank == members[-1]:
             result["broadcast_ms"][key] = round(sorted(times)[len(times) // 2], 3)
 
+        if len({nodes[r] for r in members}) == 1 and rank in members:
+            dist.broadcast(activation, src=members[0], group=sub)
+            torch.cuda.synchronize()
+            samples = []
+            for _ in range(args.reps):
+                dist.barrier(group=sub)
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record()
+                dist.broadcast(activation, src=members[0], group=sub)
+                end.record()
+                end.synchronize()
+                elapsed = activation.new_tensor(start.elapsed_time(end) * 1000, dtype=torch.float32)
+                dist.all_reduce(elapsed, op=dist.ReduceOp.MAX, group=sub)
+                samples.append(elapsed.item())
+            result["boundary_broadcast_us"][str(size)] = statistics.median(samples)
+
     # Each destination owns its measurement. Merge before serializing on rank zero.
     gathered = [None] * world
     dist.all_gather_object(gathered, result)
     if rank == 0:
-        for field in ("single_pair_idle_gb_s", "single_pair_contended_gb_s", "pair_latency_us", "broadcast_ms"):
+        for field in ("single_pair_idle_gb_s", "single_pair_contended_gb_s", "pair_latency_us", "broadcast_ms", "boundary_broadcast_us"):
             result[field] = {k: v for part in gathered for k, v in part[field].items()}
         if len(result["single_pair_idle_gb_s"]) != world * (world - 1):
             raise ValueError("incomplete ordered bandwidth matrix")

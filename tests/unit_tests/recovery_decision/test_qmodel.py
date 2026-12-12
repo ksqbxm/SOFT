@@ -11,7 +11,8 @@ property that partial layouts keep the bound legal.
 
 import pytest
 from megatron.core.recovery_decision.model_shape import ModelShape
-from megatron.core.recovery_decision.qmodel import (PhysicalCore, QModel,
+from megatron.core.recovery_decision.qmodel import (BoundaryTransport,
+                                                    PhysicalCore, QModel,
                                                     StageTau, WorkloadSpec,
                                                     stage_min_flops,
                                                     stage_time_lb)
@@ -149,3 +150,19 @@ def test_tp_specific_endpoint_and_per_boundary_links():
     def compute(rank):
         return model.t_compute(layout_from_spec([(0, 1, [(0, 2, 1, [0]), (2, 4, 1, [rank])])]))
     assert compute(8) - compute(1) == pytest.approx(0.002)
+
+
+def test_replicated_boundary_uses_payload_and_receiving_width_in_both_directions():
+    # All bandwidths are bytes/microsecond after the unit conversion.
+    transport = BoundaryTransport(8e6, 4e6, {2: 53}, 80)
+    # TP1 -> TP2 uses the exact warmed broadcast; TP2 -> TP1 has none.
+    assert transport.one_way_us(80, 1, 2, False, 5, 3, False) == 78
+    assert transport.one_way_us(80, 2, 1, False, 5, 3, False) == 25
+    assert transport.one_way_us(80, 1, 4, True, 3, 3, False) == 39
+    assert transport.one_way_us(80, 2, 4, False, 5, 3, True) == 15
+    shape = ModelShape(1, 1, 1, 1, hidden_size=40)
+    model = make_model(workload=WorkloadSpec(1, 1, shape), boundary_transport=transport,
+                       link_latency_us=3, inter_node_link_latency_us=5)
+    layout = layout_from_spec([(0, 1, [(0, 2, 1, [0]), (2, 4, 2, [8, 9])])])
+    without = make_model(link_latency_us=0)
+    assert model.t_compute(layout) - without.t_compute(layout) == pytest.approx((78 + 25) * 1e-6)

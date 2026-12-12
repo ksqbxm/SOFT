@@ -455,6 +455,8 @@ def test_pg_rebuild_drains_retired_groups_before_allocation(timed_out):
         _ACTIVE_PROCESS_GROUP_NAMESPACE="active",
         dist=SimpleNamespace(is_initialized=lambda: False),
         _create_ordered_groups=create,
+        _REUSABLE_GROUPS={},
+        _env_flag=lambda name: False,
         _abort_retired_process_groups_async=lambda: calls.append("abort"),
         _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK=Lock(),
         _NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS=[thread],

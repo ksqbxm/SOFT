@@ -225,7 +225,13 @@ def test_failure_stops_waves_and_prevents_landing(monkeypatch, capsys, transfer,
     with pytest.raises(RuntimeError) as raised:
         transfer.launch_async_segments(handle, {transfer.DONOR}, wave_sync_store=store, wave_sync_ranks=(0,))
     assert raised.value is error
-    assert not handle._wait_complete and handle.received_payloads
+    assert not handle._wait_complete
+    # Sync waves own their staging buffers locally. Check the executor's
+    # actual landing gate for direct receives and staged receives alike.
+    landing = load_source(CORE / "nonuniform_parallel_recovery_landing.py", vars(transfer),
+                          names={"land_recovered_model_optimizer"})
+    with pytest.raises(RuntimeError, match="complete successfully before landing"):
+        landing.land_recovered_model_optimizer(handle, [], None)
     with pytest.raises(RuntimeError) as waited:
         handle.wait()
     assert waited.value is error

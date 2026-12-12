@@ -278,8 +278,16 @@ def test_recovery_p2p_pairing_after_middle_rank_failure(monkeypatch, scenario, s
     assert all(peer == logical - (logical > failed) for logical, peer in peers_seen)
 
     # Each rank opens exactly the connections its waves use, one 1-byte pair
-    # per batch in the global (sorted) pair order, so no wave opens one: a lazy
-    # connect is device resource work next to in-flight waves.
+    # per batch in ascending color order. Incident edges never share a color.
+    # No wave should open a fresh connection while another is in flight.
+    rounds = recovery_transfer._peer_connection_rounds(plan.segments)
+    color = {}
+    for number, edges in enumerate(rounds):
+        assert len({r for edge in edges for r in edge}) == 2 * len(edges)
+        for edge in edges:
+            assert edge not in color
+            color[edge] = number
+
     def directed_pairs(rank, batches):
         return [
             (rank, mapping.logical_rank(peer)) if is_send else (mapping.logical_rank(peer), rank)
@@ -290,7 +298,8 @@ def test_recovery_p2p_pairing_after_middle_rank_failure(monkeypatch, scenario, s
     for rank in per_rank:
         assert all(len(batch) == 1 and batch[0][2] == 1 for batch in connects[rank])
         connected = directed_pairs(rank, connects[rank])
-        assert connected == sorted(set(connected))
+        colors = [color[edge] for edge in connected]
+        assert colors == sorted(set(colors))
         assert set(connected) == set(directed_pairs(rank, per_rank[rank]))
 
     # INTRA_REPLICA traffic stays inside rebuilt replicas; healthy ranks only

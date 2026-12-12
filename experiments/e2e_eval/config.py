@@ -39,6 +39,10 @@ CALIBRATION_ROOT = ROOT / "experiments/e2e_eval/calibration"
 INTERVALS = (600, 1800, 3600, 7200, 30960, 78480)
 
 
+RECOVERY_PROBE_ENV = ("NU_B7_REPLAY_RANK13", "NU_RECOVERY_KINETO", "NU_RECOVERY_REUSE_GROUPS",
+                      "NU_RECOVERY_DEFER_ABORT")
+
+
 def actual_intervals(world):
     return tuple(d * (256 // world) for d in INTERVALS)
 
@@ -197,6 +201,10 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
         raise ValueError("model differs from the reference topology or dimensions")
     legacy = historical and "reference_mtti_s" not in spec
     expected_env = dict(ENV)
+    if spec.get("diagnostic") and not legacy and spec["mode"] == "smoke" and spec["method"] == "soft":
+        expected_env.update({key: "1" for key in RECOVERY_PROBE_ENV if key in spec["env"]})
+        if "NU_B7_REPLAY_RANK13" in spec["env"] and (world, spec["model_name"], spec["case_id"]) != (32, "8b", "single_gpu"):
+            raise ValueError("B7 replay requires a 32-card 8b single_gpu diagnostic")
     if legacy:
         if "TORCH_COMPILE_DISABLE" not in spec["env"]:
             expected_env.pop("TORCH_COMPILE_DISABLE")
@@ -298,6 +306,8 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
     if (output / "manifest.json").exists():
         raise FileExistsError("manifest already exists; choose a new output directory")
     env = dict(ENV)
+    if diagnostic and mode == "smoke":
+        env.update({key: "1" for key in RECOVERY_PROBE_ENV if os.environ.get(key) == "1"})
     version = SCHEMA_VERSION
     if mode == ATOMIC:
         if repeats != 1:

@@ -111,6 +111,16 @@ def test_overrides_apply_with_per_tp_fallback():
     assert stack.rmodel.w_const_s == 0.0
 
 
+def test_old_holdout_residual_is_cleared_after_payload_cost_is_added():
+    stack = _cold_start_stack(_args(), survivors=8)
+    pipeline = {"accounted_ratio_median": 0.8, "t_residual_us": 20_000}
+    old, _ = _apply_calibration_overrides(stack, {"pipeline": pipeline})
+    assert old.qmodel.t_residual_s == stack.qmodel.t_residual_s
+    pipeline["boundary_transport_accounted"] = True
+    rebuilt, _ = _apply_calibration_overrides(stack, {"pipeline": pipeline})
+    assert rebuilt.qmodel.t_residual_s == pytest.approx(0.02)
+
+
 def test_partial_sections_keep_their_priors():
     stack = _cold_start_stack(_args(), survivors=8)
     lib = {"compute": {"fwd": {"theta_us_per_layer": {"1": 3.0}}}}

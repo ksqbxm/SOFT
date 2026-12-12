@@ -163,6 +163,8 @@ class RecoveryTransferHandle:
     _segment_index: dict[tuple[ParameterSemanticId, SourceClass], tuple[ShardSegment, ...]] | None = (
         field(default_factory=lambda: None, repr=False, compare=False)
     )
+    phase_has_local_work: bool = False
+    _local_device_work: bool = False
     _wait_complete: bool = False
     _wait_error: BaseException | None = None
 
@@ -305,26 +307,34 @@ def build_recovery_transfer_handle(
     )
 
 
+def _peer_connection_rounds(segments):
+    """Greedy edge coloring of the global directed peer graph in stable order."""
+    pairs = sorted({(s.source_rank, s.target_rank) for s in segments if s.source_rank != s.target_rank})
+    rounds = []
+    occupied = []
+    for source, target in pairs:
+        for peers, used in zip(rounds, occupied):
+            if source not in used and target not in used:
+                break
+        else:
+            peers, used = [], set()
+            rounds.append(peers)
+            occupied.append(used)
+        peers.append((source, target))
+        used.update((source, target))
+    return rounds
+
+
 def connect_recovery_peers(handle: RecoveryTransferHandle) -> None:
-    """Open every P2P connection of the transfer before any wave is launched.
+    """Open disjoint edges in parallel before waves allocate or use another communicator.
 
-    While recovery P2P is in flight on a rank, its host must do no device
-    resource work (allocation, connection setup, other communicators): on 64
-    cards (RCCL 2.27.7) such work froze the in-flight waves. A lazy connect
-    allocates and registers RCCL buffers inside the first group that uses a
-    peer, i.e. while earlier waves run, so each directed pair of the plan gets
-    a 1-byte group of its own here, in the global sorted pair order, completed
-    on the host before the next one. NCCL connects all P2P channels of a peer
-    at its first op, whatever the op size, so the waves only enqueue.
+    Each worker visits only its local edge of each color. Waiting at both ends
+    orders incident edges; independent pairs need no global barriers.
     """
-
-    pairs = sorted(
-        {
-            (segment.source_rank, segment.target_rank)
-            for segment in handle.context.plan.segments
-            if segment.source_rank != segment.target_rank
-        }
-    )
+    local_pairs = [pair for edges in _peer_connection_rounds(handle.context.plan.segments)
+                   for pair in edges if handle.rank in pair]
+    if not local_pairs:
+        return
     stream_context = (
         torch.cuda.stream(handle.recovery_stream)
         if handle.recovery_stream is not None
@@ -332,7 +342,7 @@ def connect_recovery_peers(handle: RecoveryTransferHandle) -> None:
     )
     with stream_context:
         probe = torch.empty(1, dtype=torch.uint8, device=handle.device)
-        for source_rank, target_rank in pairs:
+        for source_rank, target_rank in local_pairs:
             if handle.rank == source_rank:
                 op, peer = dist.isend, target_rank
             elif handle.rank == target_rank:
@@ -361,6 +371,7 @@ def launch_async_segments(
     ranks with no local P2P operations. Other modes do not use these arguments.
     """
 
+    handle.phase_has_local_work = False
     requested = frozenset(source_classes)
     valid = frozenset((SELF, INTRA_REPLICA, DONOR))
     unknown = requested - valid
@@ -418,6 +429,7 @@ def launch_async_segments(
                     wave_chunks += chunks
                 if rank != segment.source_rank and rank != segment.target_rank:
                     continue
+                handle.phase_has_local_work = True
                 source_entry = handle.old_ownership_index[
                     (segment.semantic_id, segment.source_rank)
                 ]
@@ -427,6 +439,7 @@ def launch_async_segments(
                 if segment.source_rank == segment.target_rank:
                     if key not in handle.local_source_tensors or key not in handle.local_targets:
                         raise ValueError(f"missing local SELF source/target tensor for {key}")
+                    handle._local_device_work = True
                     _copy_segment_slice(
                         segment,
                         source_entry,
@@ -490,6 +503,7 @@ def launch_async_segments(
             )
         else:
             for p2p_ops in ops_by_wave.values():
+                handle._local_device_work = True
                 requests = dist.batch_isend_irecv(p2p_ops)
                 handle.requests.extend(requests)
     handle.launched_source_classes.update(requested)
@@ -653,6 +667,9 @@ def _wait_recovery_requests(requests: Sequence[Any], device: torch.device) -> No
 def _wait_for_recovery_transfer(handle: RecoveryTransferHandle) -> None:
     if handle._wait_error is not None:
         raise handle._wait_error
+    if not (handle.requests or handle.received_payloads or handle.send_buffers or handle._local_device_work):
+        handle._wait_complete = True
+        return
     stream_context = (
         torch.cuda.stream(handle.recovery_stream)
         if handle.recovery_stream is not None
@@ -668,6 +685,7 @@ def _wait_for_recovery_transfer(handle: RecoveryTransferHandle) -> None:
             handle.recovery_stream.synchronize()
         handle.requests.clear()
         handle.send_buffers.clear()
+        handle._local_device_work = False
         handle.received_payloads.clear()
         handle._wait_complete = True
     except BaseException as exc:
@@ -761,20 +779,17 @@ def _validate_target_coverage(
 ) -> None:
     """Require every local target coordinate to be covered exactly once."""
 
+    by_semantic = {}
+    for segment in plan.segments:
+        if segment.target_rank == rank:
+            by_semantic.setdefault(segment.semantic_id, []).append(segment)
     for key in state_keys:
         entry = new_index.get((key.semantic_id, rank))
         if entry is None:
             continue
         spec = param_schema[key.semantic_id]
         expected_start, expected_end = entry.reduced_range()
-        segments = sorted(
-            (
-                segment
-                for segment in plan.segments
-                if segment.semantic_id == key.semantic_id and segment.target_rank == rank
-            ),
-            key=lambda segment: segment.reduced_axis_offset,
-        )
+        segments = sorted(by_semantic.get(key.semantic_id, ()), key=lambda s: s.reduced_axis_offset)
         cursor = expected_start
         for segment in segments:
             if segment.reduced_axis_offset != cursor:
@@ -917,13 +932,15 @@ def _planned_recovery_report(
 ) -> RecoveryReport:
     bytes_moved = 0
     chunks_moved = 0
+    by_semantic = {}
+    for segment in context.plan.segments:
+        if segment.source_rank != segment.target_rank:
+            by_semantic.setdefault(segment.semantic_id, []).append(segment)
     for key in state_keys:
         spec = param_schema[key.semantic_id]
         tail_numel = _shape_numel(spec.logical_shape) // spec.reduced_axis_length
         dtype_size = torch.empty((), dtype=key.dtype).element_size()
-        for segment in context.plan.segments:
-            if segment.semantic_id != key.semantic_id or segment.source_rank == segment.target_rank:
-                continue
+        for segment in by_semantic.get(key.semantic_id, ()):
             moved = segment.reduced_axis_length * tail_numel
             bytes_moved += moved * dtype_size
             chunks_moved += _ceil_div(moved, RECOVERY_CHUNK_NUMEL)

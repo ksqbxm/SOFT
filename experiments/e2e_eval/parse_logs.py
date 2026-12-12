@@ -159,6 +159,8 @@ NATIVE = {
     "recovery_decision_timing": {"iteration": uint, "decide_ms": seconds},
     "scheduled_fault_idle_ranks": {"iteration": uint, "idle_ranks": rank_list, "active_victims": rank_list},
     "recovery_decision": {"active_ranks": rank_list, "failed_ranks": rank_list},
+    "recovery_memory_rank": {"rank": uint, "iteration": uint, "allocated": uint,
+                             "reserved": uint, "peak_allocated": uint, "peak_reserved": uint},
     "recovery_peak_memory": {"iteration": uint, "max_allocated_bytes": uint},
 }
 
@@ -182,9 +184,16 @@ def native_evidence(run: Path, issues: list[str]) -> dict:
                     row = parse_json(line[start:])
                     if isinstance(row, dict) and "event" in row:
                         fields(row, NATIVE.get(row["event"], {}))
+                        if row["event"] == "recovery_memory_rank":
+                            row["attempt"] = int(path.parents[1].name)
+                            if row["rank"] != int(path.stem.split("-")[-1]):
+                                raise ValueError("memory diagnostic rank differs from log path")
                         if row["event"] == "recovery_decision_timing":
                             if "world_rebuild_ms" in row:
                                 fields(row, dict(world_rebuild_ms=seconds))
+                            if "decision_transport" in row:
+                                fields(row, dict(decision_start_ns=uint, decision_end_ns=uint,
+                                                 world_start_ns=uint, world_end_ns=uint))
                             iteration = row["iteration"]
                         if row["event"] in ("fault_detected", "recovery_step_done"):
                             iteration = row.get("iteration", iteration)
@@ -335,7 +344,7 @@ def soft_phase_account(rec, start, events, planner, decisions):
         return False
     for event in ("training_groups_end", "transfer_end"):
         for e in trace:
-            if e["event"] == event and e.get("iteration") == iteration:
+            if e["event"] == event and e.get("iteration") == iteration and e.get("local_work", True):
                 spans.append((at(e) - e["duration_s"], at(e)))
     steps = [e for e in trace if e["event"] == "step_start" and e.get("iteration") == iteration + 1]
     ends = [e for e in trace if e["event"] == "step_end" and e.get("iteration") == iteration + 1]
@@ -348,13 +357,18 @@ def soft_phase_account(rec, start, events, planner, decisions):
     search = next((re.search(r"\bdecide_ms=(\d+(?:\.\d+)?)\b", d.get("reason", ""))
                    for d in decisions if d["observer_rank"] == start["rank"]), None)
     outer = rec.get("decision_s")
-    if search and outer is not None and rec.get("comm_rebuild_s") is not None:
+    if search and "decision_transport" not in planner and outer is not None and rec.get("comm_rebuild_s") is not None:
         inner = min(float(search[1]) / 1000, outer)  # Legacy search clock rounded to milliseconds.
         rec["comm_rebuild_s"] += outer - inner
         rec["decision_s"] = inner
         rec["phase_sources"]["decision_s"] = "rank-local planner search (rounded ms)"
         rec["phase_sources"]["comm_rebuild_s"] = "world and training groups plus non-search portion of legacy decide (includes schema exchange)"
-    if outer is not None:
+    if "decision_transport" in planner:
+        rec["phase_sources"]["decision_s"] = f"{planner['decision_transport']} decision including control exchange"
+        for prefix in ("decision", "world"):
+            spans.append(((planner[f"{prefix}_start_ns"] - origin) / 1e9,
+                          (planner[f"{prefix}_end_ns"] - origin) / 1e9))
+    elif outer is not None:
         # Native world rebuild and decide run sequentially inside setup before training groups.
         if len(setup) != 1 or "world_rebuild_ms" not in planner:
             return False
@@ -660,6 +674,13 @@ def parse_attempts(run: Path, spec: dict):
             and "max_allocated_bytes" in e
         ]
         rec["recovery_peak_bytes"] = max(peaks, default=None)
+        memory_phases = {"before_fault": 0, "after_commit": 1, "first_ordinary_step": 2}
+        memory_rows = [e for e in native["events"] if e["event"] == "recovery_memory_rank"
+                       and e["attempt"] == attempt_id and e.get("phase") in memory_phases
+                       and e["iteration"] == f["iteration"] + memory_phases[e["phase"]]]
+        if memory_rows:
+            rec["recovery_memory_by_rank"] = sorted(memory_rows, key=lambda e: (e["rank"], e["iteration"]))
+
         if spec["method"] == "soft" and rec.get("recovery_credit_steps") and (not timings or not peaks):
             issues.append(f"missing recovery decision timing or peak memory for event {k}")
         if spec["mode"] == ATOMIC and loaded is not None:
@@ -687,7 +708,7 @@ def parse_attempts(run: Path, spec: dict):
         for e in events:
             if (e["event"] in ("training_groups_end", "transfer_end") and e["attempt"] == attempt_id
                     and e["iteration"] == f["iteration"] and e["rank"] == clock_rank):
-                phases[e["event"]].append(e["duration_s"])
+                phases[e["event"]].append(e["duration_s"] if e.get("local_work", True) else 0.0)
         groups, transfers = phases["training_groups_end"], phases["transfer_end"]
         if clock_rank is not None and (len(groups) != 1 or "world_rebuild_ms" not in planner):
             issues.append(f"missing or ambiguous communication rebuild timing for event {k}")

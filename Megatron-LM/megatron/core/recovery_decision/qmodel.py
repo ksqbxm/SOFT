@@ -30,6 +30,8 @@ class WorkloadSpec:
     seq_length: int
     micro_batch_size: int
     model_shape: ModelShape
+    activation_bytes_per_element: int = 2
+    sequence_parallel: bool = False
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,31 @@ def stage_time_lb(
     return flops / (tp * core.peak_tflops * 1e12)
 
 
+@dataclass(frozen=True)
+class BoundaryTransport:
+    """Serialized leader transfer and receiver-local fan-out, in microseconds."""
+
+    intra_bytes_per_s: float
+    inter_bytes_per_s: float
+    broadcast_us: dict[int, float]
+    broadcast_payload_bytes: int = 0
+
+    def one_way_us(self, nbytes, src_tp, dst_tp, local, latency_us, intra_latency_us, sharded):
+        bandwidth = self.intra_bytes_per_s if local else self.inter_bytes_per_s
+        if sharded:
+            # Concurrent slice transfers. The busiest endpoint owns a full
+            # source or destination shard. No replicated-receiver broadcast.
+            return latency_us + 1e6 * nbytes / (min(src_tp, dst_tp) * bandwidth)
+        relay = latency_us + 1e6 * nbytes / bandwidth
+        if dst_tp == 1:
+            return relay
+        if nbytes == self.broadcast_payload_bytes and dst_tp in self.broadcast_us:
+            return relay + self.broadcast_us[dst_tp]
+        # Tree prior for unmeasured node-local TP widths / activation sizes.
+        hops = (dst_tp - 1).bit_length()
+        return relay + hops * (intra_latency_us + 1e6 * nbytes / self.intra_bytes_per_s)
+
+
 class QModel:
     """The four-outlet scorer over one fault context's candidate layouts."""
 
@@ -108,6 +135,7 @@ class QModel:
         link_latency_us: float = 0.0,
         inter_node_link_latency_us: float | None = None,
         node_size: int = 8,
+        boundary_transport: BoundaryTransport | None = None,
         delta_t_s: float = 0.0,
         rho_sync: float = 0.0,
         c_sync_s: float = 0.0,
@@ -123,6 +151,7 @@ class QModel:
             link_latency_us if inter_node_link_latency_us is None else inter_node_link_latency_us
         )
         self.node_size = node_size
+        self.boundary_transport = boundary_transport
         self.delta_t_s = delta_t_s
         self.rho_sync = rho_sync
         self.c_sync_s = c_sync_s
@@ -172,6 +201,17 @@ class QModel:
             worst = max(worst, replica.num_microbatches * stage_lb)
         return worst
 
+    def boundary_s(self, sender: ReplicaStage, receiver: ReplicaStage) -> float:
+        local = sender.leader_rank // self.node_size == receiver.leader_rank // self.node_size
+        latency = self.link_latency_us if local else self.inter_node_link_latency_us
+        if self.boundary_transport is None:
+            return latency * 1e-6
+        w = self.workload
+        nbytes = w.seq_length * w.micro_batch_size * w.model_shape.hidden_size * w.activation_bytes_per_element
+        return self.boundary_transport.one_way_us(
+            nbytes, sender.tp_size, receiver.tp_size, local, latency, self.link_latency_us, w.sequence_parallel
+        ) * 1e-6
+
     def t_compute(self, layout: NonuniformParallelLayout) -> float:
         """Simulator-defined compute time: max makespan over replicas."""
         distinct_specs = set()
@@ -186,16 +226,14 @@ class QModel:
                 tau_f, tau_b = self.tau_of(stage, first=first, last=last)
                 taus_f.append(tau_f)
                 taus_b.append(tau_b)
-            links = tuple(
-                (self.link_latency_us if left.leader_rank // self.node_size == right.leader_rank // self.node_size
-                 else self.inter_node_link_latency_us) * 1e-6
-                for left, right in zip(replica.stages, replica.stages[1:])
-            )
+            boundaries = tuple(zip(replica.stages, replica.stages[1:]))
+            links = tuple(self.boundary_s(left, right) for left, right in boundaries)
+            backward_links = tuple(self.boundary_s(right, left) for left, right in boundaries)
             # Healthy replicas frequently have identical service, allocation
             # and links. Their 1F1B makespans are exactly equal.
             distinct_specs.add(ReplicaSimSpec(
                 per_stage_forward=tuple(taus_f), per_stage_backward=tuple(taus_b),
-                num_microbatches=replica.num_microbatches, link_latency=links,
+                num_microbatches=replica.num_microbatches, link_latency=links, backward_link_latency=backward_links,
             ))
         return max(simulate_replica(spec).makespan for spec in distinct_specs)
 

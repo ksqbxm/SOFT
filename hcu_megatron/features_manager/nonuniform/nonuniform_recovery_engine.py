@@ -1,7 +1,6 @@
 """Translate a recovery fault into a bounded planner decision.
 
-Survivors merge their live parameter schemas on the replacement world.
-Its rank zero prices the candidates and broadcasts the selected policy.
+Survivors exchange schemas and agree on the coordinator decision before world replacement.
 """
 
 import json
@@ -51,7 +50,9 @@ def _recovery_hbm_bytes_per_gpu() -> float:
     """Per-card HBM budget for recovered stages (same card model everywhere,
     so every survivor computes the same budget)."""
     total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
-    return total * RECOVERY_HBM_FRACTION
+    budget = total * RECOVERY_HBM_FRACTION
+    prealloc_gib = int(os.environ.get("NU_PREALLOC_VRAM_GB", "0") or 0)
+    return min(budget, prealloc_gib * 2**30) if prealloc_gib > 0 else budget
 
 
 def _validate_vocab_padding(args, layout) -> None:
@@ -184,7 +185,8 @@ def _merge_tau(tau, fit):
 
 def _apply_calibration_overrides(stack, lib_data, *, world_size=None, survivor_count=None):
     """Apply measured coefficients and retain priors at unmeasured widths."""
-    from megatron.core.recovery_decision.qmodel import QModel
+    from megatron.core.recovery_decision.qmodel import (BoundaryTransport,
+                                                        QModel)
     from megatron.core.recovery_decision.rmodel import BwTrack
 
     provenance = {
@@ -208,7 +210,10 @@ def _apply_calibration_overrides(stack, lib_data, *, world_size=None, survivor_c
     if pipeline.get("rho_sync") is not None:
         rho_sync = float(pipeline["rho_sync"])
         provenance["pipeline"] = "library"
-    if pipeline.get("t_residual_us") is not None:
+    # B2 holdout residuals already contain the missing payload and fan-out.
+    # Keep the old fits and recompute this residual from the saved profiles.
+    legacy_audit = "accounted_ratio_median" in pipeline and not pipeline.get("boundary_transport_accounted")
+    if pipeline.get("t_residual_us") is not None and not legacy_audit:
         t_residual_s = float(pipeline["t_residual_us"]) * 1e-6
         provenance["pipeline"] = "library"
     if pipeline.get("delta_t_s") is not None:
@@ -220,6 +225,12 @@ def _apply_calibration_overrides(stack, lib_data, *, world_size=None, survivor_c
         c_sync_s=qm.c_sync_s, tau_fwd=tau_fwd, tau_bwd=tau_bwd,
         link_latency_us=float(comm.get("link_intra_us", qm.link_latency_us)),
         inter_node_link_latency_us=comm.get("link_inter_us", qm.inter_node_link_latency_us),
+        boundary_transport=BoundaryTransport(
+            float(comm.get("p2p_intra_bytes_per_s", qm.boundary_transport.intra_bytes_per_s)),
+            float(comm.get("p2p_inter_bytes_per_s", qm.boundary_transport.inter_bytes_per_s)),
+            {int(tp): float(v) for tp, v in comm.get("boundary_broadcast_us", {}).items()},
+            int(comm.get("boundary_payload_bytes", 0)),
+        ),
         delta_t_s=delta_t_s, rho_sync=rho_sync, t_residual_s=t_residual_s,
     )
     bw_lb = stack.bw_lb
@@ -318,7 +329,8 @@ def _cold_start_stack(args, *, survivors: int) -> _ColdStartStack:
     from megatron.core.recovery_decision.constraints import ModelDims
     from megatron.core.recovery_decision.legal_tp import legal_tp_sizes
     from megatron.core.recovery_decision.objective import ExponentialHazard
-    from megatron.core.recovery_decision.qmodel import (PhysicalCore, QModel,
+    from megatron.core.recovery_decision.qmodel import (BoundaryTransport,
+                                                        PhysicalCore, QModel,
                                                         StageTau, WorkloadSpec)
     from megatron.core.recovery_decision.rmodel import BwTrack, RModel
 
@@ -332,7 +344,10 @@ def _cold_start_stack(args, *, survivors: int) -> _ColdStartStack:
     shape = _gpt_model_shape(args)
     seq = getattr(args, "decoder_seq_length", None) or args.seq_length
     workload = WorkloadSpec(
-        seq_length=seq, micro_batch_size=args.micro_batch_size, model_shape=shape
+        seq_length=seq, micro_batch_size=args.micro_batch_size, model_shape=shape,
+        activation_bytes_per_element=(4 if getattr(args, "fp32_residual_connection", False)
+                                      or not (getattr(args, "bf16", False) or getattr(args, "fp16", False)) else 2),
+        sequence_parallel=bool(getattr(args, "sequence_parallel", False)),
     )
     core = PhysicalCore(
         peak_tflops=MEASURED_BEST_TFLOPS, peak_source="measured-best"
@@ -389,6 +404,7 @@ def _cold_start_stack(args, *, survivors: int) -> _ColdStartStack:
         workload=workload,
         gbs=args.global_batch_size,
         link_latency_us=0.0, node_size=node_size,
+        boundary_transport=BoundaryTransport(DEFAULT_P2P_SPEC_BYTES_PER_S, DEFAULT_P2P_SPEC_BYTES_PER_S, {}),
     )
     return _ColdStartStack(
         qmodel=qmodel,
@@ -403,7 +419,7 @@ def _cold_start_stack(args, *, survivors: int) -> _ColdStartStack:
     )
 
 
-def _param_schema_from_model(source_layout, rank, model):
+def _param_schema_from_model(source_layout, rank, model, *, local_only=False):
     from functools import partial
 
     from megatron.core.nonuniform_parallel_layout import \
@@ -421,10 +437,77 @@ def _param_schema_from_model(source_layout, rank, model):
         ),
     )
     local_schema = _derive_param_schema(source_layout, rank, records)
-    if dist.is_initialized():
+    if dist.is_initialized() and not local_only:
         # Merge semantics from every survivor before coordinator-only search.
         return _gather_param_schema(local_schema)
     return local_schema
+
+
+def _check_surviving_coverage(source_layout, failed):
+    if not migration_is_feasible(source_layout, failed):
+        raise RuntimeError(
+            "COVERAGE_GAP: failed ranks "
+            f"{sorted(failed)} leave some layer without a surviving owner; "
+            "physically unrecoverable (design §10-3 ①)"
+        )
+
+
+def decide_recovery_via_store(source_layout, failed_ranks, model, args, store):
+    """Use only surviving hosts until the final active world is known."""
+    import hashlib
+    from dataclasses import asdict
+
+    from megatron.core.nonuniform_parallel_layout import (
+        NonuniformParallelLayout, ParameterSemanticId, ReplicaMicrobatchPlan)
+    from megatron.core.nonuniform_parallel_migration import ParameterSpec
+
+    _check_surviving_coverage(source_layout, frozenset(failed_ranks))
+    members = sorted(set(source_layout.active_ranks) - set(failed_ranks))
+    rank = args.rank
+    try:
+        schema = _param_schema_from_model(source_layout, rank, model, local_only=True)
+        local = [[asdict(key), asdict(value)] for key, value in schema.items()]
+    except Exception as exc:
+        local = f"{type(exc).__name__}: {exc}"
+    store.set(f"schema/{rank}", json.dumps(local))
+    if rank == members[0]:
+        try:
+            if not migration_is_feasible(source_layout, frozenset(failed_ranks)):
+                raise RuntimeError(f"COVERAGE_GAP: no surviving owner for all slices after {sorted(failed_ranks)}")
+            merged = {}
+            for peer in members:
+                rows = json.loads(store.get(f"schema/{peer}"))
+                if isinstance(rows, str):
+                    raise ValueError(f"rank {peer}: {rows}")
+                for key, fields in rows:
+                    key = ParameterSemanticId(**key)
+                    fields["logical_shape"] = tuple(fields["logical_shape"])
+                    spec = ParameterSpec(**fields)
+                    if merged.setdefault(key, spec) != spec:
+                        raise ValueError(f"inconsistent schema for {key} from rank {peer}")
+            budget = DEFAULT_BUDGET_MS if len(failed_ranks) == 1 else MULTI_FAULT_BUDGET_MS
+            decision = _planner_decision(source_layout, frozenset(failed_ranks), args, merged, budget)
+            message = dict(layout=decision.target_layout.to_dict(), action=decision.action.value,
+                           retired=decision.retired_replica_ids, reason=decision.reason,
+                           plans={k: asdict(v) for k, v in (decision.planner_microbatch_plans or {}).items()})
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+        store.set("decision", json.dumps(message))
+    message = json.loads(store.get("decision"))
+    if isinstance(message, str):
+        raise RuntimeError(f"coordinator recovery search failed: {message}")
+    target = NonuniformParallelLayout.from_dict(message["layout"])
+    decision = RecoveryDecision(RecoveryAction(message["action"]), source_layout, target,
+                                frozenset(failed_ranks), tuple(message["retired"]), message["reason"],
+                                {int(k): ReplicaMicrobatchPlan(**v) for k, v in message["plans"].items()} or None)
+    digest = hashlib.sha256(json.dumps(target.to_dict(), sort_keys=True).encode()).hexdigest()
+    store.set(f"agreement/{rank}", digest)
+    if rank == members[0]:
+        agreed = all(store.get(f"agreement/{peer}").decode() == digest for peer in members)
+        store.set("agreed", "1" if agreed else "0")
+    if store.get("agreed") != b"1":
+        raise RuntimeError("store recovery decisions diverged across survivors")
+    return decision
 
 
 def verify_recovery_decision_agreement(decision, *, group=None) -> None:
@@ -473,12 +556,7 @@ def decide_recovery(
     failed = frozenset(failed_ranks)
     if budget_ms is None:
         budget_ms = DEFAULT_BUDGET_MS if len(failed) == 1 else MULTI_FAULT_BUDGET_MS
-    if not migration_is_feasible(source_layout, failed):
-        raise RuntimeError(
-            "COVERAGE_GAP: failed ranks "
-            f"{sorted(failed)} leave some layer without a surviving owner; "
-            "physically unrecoverable (design §10-3 ①)"
-        )
+    _check_surviving_coverage(source_layout, failed)
     if args is None:
         raise ValueError("decide_recovery needs args (call-site wiring provides it)")
     if param_schema is None:

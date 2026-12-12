@@ -92,3 +92,13 @@ def test_idle_survivor_replayed_from_observed_decision():
                 stages=[stage, stage])
     result = continuous(spec, atom, atom)
     assert result["recoveries"][0]["active_ranks"] == active
+
+def test_diagnostic_pin_in_worker_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("NU_B7_REPLAY_RANK13", "1")
+    manifest = read_json(generate(tmp_path / "b7", 32, 1, "smoke", models=("8b",), cases=("single_gpu",),
+                                  diagnostic=True, calibration_mode="build"))
+    spec = read_json(Path(manifest["runs"][0]))
+    assert spec["env"]["NU_B7_REPLAY_RANK13"] == "1"
+    validate_spec(spec)
+    with pytest.raises(ValueError):
+        validate_spec(dict(spec, diagnostic=False))

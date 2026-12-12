@@ -1,0 +1,156 @@
+{
+  "replicas": [
+    {
+      "num_microbatches": 15,
+      "replica_id": 0,
+      "stages": [
+        {
+          "layers": [
+            0,
+            5
+          ],
+          "ranks": [
+            0,
+            1
+          ],
+          "tp_size": 2
+        },
+        {
+          "layers": [
+            5,
+            10
+          ],
+          "ranks": [
+            2,
+            3
+          ],
+          "tp_size": 2
+        },
+        {
+          "layers": [
+            10,
+            15
+          ],
+          "ranks": [
+            4,
+            5
+          ],
+          "tp_size": 2
+        },
+        {
+          "layers": [
+            15,
+            20
+          ],
+          "ranks": [
+            6,
+            7
+          ],
+          "tp_size": 2
+        },
+        {
+          "layers": [
+            20,
+            25
+          ],
+          "ranks": [
+            8,
+            9
+          ],
+          "tp_size": 2
+        },
+        {
+          "layers": [
+            25,
+            30
+          ],
+          "ranks": [
+            10,
+            11
+          ],
+          "tp_size": 2
+        },
+        {
+          "layers": [
+            30,
+            35
+          ],
+          "ranks": [
+            12,
+            14
+          ],
+          "tp_size": 2
+        },
+        {
+          "layers": [
+            35,
+            36
+          ],
+          "ranks": [
+            15
+          ],
+          "tp_size": 1
+        }
+      ]
+    },
+    {
+      "num_microbatches": 17,
+      "replica_id": 1,
+      "stages": [
+        {
+          "layers": [
+            0,
+            10
+          ],
+          "ranks": [
+            16,
+            17,
+            18,
+            19
+          ],
+          "tp_size": 4
+        },
+        {
+          "layers": [
+            10,
+            20
+          ],
+          "ranks": [
+            20,
+            21,
+            22,
+            23
+          ],
+          "tp_size": 4
+        },
+        {
+          "layers": [
+            20,
+            30
+          ],
+          "ranks": [
+            24,
+            25,
+            26,
+            27
+          ],
+          "tp_size": 4
+        },
+        {
+          "layers": [
+            30,
+            36
+          ],
+          "ranks": [
+            28,
+            29,
+            30,
+            31
+          ],
+          "tp_size": 4
+        }
+      ]
+    }
+  ],
+  "version": 2
+}

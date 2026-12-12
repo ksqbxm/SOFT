@@ -10,12 +10,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Megatron-LM"))
 
 from build_calibration_library import section_comm
 from e1_fit import records
+from megatron.core.recovery_decision.qmodel import BoundaryTransport
 from megatron.core.recovery_decision.simulator import (ReplicaSimSpec,
                                                        simulate_replica)
 
 
 def audit_run(run, comm):
     context = json.loads((run / "context.json").read_text())
+    transport = BoundaryTransport(comm["p2p_intra_bytes_per_s"], comm["p2p_inter_bytes_per_s"],
+                                  {int(tp): us for tp, us in comm.get("boundary_broadcast_us", {}).items()},
+                                  comm.get("boundary_payload_bytes", 0))
+    # This audit replays the same fixed BF16 8b workload as e1_grid.
+    nbytes = 2048 * 4096 * 2
     by_step = defaultdict(list)
     for row in records(run, context):
         if row["kind"] in ("stage_service", "step"):
@@ -46,14 +52,21 @@ def audit_run(run, comm):
                     taus.append(median(r["duration_us"] for r in service))
                 phases.append(tuple(taus))
             nodes = [min(r["rank"] for r in stages[stage, "fwd"]) // 8 for stage in range(step["local_pp_size"])]
-            links = tuple(comm["link_intra_us" if src == dst else "link_inter_us"]
-                          for src, dst in zip(nodes, nodes[1:]))
-            predicted.append(simulate_replica(ReplicaSimSpec(*phases, step["num_microbatches"], links)).makespan)
+            widths = [stages[i, "fwd"][0]["tp"] for i in range(len(nodes))]
+            def link(src, dst):
+                local = nodes[src] == nodes[dst]
+                latency = comm["link_intra_us" if local else "link_inter_us"]
+                return transport.one_way_us(nbytes, widths[src], widths[dst], local, latency,
+                                            comm["link_intra_us"], False)
+            forward = tuple(link(i, i + 1) for i in range(len(nodes) - 1))
+            backward = tuple(link(i + 1, i) for i in range(len(nodes) - 1))
+            predicted.append(simulate_replica(ReplicaSimSpec(*phases, step["num_microbatches"],
+                                                             forward, backward)).makespan)
         wall = max(clocks.values())
         accounted = max(predicted)
         ratios.append(accounted / wall)
         residuals.append(wall - accounted)
-    return dict(hw_digest=context["hw_digest"], steps=len(ratios),
+    return dict(hw_digest=context["hw_digest"], boundary_transport_accounted=True, steps=len(ratios),
                 median_compute_ratio=median(ratios), median_wall_minus_compute_us=median(residuals))
 
 

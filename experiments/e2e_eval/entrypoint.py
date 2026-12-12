@@ -14,8 +14,15 @@ import sys
 import time
 from pathlib import Path
 
-from config import (ATOMIC, DATA, ROOT, TOKENIZER, read_json,
-                    validate_train_argv, write_json)
+from config import (
+    ATOMIC,
+    DATA,
+    ROOT,
+    TOKENIZER,
+    read_json,
+    validate_train_argv,
+    write_json,
+)
 
 
 def fingerprint_inputs() -> dict:
@@ -117,6 +124,16 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
     pending = {"fault": False, "step": None, "previous_commit": None, "saved_s": 0.0}
     faults = {e["iteration"]: e for e in spec["faults"] if e["event_id"] >= attempt["next_event"]}
     first = True
+    diagnostics = None
+    if os.getenv("NU_B7_REPLAY_RANK13") == "1":
+        from recovery_diagnostics import install_b7_replay
+
+        install_b7_replay(spec)
+    if spec.get("diagnostic") and spec["method"] == "soft":
+        from recovery_diagnostics import RecoveryDiagnostics
+
+        diagnostics = RecoveryDiagnostics(recorder)
+        diagnostics.install(space)
 
     @functools.wraps(original)
     def step(*args, **kwargs):
@@ -174,11 +191,19 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             elif rank == 0:
                 recorder.emit("no_active_target", iteration=iteration, event_id=event["event_id"])
         recovery = bool(bound.arguments.get("recovery_step_state")) or pending["fault"]
+        if diagnostics:
+            diagnostics.iteration = iteration + 1
+            if recovery or iteration + 1 in (5, 6, 7):
+                diagnostics.start_profile()
         recorder.emit("step_start", iteration=iteration + 1)
         start = time.perf_counter()
         samples = []
         bound.arguments["forward_step_func"] = observe_forward(bound.arguments["forward_step_func"], samples)
         result = original(*bound.args, **bound.kwargs)
+        if diagnostics:
+            import torch
+
+            diagnostics.span("device_tail_before_step_end", torch.cuda.synchronize)
         pending["step"] = dict(iteration=iteration + 1, duration_s=time.perf_counter() - start,
                                recovery=recovery, skipped=bool(result[1]))
         recorder.emit("step_end", **pending["step"])
@@ -191,7 +216,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
 
     @functools.wraps(log)
     def training_log(*args, **kwargs):
-        result = log(*args, **kwargs)
+        result = diagnostics.span("training_log", log, *args, **kwargs) if diagnostics else log(*args, **kwargs)
         bound = log_signature.bind(*args, **kwargs)
         iteration = int(bound.arguments["iteration"])
         state = pending["step"]
@@ -211,6 +236,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             if pending["fault"]:
                 recorder.emit("recovery_commit", iteration=iteration, valid=not state["skipped"])
                 pending["fault"] = False
+            if diagnostics:
+                diagnostics.finish_profile()
         return result
     space["training_log"] = training_log
 
@@ -227,6 +254,9 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             recorder.emit("fault_start", iteration=event.iteration, event_id=event_id)
             if physical in event.kill_ranks:
                 recorder.emit("victim_exit", physical_rank=physical, event_id=event_id)
+            if diagnostics and physical not in event.kill_ranks:
+                diagnostics.iteration = event.iteration + 1
+                diagnostics.start_profile()
             return inject(event)
         space["_maybe_setup_nonuniform_parallel_prototype_fault_injection"] = injection
         rebuild = space["reconfigure_nonuniform_parallel_process_groups"]
@@ -260,7 +290,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                 del handle.wait
                 completed = wait()
                 recorder.emit(
-                    "transfer_end", iteration=pending["fault_iteration"], duration_s=time.perf_counter() - start
+                    "transfer_end", iteration=pending["fault_iteration"], duration_s=time.perf_counter() - start,
+                    local_work=getattr(handle, "phase_has_local_work", True),
                 )
                 return completed
 

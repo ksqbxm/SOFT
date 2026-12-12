@@ -71,7 +71,7 @@ from megatron.core.nonuniform_parallel import (
     _ACTIVE_PROCESS_GROUP_NAMESPACE, MembershipEpoch,
     NonuniformParallelRuntime, RecoveryStepRole, RecoveryStepState,
     ReplicaMicrobatchPlan, apply_nonuniform_parallel_topology_to_args,
-    get_active_nonuniform_parallel_runtime,
+    finish_deferred_recovery_aborts, get_active_nonuniform_parallel_runtime,
     get_nonuniform_parallel_logical_rank,
     get_or_create_nonuniform_parallel_group,
     nonuniform_parallel_boundary_logical_shape,
@@ -86,11 +86,8 @@ from megatron.core.nonuniform_parallel_migration import (DONOR, INTRA_REPLICA,
 from megatron.core.nonuniform_parallel_recovery_landing import (
     land_recovered_model_optimizer, prepare_recovery_transfer)
 from megatron.core.nonuniform_parallel_recovery_policy import (
-    NonuniformParallelPrototypeFaultEvent,
-    RecoveryAction,
-    build_recovery_microbatch_plans,
-    unavailable_source_ranks,
-)
+    NonuniformParallelPrototypeFaultEvent, RecoveryAction,
+    build_recovery_microbatch_plans, unavailable_source_ranks)
 from megatron.core.nonuniform_parallel_recovery_transfer import \
     launch_async_segments
 from megatron.core.num_microbatches_calculator import (
@@ -126,8 +123,7 @@ from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
 from megatron.core.transformer.moe.paged_stash import PagedStashRunner
 
 from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import (
-    decide_recovery, validate_recovery_startup,
-    verify_recovery_decision_agreement)
+    decide_recovery, decide_recovery_via_store, validate_recovery_startup)
 
 try:
     from megatron.core.transformer.moe.router_trace import (
@@ -2200,38 +2196,15 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
     )
     target_epoch_id = old_runtime.membership_epoch.epoch_id + 1
     rendezvous_id = f"epoch-{target_epoch_id}-iteration-{iteration}"
+    decision_start = time.perf_counter_ns()
     if engine_is_planner:
-        # Collect survivor schemas, then only the coordinator runs the bounded search.
-        start = time.perf_counter()
-        reinitialize_nonuniform_distributed_world(
-            tuple(sorted(set(source_layout.active_ranks) - set(fault_event.kill_ranks))),
-            rendezvous_id=rendezvous_id,
-            logical_rank=args.rank,
+        store = torch.distributed.PrefixStore(
+            f"nu-decision/{rendezvous_id}", torch.distributed.distributed_c10d._get_default_store()
         )
-        world_rebuilt = time.perf_counter()
-        decision = decide_recovery(source_layout, fault_event.kill_ranks, model, args)
-        decided = time.perf_counter()
-        verify_recovery_decision_agreement(decision)
-        decision_timing_ms = {
-            "world_rebuild_ms": (world_rebuilt - start) * 1e3,
-            "decide_ms": (decided - world_rebuilt) * 1e3,
-            "agreement_ms": (time.perf_counter() - decided) * 1e3,
-        }
+        decision = decide_recovery_via_store(source_layout, fault_event.kill_ranks, model, args, store)
     else:
-        # The stub engine is deterministic from the shared YAML table, and its
-        # decision may retire replicas, so the world membership comes from the
-        # decision itself.
-        start = time.perf_counter()
         decision = decide_recovery(source_layout, fault_event.kill_ranks, model, args)
-        decision_timing_ms = {"decide_ms": (time.perf_counter() - start) * 1e3}
-    if args.rank == 0:
-        print(
-            json.dumps(
-                {"event": "recovery_decision_timing", "iteration": iteration, **decision_timing_ms},
-                sort_keys=True,
-            ),
-            flush=True,
-        )
+    decision_end = time.perf_counter_ns()
     # Stable machine-readable output: functional-test AFTER_SCRIPT scripts grep this
     # exact JSON. Do not reformat, localize, or downgrade to logging — that breaks e2e.
     print(
@@ -2270,14 +2243,20 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
     target_topology = repaired_layout.build_topology(
         untied_embeddings=getattr(args, "untie_embeddings_and_output_weights", False)
     )
-    has_idle_survivors = bool(unavailable_source_ranks(decision) - decision.failed_ranks)
-    if not engine_is_planner or has_idle_survivors:
-        survivor_world_ranks = tuple(sorted(repaired_layout.active_ranks))
-        reinitialize_nonuniform_distributed_world(
-            survivor_world_ranks,
-            rendezvous_id=f"{rendezvous_id}-active" if engine_is_planner else rendezvous_id,
-            logical_rank=args.rank,
-        )
+    world_start = time.perf_counter_ns()
+    reinitialize_nonuniform_distributed_world(
+        tuple(sorted(repaired_layout.active_ranks)), rendezvous_id=rendezvous_id, logical_rank=args.rank
+    )
+    if args.rank in repaired_layout.active_ranks and torch.distributed.is_initialized():
+        # The unbound survivor WORLD connects lazily; finish it in the setup phase.
+        torch.distributed.barrier(device_ids=[torch.cuda.current_device()])
+    world_end = time.perf_counter_ns()
+    print(json.dumps(dict(event="recovery_decision_timing", iteration=iteration,
+                          decision_transport="store" if engine_is_planner else "stub",
+                          decide_ms=(decision_end - decision_start) / 1e6,
+                          world_rebuild_ms=(world_end - world_start) / 1e6,
+                          decision_start_ns=decision_start, decision_end_ns=decision_end,
+                          world_start_ns=world_start, world_end_ns=world_end)), flush=True)
     rank_active_after_recovery = args.rank in repaired_layout.active_ranks
     model_pg_collection = get_attr_wrapped_model(model[0], "pg_collection")
     if not rank_active_after_recovery:
@@ -2370,6 +2349,9 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
                 "wave_sync_ranks": tuple(sorted(repaired_layout.active_ranks)),
             }
         launch_async_segments(transfer_handle, {DONOR}, **wave_sync_kwargs)
+        normal_microbatch_plan = repaired_layout.microbatch_plan(
+            target_runtime.metadata.stage_rank.replica_id, args.micro_batch_size
+        )
         transfer_handle.wait()
         _log_nonuniform_parallel_recovery_event(
             "donor_complete",
@@ -2494,9 +2476,10 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
             f"rebuilt_optimizer_states={report.rebuilt_optimizer_states}"
         )
 
-    normal_microbatch_plan = repaired_layout.microbatch_plan(
-        target_runtime.metadata.stage_rank.replica_id, args.micro_batch_size
-    )
+    if not rebuild_set:
+        normal_microbatch_plan = repaired_layout.microbatch_plan(
+            target_runtime.metadata.stage_rank.replica_id, args.micro_batch_size
+        )
     if not overlap_recovery:
         # Once all transfers complete, every replica contributes real gradients.
         recovery_step_state = RecoveryStepState(
@@ -2922,6 +2905,12 @@ def train(
     nonuniform_parallel_prototype_event_index = 0
     recovery_step_state = None
     recovery_peak_memory_pending = False
+    trace_memory = getattr(args, "nonuniform_parallel_profile_timers", False)
+    if trace_memory:
+        from hcu_megatron.training.recovery_memory import \
+            snapshot as memory_snapshot
+    old_storages = None
+    peak_role = None
     recovery_train_dataset = None
     if getattr(args, "nonuniform_parallel_prototype_elastic", None) is not None:
         if args.cuda_graph_impl != "none" or args.optimizer_cuda_graph:
@@ -3092,6 +3081,10 @@ def train(
                 raise RuntimeError("a second failure cannot start during a recovery step")
             if (iteration + 1) in args.iterations_to_skip:
                 raise RuntimeError("a recovery step cannot be configured as a skipped iteration")
+            if trace_memory:
+                old_storages = memory_snapshot(
+                    "before_fault", iteration, args.rank, get_active_nonuniform_parallel_runtime(), model, optimizer
+                )
             _maybe_setup_nonuniform_parallel_prototype_fault_injection(
                 nonuniform_parallel_fault_event
             )
@@ -3325,6 +3318,9 @@ def train(
         if recovery_peak_memory_pending and recovery_step_state is None:
             # First complete iteration after the recovery step: peak since the
             # reset before recovery, max over the surviving world.
+            if trace_memory:
+                memory_snapshot("first_ordinary_step", iteration, args.rank, get_active_nonuniform_parallel_runtime(),
+                                model, optimizer, role=peak_role)
             peak = torch.tensor(
                 [torch.cuda.max_memory_allocated()], dtype=torch.int64,
                 device=torch.cuda.current_device())
@@ -3335,6 +3331,7 @@ def train(
                                  sort_keys=True), flush=True)
             recovery_peak_memory_pending = False
 
+        committed_state = recovery_step_state
         if recovery_step_state is not None:
             if recovery_step_state.role in (
                 RecoveryStepRole.HEALTHY_CONTRIBUTOR,
@@ -3409,6 +3406,13 @@ def train(
             # 0.19's suppress_loss_reporting kwarg has no 0.18.2 counterpart;
             # recovery-step loss suppression is not supported here.
         )
+        if committed_state is not None:
+            finish_deferred_recovery_aborts(committed_state.membership_epoch)
+        if trace_memory and committed_state is not None:
+            peak_role = committed_state.role.value
+            memory_snapshot("after_commit", iteration, args.rank, get_active_nonuniform_parallel_runtime(),
+                            model, optimizer, old=old_storages, role=peak_role)
+            old_storages = None
         is_first_iteration = False
 
         # Evaluation.

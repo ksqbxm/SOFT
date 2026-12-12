@@ -211,6 +211,7 @@ def _destroy_cached_process_groups(
 _NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS: list = []
 _NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS: set = set()
 _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK = threading.Lock()
+_REUSABLE_GROUPS: dict = {}
 _RETIRED_ABORT_JOIN_TIMEOUT_SECONDS = 30.0
 
 
@@ -307,6 +308,40 @@ def wait_for_retired_process_group_aborts(
         time.sleep(0.05)
 
 
+def finish_deferred_recovery_aborts(epoch: "MembershipEpoch") -> None:
+    """All new-world members must have committed before the first old-group abort."""
+    if _env_flag("NU_RECOVERY_DEFER_ABORT"):
+        store = dist.distributed_c10d._get_default_store()
+        prefix = f"nu-recovery-committed/{epoch.epoch_id}/{epoch.step}"
+        store.set(f"{prefix}/{get_nonuniform_parallel_logical_rank()}", "1")
+        store.wait([f"{prefix}/{r}" for r in epoch.active_ranks])
+        _abort_retired_process_groups_async()
+
+
+def register_retained_recovery_group(group, snapshot, mapped):
+    """Register the live old handle with its new contiguous backend rank map."""
+    c10d = dist.distributed_c10d
+    # Every survivor consumes the same name, including nonmembers.
+    mapped = sorted(mapped)  # Match dist.new_group's backend-local rank ordering.
+    name = c10d._process_group_name(mapped, False)
+    if snapshot is None:
+        return
+    world = c10d._world
+    if name in world.pg_names.values() or group in world.pg_map:
+        raise RuntimeError(f"process group name collision on re-registration: {name}")
+    backend_and_store, config = snapshot
+    group._set_group_name(name)
+    world.pg_map[group] = backend_and_store
+    world.pg_backend_config[group] = config
+    world.pg_group_ranks[group] = {rank: local for local, rank in enumerate(mapped)}
+    world.pg_names[group] = name
+    tag = f"ptd:{name}"
+    world.pg_to_tag[group] = tag
+    world.tags_to_pg.setdefault(tag, []).append(group)
+    world.tags_to_pg.setdefault("", []).append(group)
+    c10d._register_process_group(name, group)
+
+
 def reconfigure_nonuniform_parallel_process_groups(
     old_topology: "NonuniformParallelTopology",
     new_topology: "NonuniformParallelTopology",
@@ -334,7 +369,22 @@ def reconfigure_nonuniform_parallel_process_groups(
     if dist.is_initialized() and get_nonuniform_parallel_logical_rank() not in active_group_ranks:
         return
 
-    if force_recreate:
+    if force_recreate and _REUSABLE_GROUPS:
+        # Eligibility is the intersection of old and new (namespace, logical members).
+        # Iterate global topology order so group names remain paired across survivors.
+        for namespace, groups in new_specs.items():
+            for ranks in groups:
+                key = namespace, ranks
+                if key not in _REUSABLE_GROUPS:
+                    continue
+                handle, snapshot = _REUSABLE_GROUPS[key]
+                register_retained_recovery_group(handle, snapshot, nonuniform_parallel_distributed_ranks(ranks))
+                _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE[key] = handle
+                if snapshot is not None:
+                    with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
+                        _NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS.remove(handle)
+        _REUSABLE_GROUPS.clear()
+    if force_recreate and not _env_flag("NU_RECOVERY_DEFER_ABORT"):
         _abort_retired_process_groups_async()
         with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
             threads = tuple(_NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS)
@@ -931,9 +981,19 @@ def reinitialize_nonuniform_distributed_world(
     # E3: a previous recovery generation's aborts may still be in flight; they
     # must not overlap this generation's world replacement (SIGSEGV class).
     wait_for_retired_process_group_aborts()
+    with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
+        if any(t.is_alive() for t in _NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS):
+            raise RuntimeError("previous recovery abort still running at world replacement")
 
     # Detach failed-generation subgroups while replacing WORLD. The subgroup
     # rebuild drains the retired list before allocating any replacement group.
+    _REUSABLE_GROUPS.clear()
+    if _env_flag("NU_RECOVERY_REUSE_GROUPS") and logical_rank in mapping.logical_ranks:
+        world = dist.distributed_c10d._world
+        for key, handle in _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE.items():
+            if set(key[1]).issubset(mapping.logical_ranks):
+                snapshot = (world.pg_map[handle], world.pg_backend_config[handle]) if logical_rank in key[1] else None
+                _REUSABLE_GROUPS[key] = handle, snapshot
     retired = _detach_all_process_groups_from_registry()
     with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
         _NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS.extend(retired)

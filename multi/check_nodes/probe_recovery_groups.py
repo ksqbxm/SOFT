@@ -81,25 +81,9 @@ def sample(store, label, group, members, me, *, repeats=6):
 
 def register_retained(group, snapshot, mapped):
     """Restore c10d registry entries for the original live RCCL communicator."""
-    c10d = dist.distributed_c10d
-    # All survivors advance the same name counter, including nonmembers.
-    name = c10d._process_group_name(list(mapped), False)
-    if snapshot is None:
-        return
-    world = c10d._world
-    if name in world.pg_names.values() or group in world.pg_map:
-        raise RuntimeError(f"process group name collision on re-registration: {name}")
-    backend_and_store, config = snapshot
-    group._set_group_name(name)
-    world.pg_map[group] = backend_and_store
-    world.pg_backend_config[group] = config
-    world.pg_group_ranks[group] = {rank: local for local, rank in enumerate(mapped)}
-    world.pg_names[group] = name
-    tag = f"ptd:{name}"
-    world.pg_to_tag[group] = tag
-    world.tags_to_pg.setdefault(tag, []).append(group)
-    world.tags_to_pg.setdefault("", []).append(group)
-    c10d._register_process_group(name, group)
+    from megatron.core.nonuniform_parallel import register_retained_recovery_group
+
+    register_retained_recovery_group(group, snapshot, mapped)
 
 
 def verify_mapping(group, members, mapped, me):

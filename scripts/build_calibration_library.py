@@ -45,6 +45,13 @@ def section_comm(p2p):
         comm["p2p_contended_bytes_per_s"] = statistics.median(p2p["single_pair_contended_gb_s"].values()) * 2**30
         comm["contended_decay_median"] = p2p["contended_decay_median"]
         comm["l2_track_verdict"] = "contended" if comm["contended_decay_median"] > 0.30 else "idle"
+    if p2p.get("boundary_broadcast_us"):
+        samples = p2p["boundary_broadcast_us"]
+        if p2p["boundary_payload_bytes"] <= 0 or not all(
+            int(tp) >= 2 and math.isfinite(us) and us > 0 for tp, us in samples.items()
+        ):
+            raise ValueError("invalid boundary broadcast measurement")
+        comm.update(boundary_broadcast_us=samples, boundary_payload_bytes=p2p["boundary_payload_bytes"])
     return comm
 
 
@@ -76,6 +83,8 @@ def build(args):
     p2p = read_json(args.p2p_bw_json)
     if fit["hw_digest"] != hw or not timer or any(row["hw_digest"] != hw for row in timer.values()):
         raise ValueError("grid and build fingerprints must match")
+    if not all(row.get("boundary_transport_accounted") for row in timer.values()):
+        raise ValueError("replay the holdout profiles with scripts/check_timer_diff.py before building")
     for phase in ("fwd", "bwd"):
         for key in ("theta_us_per_layer", "delta_us", "delta_F_us", "delta_L_us"):
             values = fit["compute"][phase][key]
@@ -124,7 +133,7 @@ def build(args):
         rec.update(recovery_step_world_size=int(n), recovery_step_s=seconds)
     data = dict(version=CALIBRATION_LIBRARY_VERSION, hw_digest=hw, model_fingerprint=fingerprint,
                 compute=fit["compute"], comm=section_comm(p2p), recovery=rec, bounds={},
-                pipeline=dict(t_residual_us=max(0, statistics.median(r["median_wall_minus_compute_us"] for r in timer.values())),
+                pipeline=dict(boundary_transport_accounted=True, t_residual_us=max(0, statistics.median(r["median_wall_minus_compute_us"] for r in timer.values())),
                               accounted_ratio_median=statistics.median(r["median_compute_ratio"] for r in timer.values())),
                 holdout_stage_max_relative_error=fit["holdout_stage_max_relative_error"],
                 sources=[str(p) for p in (args.e1_fit_json, args.timer_diff_json, args.p2p_bw_json,

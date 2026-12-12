@@ -160,3 +160,20 @@ python -m pytest -q -s tests/unit_tests/recovery_decision/test_search_budget.py
 | Q 误差（须校准命中） | ≤10% | ≤10% |
 
 保留每个候选的 Q/R/J、选中布局、实际 microbatch、显存和首步证据。三档 D=600/1800/7200 分别报告；决策变化时另行实跑。R ±25%、峰值显存 ±15%、旧状态驻留及新配置性能均等待后续实测。
+
+## 第 3 批复核与诊断
+
+[布局敏感性](soft_eval_v2_layout_sensitivity.md)列出边界代价修正前后的排名。
+[R 分项与逐卡恢复时间](soft_eval_v2_batch3_timing.md)给出按时钟闭合的证据与同布局误差门槛。
+[C5 和 B7](soft_eval_v2_c5_b7.md)说明如何采集步后开销、原生首次通信以及第 2 批固定布局的实际显存。
+[通信组用途、开关与并发探针](soft_eval_v2_group_construction.md)列出受损 rank 8 的 14 个通信器和实测判定方法。
+
+### 第 3 批本地验收
+
+| 单次 CPU 运行 | 结果 |
+|---|---|
+| 评测与恢复语义（含 Gloo、C5 和 B7） | 270 通过。默认开关的独立函数夹具已补齐。四种传输失败注入均验证实际 landing 拒绝不完整的 handle。 |
+| recovery_decision 与校准 adapter | 174 通过，包含与其他套件重叠的 adapter。 |
+| 固定十文件 nonuniform | 第 2 批 230 通过 / 28 失败 / 1 跳过。本批 231 通过 / 28 失败 / 1 跳过，310.99 s。两侧失败与跳过的用例 ID 完全一致。 |
+
+唯一新增通过为 `test_old_holdout_residual_is_cleared_after_payload_cost_is_added`。首次完整 nonuniform 运行的四个额外失败来自 C2 已改变的边连接顺序。四例补上按轮次的配对及无冲突断言后，从头重跑十文件，最终结果仅取这一次 JUnit。B7 的固定布局环境变量已通过 generate → run --dry-run 验证进入 worker 容器命令。
