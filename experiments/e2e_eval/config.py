@@ -198,7 +198,8 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
     legacy = historical and "reference_mtti_s" not in spec
     expected_env = dict(ENV)
     if legacy:
-        expected_env.pop("TORCH_COMPILE_DISABLE")
+        if "TORCH_COMPILE_DISABLE" not in spec["env"]:
+            expected_env.pop("TORCH_COMPILE_DISABLE")
         wave = tuple(spec["env"].get(k) for k in ("NU_RECOVERY_WAVE_MB", "NU_RECOVERY_SYNC_WAVES"))
         if wave not in (("32", "1"), ("64", "0")):
             raise ValueError("unrecognized historical wave settings")

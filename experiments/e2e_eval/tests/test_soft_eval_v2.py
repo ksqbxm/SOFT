@@ -51,6 +51,18 @@ def test_runtime_contract_and_diagnostic_gate(tmp_path, monkeypatch):
     assert "--nonuniform-parallel-profile-timers" in args and "build" in args
 
 
+def test_historical_compile_switch(tmp_path):
+    manifest = read_json(generate(tmp_path, 32, 1, ATOMIC, models=("8b",)))
+    spec = read_json(manifest["runs"][1])
+    spec.pop("reference_mtti_s")
+    validate_spec(spec, historical=True)
+    del spec["env"]["TORCH_COMPILE_DISABLE"]
+    validate_spec(spec, historical=True)
+    spec["env"]["TORCH_COMPILE_DISABLE"] = "0"
+    with pytest.raises(ValueError, match="environment"):
+        validate_spec(spec, historical=True)
+
+
 def test_overlapping_timestamped_phases_cannot_stack():
     start = dict(attempt=0, rank=0, clock_id="same", iteration=2, monotonic_ns=0)
     events = [dict(start, event="training_groups_end", monotonic_ns=3_000_000_000, duration_s=2),
