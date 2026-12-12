@@ -29,7 +29,6 @@ from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
-
 from megatron.core.nonuniform_parallel_layout import (
     cross_node_tp_group_count, migration_is_feasible)
 from megatron.core.nonuniform_parallel_recovery_policy import (
@@ -82,9 +81,10 @@ def _validate_vocab_padding(args, layout) -> None:
         return
     from types import SimpleNamespace
 
+    from megatron.training.global_vars import get_tokenizer
+
     from hcu_megatron.core.tokenizers.utils.build_tokenizer import \
         _vocab_size_with_padding
-    from megatron.training.global_vars import get_tokenizer
 
     orig_vocab_size = get_tokenizer().vocab_size
     validate_vocab_padding(
@@ -140,8 +140,41 @@ def calibration_library_path_for_args(args) -> str:
         getattr(args, "recovery_calibration_root", None)
         or DEFAULT_CALIBRATION_ROOT
     )
+    if getattr(args, "recovery_calibration_mode", None) and not getattr(args, "recovery_calibration_root", None):
+        root = os.path.join(os.path.dirname(__file__), "..", "..", "..", "experiments", "e2e_eval", "calibration")
+        root = os.path.abspath(root)
     filename = f"calibration_{_model_fingerprint(args)}_{hw}.json"
     return os.path.join(root, filename)
+
+
+def validate_recovery_startup(args):
+    """Resolve the library after tokenizer padding, before model or data setup."""
+    mode = getattr(args, "recovery_calibration_mode", None)
+    if mode is None:
+        return
+    mtti = getattr(args, "recovery_mtti_seconds", None)
+    if mode == "require" and (mtti is None or not 0 < mtti < float("inf")):
+        raise ValueError("formal evaluation requires a finite positive --recovery-mtti-seconds")
+    from megatron.core.recovery_decision.calibration import (
+        CALIBRATION_LIBRARY_VERSION, CalibrationLibrary)
+
+    path = calibration_library_path_for_args(args)
+    try:
+        data = CalibrationLibrary.load(path).data
+    except FileNotFoundError as exc:
+        if mode == "build":
+            if getattr(args, "rank", 0) == 0:
+                print(f"recovery calibration miss (build): {path}", flush=True)
+            return
+        raise ValueError(f"required recovery calibration unavailable: {path}") from exc
+    if (data.get("version") != CALIBRATION_LIBRARY_VERSION
+            or data.get("model_fingerprint") != _model_fingerprint(args)
+            or os.path.basename(path) != f"calibration_{data['model_fingerprint']}_{data.get('hw_digest')}.json"
+            or not all(data["compute"].get(side, {}).get("theta_us_per_layer") for side in ("fwd", "bwd"))):
+        raise ValueError(f"invalid calibration fingerprint or missing compute fit: {path}")
+    args.recovery_calibration_data = data
+    if getattr(args, "rank", 0) == 0:
+        print(f"recovery calibration hit: {path} mtti_s={mtti}", flush=True)
 
 
 def _merge_tau(tau, fit):
@@ -393,7 +426,8 @@ def _cold_start_stack(args, *, survivors: int) -> _ColdStartStack:
 
 def _param_schema_from_model(source_layout, rank, model):
     from megatron.core.nonuniform_parallel_recovery_landing import (
-        _collect_local_parameter_records, _derive_param_schema, _gather_param_schema)
+        _collect_local_parameter_records, _derive_param_schema,
+        _gather_param_schema)
 
     chunks = model if isinstance(model, (list, tuple)) else [model]
     records = _collect_local_parameter_records(
@@ -486,10 +520,13 @@ def decide_recovery(
     stack = _cold_start_stack(args, survivors=len(source_layout.active_ranks) - len(failed))
     lib_path = calibration_library_path_for_args(args)
     try:
-        from megatron.core.recovery_decision.calibration import CalibrationLibrary
+        from megatron.core.recovery_decision.calibration import \
+            CalibrationLibrary
 
-        library_data = CalibrationLibrary.load(lib_path).data
+        library_data = getattr(args, "recovery_calibration_data", None) or CalibrationLibrary.load(lib_path).data
     except (OSError, ValueError):
+        if getattr(args, "recovery_calibration_mode", None) == "require":
+            raise
         calibration_note = "calibration=miss"
     else:
         stack, provenance = _apply_calibration_overrides(stack, library_data)

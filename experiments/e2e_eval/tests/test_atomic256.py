@@ -60,7 +60,7 @@ def test_soft_14b_single_gpu_gate(tmp_path):
 def test_cli_matrix_and_empty_coverage(tmp_path):
     main(["generate", "--output-dir", str(tmp_path)])
     manifest = read_json(tmp_path / "manifest.json")
-    assert manifest["schema_version"] == 4 and len(manifest["runs"]) == 20
+    assert manifest["schema_version"] == 4 and len(manifest["runs"]) == 10
     for filename in manifest["runs"]:
         spec = read_json(filename)
         model = spec["model_name"]
@@ -124,16 +124,10 @@ def test_frozen_examples_and_real_import(tmp_path):
             str(CONTRACT / "examples/measurements.json"),
         ]
     )
-    ckpt = read_json(manifest["runs"][1])
-    ckpt_record = deepcopy(local)
-    ckpt_record.update(
-        method="ckpt_restart",
-        config_id=ckpt["config_id"],
-        run_id=ckpt["run_id"],
-        source_run=ckpt["output_dir"],
-    )
+    ckpt_record = dict(deepcopy(local), method="ckpt_restart", producer="resihp", config_id="e" * 64)
     ckpt_record["stages"][0]["save_s"] = 4.0
-    write_json(Path(ckpt["output_dir"]) / "measurements/measurements.json", ckpt_record)
+    write_json(tmp_path / "ckpt.json", ckpt_record)
+    main(["import-measurements", "--manifest", str(tmp_path / "manifest.json"), "--input", str(tmp_path / "ckpt.json")])
     resihp = dict(ckpt_record, method="resihp", source_run="synthetic external producer")
     write_json(tmp_path / "resihp.json", resihp)
     main(
@@ -148,6 +142,18 @@ def test_frozen_examples_and_real_import(tmp_path):
     main(["report", "--no-plots", "--manifest", str(tmp_path / "manifest.json")])
     combined = read_json(tmp_path / "measurements.json")
     validate_document("measurements", combined)
+    for ranges, issue in ((None, "initial_layout_undeclared"), ([[0, 40]], "initial_layout_mismatch")):
+        archived = dict(record, source_run=issue)
+        if ranges is None:
+            del archived["initial_layer_ranges"]
+        else:
+            archived["initial_layer_ranges"] = ranges
+        write_json(tmp_path / "archived.json", archived)
+        main(["import-measurements", "--manifest", str(tmp_path / "manifest.json"), "--input", str(tmp_path / "archived.json")])
+    main(["report", "--no-plots", "--manifest", str(tmp_path / "manifest.json")])
+    exclusions = (tmp_path / "simulation/baseline_layout_exclusions.csv").read_text(encoding="utf8")
+    assert "initial_layout_undeclared" in exclusions and "initial_layout_mismatch" in exclusions
+    assert read_json(tmp_path / "measurements.json") == combined
     assert {r["method"] for r in combined["records"]} == {"soft", "ckpt_restart", "chameleon", "resihp"}
     for invalid in (
         dict(record, schema_version=3),
@@ -390,12 +396,13 @@ def test_projection_uses_one_clock_and_physical_transitions():
         if method == "ckpt_restart":
             rec.update(recovery_credit_steps=0, wall_s=8.0, active_ranks=list(range(32, 160)))
             ref["stages"][0]["save_s"] = 20.0
-            assert timed_projection(single, ref, 600)["samples_per_s"] == pytest.approx(110 * 128 / 612)
+            assert timed_projection(single, ref, 600)["status"] == "missing_resihp_measurement"
+            assert timed_projection(single, ref, 600, appendix=True)["samples_per_s"] == pytest.approx(110 * 128 / 612)
         modeled = continuous(spec, single, ref)
         counts = [len(r["active_ranks"]) for r in modeled["recoveries"]]
         assert counts == ([255, 254, 253, 252] if method == "soft" else [128, 64, 32, 0])
         assert modeled["stages"][2]["t_s"] == pytest.approx(4 * counts[0] / counts[1])
-        projected = timed_projection(modeled, ref, 600)
+        projected = timed_projection(modeled, ref, 600, appendix=(method == "ckpt_restart"))
         assert projected["total_time_s"] == 3012
         if method == "ckpt_restart":
             abort = next(p for p in projected["timeline"] if p["event"] == "abort")
@@ -640,7 +647,7 @@ def test_ckpt_fault_from_shared_snapshot_to_verified_commit(tmp_path, monkeypatc
             if fail_load:
                 assert row["status"] == "failed" and row["effective_tokens_per_s"] is None and row["ettr"] is None
             else:
-                assert row["status"] == "ok" and row["events"][0]["active_gpus"] == 16
+                assert row["reason"] == "missing_resihp_measurement" and row["samples_per_s"] is None
     if fail_load:
         assert result["status"] == "failed" and "loaded_iteration" not in history[0]
         assert rec["wall_s"] is None and rec["rollback_s"] is None and rec["load_s"] is None

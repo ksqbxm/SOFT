@@ -62,6 +62,11 @@ def validate_progress(m, spec):
                 raise ValueError(f"invalid ordinary step time at iteration {n}")
             else:
                 ordinary.append(step)
+        if i and ordinary and recs[i - 1].get("recovery_credit_steps") == 1:
+            first = ordinary[0]["commit_interval_s"]
+            if recs[i - 1].get("first_ordinary_step_s", first) != first:
+                raise ValueError("first ordinary step duration contradicts commit evidence")
+            recs[i - 1]["first_ordinary_step_s"] = first
         if m["mode"] == ATOMIC:
             wanted = atomic_window(spec["case_id"], i)
             window = [s for s in ordinary if s["iteration"] in wanted]
@@ -84,6 +89,14 @@ def validate_progress(m, spec):
             raise ValueError(f"steady window or mean contradicts observed steps in stage {i}")
 
 
+def initial_layout_issue(m, spec):
+    if "initial_layer_ranges" not in m:
+        return "initial_layout_undeclared"
+    if m["initial_layer_ranges"] != spec["initial_layer_ranges"]:
+        return "initial_layout_mismatch"
+    return None
+
+
 def validate_import(m: dict, spec: dict, reference_evidence: dict | None = None) -> None:
     fields(
         m,
@@ -97,8 +110,10 @@ def validate_import(m: dict, spec: dict, reference_evidence: dict | None = None)
     )
     if m.get("schema_version") != spec.get("schema_version", 3) or m.get("status") not in STATUSES:
         raise ValueError("invalid measurement schema/status")
-    if m["method"] not in ("resihp", "chameleon"):
-        raise ValueError("external method must be resihp or chameleon")
+    if m["method"] == "ckpt_restart" and m.get("producer") != "resihp":
+        raise ValueError("ckpt_restart requires producer=resihp")
+    if m["method"] not in ("resihp", "chameleon", "ckpt_restart"):
+        raise ValueError("unknown external method")
     if "config_id" in m:
         fields(m, dict(config_id=string))
     expected, actual = spec["contract"], m.get("contract", {})

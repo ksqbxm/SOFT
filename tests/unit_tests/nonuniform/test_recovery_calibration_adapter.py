@@ -16,8 +16,8 @@ from types import SimpleNamespace
 import pytest
 
 from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import (
-    _apply_calibration_overrides, _cold_start_stack,
-    _model_fingerprint, calibration_library_path_for_args)
+    _apply_calibration_overrides, _cold_start_stack, _model_fingerprint,
+    calibration_library_path_for_args)
 
 
 def _args(**overrides):
@@ -127,3 +127,29 @@ def test_partial_sections_keep_their_priors():
     # Fitted delta absent -> delta table keeps priors for every tp.
     assert calibrated.qmodel.tau_fwd.delta_us == (
         stack.qmodel.tau_fwd.delta_us)
+
+
+def test_eval_startup_requires_matching_library_and_mtti(tmp_path):
+    import json
+    from pathlib import Path
+
+    from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import \
+        validate_recovery_startup
+
+    args = _args(recovery_calibration_root=str(tmp_path), recovery_calibration_mode="build")
+    validate_recovery_startup(args)
+    args.recovery_calibration_mode = "require"
+    with pytest.raises(ValueError, match="mtti"):
+        validate_recovery_startup(args)
+    args.recovery_mtti_seconds = 14400
+    with pytest.raises(ValueError, match="unavailable"):
+        validate_recovery_startup(args)
+    path = Path(calibration_library_path_for_args(args))
+    data = dict(version=1, model_fingerprint=_model_fingerprint(args), hw_digest=path.stem.rsplit("_", 1)[1],
+                compute={"fwd": {"theta_us_per_layer": {"4": 1}}, "bwd": {"theta_us_per_layer": {"4": 2}}}, pipeline={}, recovery={}, comm={}, bounds={})
+    path.write_text(json.dumps(data))
+    validate_recovery_startup(args)
+    assert args.recovery_calibration_data == data
+    path.write_text(json.dumps(dict(data, hw_digest="different")))
+    with pytest.raises(ValueError, match="fingerprint"):
+        validate_recovery_startup(args)

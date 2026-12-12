@@ -122,8 +122,9 @@ from megatron.core.transformer.moe import upcycling_utils
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
 from megatron.core.transformer.moe.paged_stash import PagedStashRunner
 
-from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import \
-    decide_recovery, verify_recovery_decision_agreement
+from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import (
+    decide_recovery, validate_recovery_startup,
+    verify_recovery_decision_agreement)
 
 try:
     from megatron.core.transformer.moe.router_trace import (
@@ -385,6 +386,7 @@ def pretrain(
     timestamp_after_initialize_megatron = time.time()
 
     args = get_args()
+    validate_recovery_startup(args)
     timers = get_timers()
 
     if args.fine_grained_activation_offloading:

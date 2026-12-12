@@ -257,6 +257,11 @@
     "checkpoint_interval",
     "method",
     "model",
+    "reference_mtti_s",
+    "recovery_mtti_seconds",
+    "recovery_calibration_mode",
+    "initial_layer_ranges",
+    "diagnostic",
     "run_id",
     "output_dir",
     "contract",
@@ -434,6 +439,11 @@
         18
       ]
     },
+    "reference_mtti_s": {"type": "integer", "minimum": 1},
+    "recovery_mtti_seconds": {"type": "integer", "minimum": 1},
+    "recovery_calibration_mode": {"const": "require"},
+    "diagnostic": {"const": false},
+    "initial_layer_ranges": {"type": "array", "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 0}}},
     "env": {
       "const": {
         "PYTHONUNBUFFERED": "1",
@@ -453,8 +463,9 @@
         "SHCA_DEBUG_MASK": "0",
         "SHCA_CMR_LOG_LEVEL": "1",
         "UCX_IB_NUM_PATHS": "1",
-        "NU_RECOVERY_WAVE_MB": "32",
-        "NU_RECOVERY_SYNC_WAVES": "1",
+        "TORCH_COMPILE_DISABLE": "1",
+        "NU_RECOVERY_WAVE_MB": "64",
+        "NU_RECOVERY_SYNC_WAVES": "0",
         "NU_PREALLOC_VRAM_GB": "36",
         "NCCL_DEBUG": "INFO",
         "RCCL_DELAY_UNLINK_SHM": "1",

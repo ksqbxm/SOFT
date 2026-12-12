@@ -14,7 +14,8 @@ import sys
 import time
 from pathlib import Path
 
-from config import ATOMIC, DATA, ROOT, TOKENIZER, read_json, write_json
+from config import (ATOMIC, DATA, ROOT, TOKENIZER, read_json,
+                    validate_train_argv, write_json)
 
 
 def fingerprint_inputs() -> dict:
@@ -196,7 +197,6 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         state = pending["step"]
         if state is not None:
             import torch
-
             from megatron.training import get_args
             now = time.perf_counter()
             # Commit-to-commit includes data, host and optimizer overhead. Synchronous
@@ -299,9 +299,12 @@ def main() -> None:
     spec, attempt = read_json(opts.spec), read_json(opts.attempt)
     rank = int(os.environ["RANK"])
     directory = Path(attempt["directory"])
+    validate_train_argv(spec, train_args)
+    effective_env = {k: os.environ.get(k) for k in spec["env"]}
+    if effective_env != spec["env"]:
+        raise ValueError("worker environment differs from spec")
     if spec["mode"] == ATOMIC:
-        if (any(os.environ.get(k) != v for k, v in spec["env"].items())
-                or os.getenv("NCCL_SHM_DISABLE") == "1"
+        if (os.getenv("NCCL_SHM_DISABLE") == "1"
                 or any("expandable_segments:true" in os.getenv(k, "").replace(" ", "").lower()
                        for k in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF"))):
             raise ValueError("worker environment conflicts with atomic256 recovery settings")
@@ -314,6 +317,9 @@ def main() -> None:
     stream = (directory / "ranks" / f"rank-{rank}.log").open("a", buffering=1)
     os.dup2(stream.fileno(), 1)
     os.dup2(stream.fileno(), 2)
+    if rank == 0:
+        print("evaluation environment", json.dumps(effective_env, sort_keys=True), flush=True)
+        print("evaluation argv", json.dumps(train_args), flush=True)
     recorder = Recorder(directory / "events", rank, attempt["attempt"])
     sys.path.insert(0, str(ROOT / "Megatron-LM"))
     sys.path.insert(0, str(ROOT))
@@ -323,9 +329,8 @@ def main() -> None:
         # Load normal imports/adaptors before choosing the actual training globals.
         namespace = runpy.run_path(str(script), run_name="e2e_bootstrap")
         tag_training_samples(namespace["GPTDataset"])
-        import torch
-
         import megatron.training.training as vanilla
+        import torch
         if spec["mode"] == ATOMIC:
             original_counts = vanilla.get_train_valid_test_num_samples
             def fixed_sample_counts():

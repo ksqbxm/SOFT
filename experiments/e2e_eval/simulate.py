@@ -12,7 +12,14 @@ from config import (ATOMIC, ATOMIC_VERSION, INTERVALS, PAPER_CKPT_INTERVAL,
 from evidence import workload_evidence
 
 
-def simulate(measurement: dict, interval_s: float, include_saves: bool = True) -> dict:
+def checkpoint_period(save_s, reference_step_s, delta_s):
+    """Young interval in steps; save and fault intervals are measured in seconds."""
+    if any(v is None or not math.isfinite(v) or v <= 0 for v in (save_s, reference_step_s, delta_s)):
+        raise ValueError("missing_resihp_measurement")
+    return max(1.0, math.sqrt(2 * save_s * delta_s) / reference_step_s)
+
+
+def simulate(measurement: dict, interval_s: float, include_saves: bool = True, *, appendix: bool = False) -> dict:
     """Project one repeat; never extrapolate an overlapping unmeasured recovery."""
     if not math.isfinite(interval_s) or interval_s <= 0:
         raise ValueError("interval must be finite and positive")
@@ -38,7 +45,8 @@ def simulate(measurement: dict, interval_s: float, include_saves: bool = True) -
         parallel_identity=m.get("parallel_identity"),
         timeline=[], segments=[],
     )
-    if m["method"] == "chameleon" or (m["method"] == "resihp" and "applicable_intervals_s" in m):
+    if (m["method"] == "chameleon" or "applicable_intervals_s" in m
+            or (m["method"] == "soft" and m.get("recovery_mtti_seconds") and m["case_id"] != "no_fault")):
         if interval_s not in measured_intervals(m):
             result.update(status="missing_D_measurement", config_id=None)
             return result
@@ -46,7 +54,19 @@ def simulate(measurement: dict, interval_s: float, include_saves: bool = True) -
         result["status"] = "smoke_excluded" if m["mode"] not in ("formal", ATOMIC) else m["status"]
         return result
     batch, seq = m["contract"]["gbs"], m["contract"]["seq_length"]
-    period = PAPER_CKPT_INTERVAL if m["method"] == "ckpt_restart" else m["checkpoint_interval"]
+    period = m["checkpoint_interval"]
+    if m["method"] == "ckpt_restart":
+        if appendix:
+            period = PAPER_CKPT_INTERVAL
+        elif m.get("producer") != "resihp":
+            result.update(status="missing_resihp_measurement")
+            return result
+        else:
+            try:
+                period = checkpoint_period(m["stages"][0].get("save_s"), m["stages"][0]["t_s"], interval_s)
+            except ValueError:
+                result.update(status="missing_resihp_measurement")
+                return result
     result["projection_checkpoint_interval"] = period
     total = 0
     tokens = 0.0
@@ -93,7 +113,7 @@ def simulate(measurement: dict, interval_s: float, include_saves: bool = True) -
         effective = tk + ((save or 0) / period if include_saves else 0)
         rollback = recovery["rollback_s"] if recovery else 0.0
         if recovery and m["method"] == "ckpt_restart" and not recovery.get("no_active_target"):
-            rollback = PAPER_CKPT_INTERVAL / 2 * tk
+            rollback = period / 2 * tk
         segment.update(projected_rollback_s=rollback, ordinary_samples_per_s=batch / effective)
         pause = recovery["wall_s"] + rollback if recovery else 0.0
         if continuous and slot < 4 and pause > interval_s:
@@ -102,8 +122,15 @@ def simulate(measurement: dict, interval_s: float, include_saves: bool = True) -
         # A credited recovery commits at its observed boundary. Every subsequent
         # ordinary commit is one full effective step later, on this same clock.
         credit = recovery["recovery_credit_steps"] if recovery else 0
-        first = pause if credit else pause + effective
         rate = stage.get("effective_tokens_per_sample")
+        first = pause + effective
+        if credit and pause <= interval_s:
+            total += batch
+            tokens = None if rate is None or tokens is None else tokens + batch * rate
+            result["timeline"].append(dict(time_s=start + pause, samples=total, effective_tokens=tokens, event="commit"))
+            first = pause + recovery.get("first_ordinary_step_s", effective)
+        elif credit:
+            first = pause
         if rate is None:
             tokens = None
         if first <= interval_s:
@@ -161,8 +188,10 @@ def measurement_key(m):
 
 def measured_intervals(m):
     intervals = paper_intervals(m)
+    if m["method"] == "soft" and m.get("recovery_mtti_seconds") and m["case_id"] != "no_fault":
+        return (m["recovery_mtti_seconds"],)
     if m["method"] == "chameleon" or "applicable_intervals_s" in m:
-        if m["method"] not in ("chameleon", "resihp"):
+        if m["method"] not in ("chameleon", "resihp", "ckpt_restart"):
             raise ValueError("interval-specific measurements require Chameleon or ResiHP")
         ds = m.get("applicable_intervals_s")
         if (
@@ -212,21 +241,25 @@ def sweep(measurements: list[dict]) -> tuple[list[dict], list[dict]]:
                 projection = simulate(m, 1800, saves)
                 if projection["samples_per_s"] is not None:
                     step = m["contract"]["gbs"] / projection["segments"][0]["ordinary_samples_per_s"]
-                    refs[key, m["method"], measurement_key(m)[5], saves] = ref["t_s"], step, projection["samples_per_s"]
-            if m["method"] == "ckpt_restart":
+                    refs[key, m["method"], measurement_key(m)[5], saves] = ref, step, projection["samples_per_s"]
+            if m["method"] == "ckpt_restart" and m.get("producer") == "resihp":
                 plain[key] = ref["t_s"]
     for identity, slots in sorted(index_measurements(measurements).items()):
         exemplar = slots[min(slots)]
         for delta in paper_intervals(exemplar):
             m = slots.get(delta, exemplar)
+            missing_interval = delta not in slots
             for saves in (False, True):
-                row = simulate(m, delta, saves)
+                row = simulate(dict(m, status="missing_D_measurement") if missing_interval else m, delta, saves)
                 row.update(ettr=None, no_fault_overhead_pct=None, throughput_retention=None, relative_to_nofault_1800s=None)
                 if row["samples_per_s"] is not None:
                     key = reference_key(m)
                     ref = refs.get((key, m["method"], identity[5], saves))
                     if ref:
-                        compute, ref_step, ref_rate = ref
+                        initial, ref_step, ref_rate = ref
+                        compute = initial["t_s"]
+                        if saves and m["method"] == "ckpt_restart":
+                            ref_step = compute + initial["save_s"] / checkpoint_period(initial["save_s"], compute, delta)
                         if ref_rate:
                             row["relative_to_nofault_1800s"] = row["samples_per_s"] / ref_rate
                         row["ettr"] = row["samples_per_s"] * compute / m["contract"]["gbs"]

@@ -135,17 +135,21 @@ class NonuniformParallelFeature(AbstractFeature):
                 'library when present, analytic cold-start otherwise).'
             ),
         )
+        group.add_argument('--recovery-calibration-mode', choices=('require', 'build'), default=None,
+                           help='Require a matching library at startup, or allow collection before it exists.')
+        group.add_argument('--recovery-mtti-seconds', type=float, default=None,
+                           help='Mean fault interval for this physical world size (seconds).')
         group.add_argument(
             '--recovery-calibration-root',
             dest='recovery_calibration_root',
             type=str,
-            default='exp/calibration',
+            default=None,
             help=(
                 'Directory searched for the offline-profiling seed '
                 'calibration_<model>_<hw>.json consumed by '
                 '--recovery-engine=planner (produced by '
-                'scripts/offline_profile.sh). A missing or fingerprint-'
-                'mismatched file falls back to the analytic cold-start stack.'
+                'scripts/offline_profile.sh). Formal evaluation requires a matching '
+                'library; build mode permits cold start.'
             ),
         )
     def pre_validate_args(self, args):

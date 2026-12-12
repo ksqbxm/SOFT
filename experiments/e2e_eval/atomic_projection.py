@@ -22,9 +22,9 @@ def continuous(spec, atom, ref, trace=None):
     world = spec["world_size"]
     model = model_preset(spec["model_name"], world, ATOMIC)
     first = atom["recoveries"][0]
-    observed_first = trace is not None and trace[0]["kill_ranks"] == first["failed_ranks"]
     if trace is None:
         trace = spec["contract"]["continuous_trace"]
+    observed_first = trace[0]["kill_ranks"] == first["failed_ranks"]
     m = dict(atom, case_id="continuous4", stages=[ref["stages"][0]], recoveries=[])
     active = set(range(world))
     fingerprint = digest(trace)
@@ -45,14 +45,15 @@ def continuous(spec, atom, ref, trace=None):
             next_active = sorted(active)
         elif atom["method"] == "ckpt_restart":
             next_active = surviving_ranks(dict(model=model, gbs=spec["gbs"]), sorted(active), ranks)
+        elif policy.get("rule") == "rank_trace":
+            next_active = policy["active_after"][i]
         elif atom["method"] == "soft" or policy.get("rule") == "all_survivors":
             if set(first["active_ranks"]) != set(range(world)) - set(first["failed_ranks"]):
                 raise ValueError("single fault contradicts all-survivors rule")
             next_active = sorted(active - hits)
-        elif policy.get("rule") == "rank_trace":
-            next_active = policy["active_after"][i]
         else:
             raise ValueError("missing continuous rank transition rule")
+        projected["idle_ranks"] = sorted(active - set(ranks) - set(next_active))
         active = active_after(active, ranks, next_active, aborted=not next_active)
         projected.update(active_ranks=next_active, aborted=not active)
         m["recoveries"].append(projected)
@@ -67,7 +68,7 @@ def continuous(spec, atom, ref, trace=None):
     return m
 
 
-def timed_projection(m, ref, delta):
+def timed_projection(m, ref, delta, *, appendix=False):
     """Add init/exit once to the fixed observation window and its GPU-second integral."""
     stages = [dict(s) for s in m["stages"]]
     stages[0] = dict(ref["stages"][0])
@@ -75,7 +76,7 @@ def timed_projection(m, ref, delta):
         for s in stages:
             if s.get("save_s") is None:
                 s["save_s"] = stages[0].get("save_s")
-    row = simulate(dict(m, stages=stages), delta)
+    row = simulate(dict(m, stages=stages), delta, appendix=appendix)
     row["source_run"] = m.get("source_run", m["config_id"])
     row["reference_config_id"] = ref["config_id"]
     row["projection_assumption"] = (
@@ -195,6 +196,8 @@ def project_case(index, spec, case, delta, key):
     if atom["status"] not in ("ok", "aborted"):
         return row, checks
     ref = index.get((*key[:3], "no_fault", *key[4:]), {}).get(delta)
+    if atom["method"] == "ckpt_restart" and (not ref or ref["status"] != "ok"):
+        return dict(status="missing_resihp_measurement"), checks
     if not ref or ref["status"] != "ok" or not matched(atom, ref):
         return dict(status="missing_matched_reference"), checks
     if case == "continuous4" and (atom["status"] != "ok" or not atom["recoveries"]):
@@ -223,7 +226,7 @@ def project_case(index, spec, case, delta, key):
 def atomic_report(output, measurements, specs):
     index = index_measurements(measurements)
     spec_by_case = {(s["model_name"], s["case_id"]): s for s in specs}
-    rows, validation = [], []
+    rows, validation, appendix_rows = [], [], []
     cases = list(spec_by_case)
     cases.extend(
         (model, "continuous4")
@@ -266,6 +269,14 @@ def atomic_report(output, measurements, specs):
                             projection, checks = dict(status="unavailable_transition", reason=str(error)), []
                         row.update(projection)
                         validation.extend(checks)
+                    if method == "ckpt_restart":
+                        if not key:
+                            row["status"] = "missing_resihp_measurement"
+                        elif row.get("samples_per_s") is not None:
+                            ref = index[(*key[:3], "no_fault", *key[4:])][delta]
+                            modeled = continuous(spec_by_case[model, source], m, ref) if case == "continuous4" else m
+                            extra = timed_projection(modeled, ref, delta, appendix=True)
+                            appendix_rows.append({k: extra[k] for k in ("method", "case_id", "model_name", "interval_s", "samples_per_s")})
                     rows.append(row)
     summary = []
     for row in rows:
@@ -294,6 +305,7 @@ def atomic_report(output, measurements, specs):
         output / "measurements.json",
         dict(schema_version=4, mode=ATOMIC, records=[m for m in measurements if "contract" in m]),
     )
+    write_csv(output / "simulation/appendix_ckpt_20_steps.csv", appendix_rows)
     write_csv(output / "simulation/monotonicity.csv", monotonicity(rows))
     write_csv(output / "simulation/continuous_validation.csv", validation)
     return rows, summary

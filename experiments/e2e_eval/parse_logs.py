@@ -312,6 +312,59 @@ def measure_soft_recovery(starts, events, by_step, step_time, issues):
     return {}
 
 
+def soft_phase_account(rec, start, events, planner, decisions):
+    """Place native pre-group durations and timestamped worker spans on the fault clock."""
+    trace = [e for e in events if e["attempt"] == start["attempt"] and e["rank"] == start["rank"]
+             and e["clock_id"] == start["clock_id"]]
+    iteration = start["iteration"]
+    origin = start["monotonic_ns"]
+    wall = rec["wall_s"]
+    spans = []
+
+    def at(e):
+        return (e["monotonic_ns"] - origin) / 1e9
+
+    setup = [e for e in trace if e["event"] == "recovery_setup_start" and e.get("iteration") == iteration]
+    if len(setup) == 1:
+        rec["detection_s"] = at(setup[0])
+        spans.append((0, rec["detection_s"]))
+    if any(e["clock_id"] != start["clock_id"] for e in events
+           if e["attempt"] == start["attempt"] and e["rank"] == start["rank"] and e.get("iteration") == iteration
+           and e["event"] in ("recovery_setup_start", "training_groups_end", "transfer_end")):
+        return False
+    for event in ("training_groups_end", "transfer_end"):
+        for e in trace:
+            if e["event"] == event and e.get("iteration") == iteration:
+                spans.append((at(e) - e["duration_s"], at(e)))
+    steps = [e for e in trace if e["event"] == "step_start" and e.get("iteration") == iteration + 1]
+    ends = [e for e in trace if e["event"] == "step_end" and e.get("iteration") == iteration + 1]
+    if len(steps) == len(ends) == 1:
+        left, right = at(steps[0]), at(ends[0])
+        rec["recovery_step_s"] = right - left
+        spans.append((left, right))
+    # The historical planner's first survivor-world collective was lazy. Its outer
+    # duration includes schema exchange. Only the inner search is timed separately.
+    search = next((re.search(r"\bdecide_ms=(\d+(?:\.\d+)?)\b", d.get("reason", ""))
+                   for d in decisions if d["observer_rank"] == start["rank"]), None)
+    outer = rec.get("decision_s")
+    if search and outer is not None and rec.get("comm_rebuild_s") is not None:
+        inner = min(float(search[1]) / 1000, outer)  # Legacy search clock rounded to milliseconds.
+        rec["comm_rebuild_s"] += outer - inner
+        rec["decision_s"] = inner
+        rec["phase_sources"]["decision_s"] = "rank-local planner search (rounded ms)"
+        rec["phase_sources"]["comm_rebuild_s"] = "world and training groups plus non-search portion of legacy decide (includes schema exchange)"
+    if outer is not None:
+        # Native world rebuild and decide run sequentially inside setup before training groups.
+        if len(setup) != 1 or "world_rebuild_ms" not in planner:
+            return False
+        left = at(setup[0])
+        spans.append((left, left + outer + planner["world_rebuild_ms"] / 1000))
+    ordered = sorted(spans)
+    return bool(ordered) and all(0 <= a <= b <= wall for a, b in ordered) and all(
+        left[1] <= right[0] for left, right in zip(ordered, ordered[1:])
+    )
+
+
 def add_step_metrics(m, commits):
     initial = m["world_size"]
     alive, active = set(range(initial)), initial
@@ -336,6 +389,8 @@ def add_step_metrics(m, commits):
         if e["replay"]:
             idx = next((j + 1 for j, r in enumerate(m["recoveries"]) if r.get("restart_attempt") == e["attempt"]), idx)
         loss = losses.get((e["attempt"], e["iteration"]))
+        if e["recovery"] and loss and loss["loss"] == 0:
+            loss = None
         alive_count = m["stages"][idx]["alive_gpus"] if idx < len(m["stages"]) else None
         duration = e["commit_interval_s"]
         rate = e["effective_tokens"] / duration if e["batch_verified"] and duration > 0 else None
@@ -543,6 +598,10 @@ def parse_attempts(run: Path, spec: dict):
         ]
         if decisions:
             rec["active_ranks"] = decisions[0]["active_ranks"]
+            rec["idle_ranks"] = sorted(previous - set(f["kill_ranks"]) - set(rec["active_ranks"]))
+            if any("idle_ranks" in d and (not rank_list(d["idle_ranks"]) or set(d["idle_ranks"]) != set(rec["idle_ranks"]))
+                   for d in decisions):
+                issues.append(f"idle ranks contradict active or failed ranks for event {k}")
             if any(e["active_ranks"] != rec["active_ranks"] for e in decisions):
                 issues.append(f"inconsistent active ranks for event {k}")
         start_seq = {e["rank"]: e["sequence"] for e in starts}
@@ -638,15 +697,8 @@ def parse_attempts(run: Path, spec: dict):
             else None,
             rollback_loss_s=rec["rollback_s"],
         )
-        if spec["mode"] == ATOMIC and clock_rank is not None:
-            start = next((s for s in starts if s["rank"] == clock_rank), None)
-            setup = next((e for e in events if e["event"] == "recovery_setup_start"
-                          and e.get("iteration") == f["iteration"] and e["rank"] == clock_rank
-                          and start and e["clock_id"] == start["clock_id"]
-                          and e["sequence"] > start["sequence"]), None)
-            if setup:
-                rec["detection_s"] = (setup["monotonic_ns"] - start["monotonic_ns"]) / 1e9
-        rec["phases_disjoint"] = True
+        # Restart init is measured on the supervisor clock and explicitly excludes load.
+        rec["phases_disjoint"] = bool(launch_ready is not None and load is not None and launch_ready >= load)
         rec["phase_sources"] = dict(
             detection_s="injected fault to recovery setup on the same survivor clock",
             decision_s="native decide_ms",
@@ -657,6 +709,13 @@ def parse_attempts(run: Path, spec: dict):
             restart_init_s="supervisor launch-to-ready minus load, includes polling",
             rollback_loss_s="verified replay commits",
         )
+        if spec["method"] == "soft" and rec.get("wall_s") is not None and clock_rank is not None:
+            start = next(e for e in starts if e["rank"] == clock_rank)
+            rec["phases_disjoint"] = soft_phase_account(rec, start, events, planner, decisions)
+            rec["phase_sources"]["recovery_step_s"] = "step_start to step_end on the timing rank"
+            following = [e for e in by_step.get((attempt_id, f["iteration"] + 2), []) if e["rank"] == clock_rank]
+            if len(following) == 1 and not following[0]["skipped"]:
+                rec["first_ordinary_step_s"] = following[0]["commit_interval_s"]
         if rec.get("no_active_target"):
             rec["active_ranks"] = sorted(previous)
         try:
@@ -820,7 +879,7 @@ def atomic_evidence(spec, run, result):
 def parse_run(run: Path) -> dict:
     """Export the observed outcome, including runs stopped before any training."""
     spec = read_json(run / "spec.json")
-    validate_spec(spec)
+    validate_spec(spec, historical=True)
     probe = run / "preflight/result.json"
     if probe.exists() and (preflight := read_json(probe))["status"] == "blocked":
         result = dict(status="blocked", issues=preflight["issues"], stages=[], recoveries=[], progress_highwater=0,
@@ -830,6 +889,9 @@ def parse_run(run: Path) -> dict:
         result, events, commits = parse_attempts(run, spec)
     result.update({k: spec[k] for k in ("schema_version", "run_id", "method", "model_name", "world_size",
                                         "case_id", "repeat_id", "config_id", "mode", "contract", "checkpoint_interval")})
+    for key in ("initial_layer_ranges", "reference_mtti_s", "recovery_mtti_seconds"):
+        if key in spec:
+            result[key] = spec[key]
     result.update(source_run=str(run), parallel_identity=parallel_identity(spec))
     add_step_metrics(result, commits)
     if spec["mode"] == ATOMIC:

@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from baseline_contract import validate_import
+from baseline_contract import initial_layout_issue, validate_import
 from config import (ATOMIC, ATOMIC_VERSION, CASES, METHODS, MODELS,
                     SCHEMA_VERSION, WORLD_SIZES, digest, external_dir,
                     generate, parallel_identity, read_json, validate_spec,
@@ -15,7 +15,7 @@ from config import (ATOMIC, ATOMIC_VERSION, CASES, METHODS, MODELS,
 from evidence import workload_evidence
 from launcher import run_spec
 from parse_logs import parse_run
-from report import report
+from report import report, write_csv, write_recovery_tables
 from simulate import index_measurements, measurement_key, sweep
 
 
@@ -84,6 +84,12 @@ def collect(manifest, incoming=None):
             if manifest["mode"] == ATOMIC:
                 from validate_contract import validate_document
                 validate_document("measurements", measured)
+            if spec.get("initial_layer_ranges") != measured.get("initial_layer_ranges") and measured["status"] == "ok":
+                measured["comparison_issue"] = initial_layout_issue(measured, spec)
+            if spec["method"] == "soft" and measured.get("recovery_mtti_seconds", spec["recovery_mtti_seconds"]) != spec["recovery_mtti_seconds"]:
+                raise ValueError(f"measurement MTTI differs from spec: {path}")
+            if spec["method"] == "soft":
+                measured["recovery_mtti_seconds"] = spec["recovery_mtti_seconds"]
             measurements.append(measured)
             if measured["status"] in ("ok", "aborted"):
                 references[key] = measured["evidence_identity"]
@@ -104,13 +110,19 @@ def collect(manifest, incoming=None):
             validate_document("measurements", m)
         validate_import(m, specs[key], references.get(key))
     if incoming is not None:
-        key = measurement_key(incoming), sorted(incoming.get("applicable_intervals_s", []))
+        key = measurement_key(incoming), sorted(incoming.get("applicable_intervals_s", [])), incoming.get("initial_layer_ranges")
         destination = imports / (digest(key) + ".json")
         if not destination.exists() or read_json(destination) != incoming:
-            index_measurements([*stored, incoming])
+            compatible = [m for m in [*stored, incoming] if case_key(m) == case_key(incoming)
+                          and not initial_layout_issue(m, specs[case_key(m)])]
+            index_measurements(compatible)
             write_json(destination, incoming)
         print(destination)
         return
+    for m in stored:
+        issue = initial_layout_issue(m, specs[case_key(m)])
+        if issue:
+            m["comparison_issue"] = issue
     measurements.extend(stored)
     return measurements, list(specs.values())
 
@@ -125,6 +137,9 @@ def main(argv: list[str] | None = None) -> None:
     gen.add_argument("--suite", choices=["all"], default="all")
     gen.add_argument("--repeats", type=int)
     gen.add_argument("--mode", choices=[ATOMIC, "formal", "smoke"])
+    gen.add_argument("--reference-mtti-seconds", type=int, default=1800, help="Fault interval D at 256 devices")
+    gen.add_argument("--recovery-calibration-mode", choices=("require", "build"), default="require")
+    gen.add_argument("--diagnostic", action="store_true", help="Enable timers in smoke runs")
     gen.add_argument("--seed", type=int, default=1234)
     gen.add_argument("--fault-seed", type=int, default=1234)
     for cmd in (gen,):
@@ -160,7 +175,8 @@ def main(argv: list[str] | None = None) -> None:
         path = generate(args.output_dir, world, repeats, mode,
                         (args.model,) if args.model else tuple(MODELS),
                         (args.method,) if args.method else METHODS,
-                        (args.case,) if args.case else CASES, args.seed, args.fault_seed)
+                        (args.case,) if args.case else CASES, args.seed, args.fault_seed,
+                        args.reference_mtti_seconds, args.recovery_calibration_mode, args.diagnostic)
         print(path)
     elif args.command == "run":
         manifest = load_manifest(args.manifest)
@@ -194,6 +210,21 @@ def main(argv: list[str] | None = None) -> None:
             records, cases = collect(manifest)
             measurements.extend(records)
             specs.extend(cases)
+        columns = ("method", "world_size", "case_id", "config_id", "source_run", "initial_layer_ranges", "comparison_issue")
+        write_csv(output / "simulation/baseline_layout_exclusions.csv",
+                  ({key: m.get(key) for key in columns} for m in measurements if m.get("comparison_issue")), columns)
+        measurements = [m for m in measurements if not m.get("comparison_issue")]
+        if manifests[0]["mode"] == "formal":
+            def checkpoint_case(m):
+                return m["model_name"], m["case_id"], m["repeat_id"]
+            available = {checkpoint_case(m) for m in measurements if m["method"] == "ckpt_restart"}
+            for s in specs:
+                if checkpoint_case(s) not in available:
+                    measurements.append(dict(schema_version=SCHEMA_VERSION, mode="formal", method="ckpt_restart",
+                                             model_name=s["model_name"], case_id=s["case_id"], world_size=s["world_size"],
+                                             repeat_id=s["repeat_id"], config_id=None, parallel_identity=None, recoveries=[],
+                                             status="missing_resihp_measurement"))
+                    available.add(checkpoint_case(s))
         plots = args.command == "report" and not args.no_plots
         results = {}
         if manifests[0]["mode"] == ATOMIC:
@@ -203,6 +234,8 @@ def main(argv: list[str] | None = None) -> None:
             if any(s["model_name"] == "8b" for s in specs):
                 weak = weak_rows(measurements, specs, worlds)
                 table = weak_report(output, weak, plots)
+                appendix = weak_rows(measurements, specs, worlds, appendix=True)
+                write_csv(output / "simulation/appendix_weak_ckpt_20_steps.csv", appendix)
             if worlds == [256]:
                 from atomic_projection import atomic_report
 
@@ -212,6 +245,7 @@ def main(argv: list[str] | None = None) -> None:
                     results["weak_scaling"] = weak
             else:
                 rows, summary = weak, table
+                write_recovery_tables(output / "simulation", measurements)
                 write_json(output / "measurements.json", dict(schema_version=4, mode=ATOMIC,
                            records=[m for m in measurements if "contract" in m]))
         else:

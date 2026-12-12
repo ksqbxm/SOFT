@@ -21,12 +21,14 @@ from weak_scaling import BASELINES, comparisons, fault_ranks, weak_rows
 
 def synthetic(spec, method):
     m = read_json(CONTRACT / "examples/measurements.json")
-    for k in ("world_size", "model_name", "case_id", "run_id", "contract", "workload_id", "config_id"):
+    for k in ("world_size", "model_name", "case_id", "run_id", "contract", "workload_id", "config_id", "initial_layer_ranges"):
         m[k] = spec[k]
     world = spec["world_size"]
     batch = spec["gbs"]
     m.update(method=method, parallel_identity=parallel_identity(spec), source_run="synthetic-" + method,
              progress_highwater=spec["train_iters"], fault_steps=[f["inject_step"] for f in spec["faults"]])
+    if method == "ckpt_restart":
+        m["producer"] = "resihp"
     if method == "chameleon":
         m.update(applicable_intervals_s=list(actual_intervals(world)), decision_interval_s=1800)
     else:
@@ -77,7 +79,7 @@ def test_fixed_window_costs_and_missing_metrics(tmp_path):
     manifest = read_json(generate(tmp_path, 32, 1, ATOMIC))
     specs = [spec for _, spec in manifest_runs(manifest)]
     soft = [synthetic(s, "soft") for s in specs if s["method"] == "soft"]
-    ckpt = [synthetic(s, "ckpt_restart") for s in specs if s["method"] == "ckpt_restart"]
+    ckpt = [synthetic(s, "ckpt_restart") for s in specs]
     def first(records):
         return weak_rows(records, specs, [32])[0]
     row = first(soft)
@@ -87,8 +89,8 @@ def test_fixed_window_costs_and_missing_metrics(tmp_path):
     assert row["effective_tokens_per_s"] == pytest.approx(1792 * 32 * 2047 / 4800)
     assert row["ettr"] == pytest.approx(1792 * 2 / 4800)
     row = next(comparisons(weak_rows(soft + ckpt, specs, [32])))
-    # Ckpt effective step times are 4s and 5s, with a 40s replay after the 12s restart.
-    steps = 597 + 469
+    period = (2 * 20 * 4800) ** 0.5 / 3
+    steps = int(2390 / (3 + 20 / period)) + int((2398 - 12 - 2 * period) / (4 + 20 / period))
     assert row["baseline_recovery_wall_s"] == 12
     assert row["soft_over_baseline_effective_tokens_per_s"] == pytest.approx(1792 / steps)
     assert row["soft_over_baseline_ettr"] == pytest.approx(1792 * 2 / (steps * 3))
@@ -153,7 +155,7 @@ def test_four_scale_cli(tmp_path):
         paths.extend(["--manifest", path])
         run("generate", "--world-size", world, "--output-dir", root)
         manifest = read_json(path)
-        assert manifest["schema_version"] == 4 and len(manifest["runs"]) == (20 if world == 256 else 4)
+        assert manifest["schema_version"] == 4 and len(manifest["runs"]) == (10 if world == 256 else 2)
         preview = run_spec(Path(manifest["runs"][0]), None, None, dry_run=True)
         assert len(preview["nodes"]) == world//8 and preview["environment"]["LAUNCH_BACKEND"] == "torchrun"
         fingerprints = {}
@@ -172,7 +174,7 @@ def test_four_scale_cli(tmp_path):
             local = synthetic(spec, spec["method"])
             write_json(Path(spec["output_dir"]) / "measurements/measurements.json", local)
             if spec["method"] == "soft":
-                for method in ("chameleon", "resihp"):
+                for method in ("chameleon", "resihp", "ckpt_restart"):
                     external = synthetic(spec, method)
                     if method == "resihp":
                         external["applicable_intervals_s"] = list(actual_intervals(world))
@@ -195,7 +197,7 @@ def test_four_scale_cli(tmp_path):
                         assert run("import-measurements", "--input", record, "--manifest", path, fails=True)
                         write_json(record, external)
         if world == 256:
-            assert digest(fingerprints) == "a5f05b7081dc22fffaa9c02ff194e7396361a6c4fce0474cf7374e45d6f77a8c"
+            assert digest(fingerprints) == "1a95ced1fa012a06ff9135d79cc8654b930c8af406799462a78ee4027b81110a"
     combined = tmp_path / "combined"
     run("simulate", *paths, "--output-dir", combined)
     before = read_json(combined / "simulation/results.json")
@@ -210,6 +212,9 @@ def test_four_scale_cli(tmp_path):
     for r in table:
         n, d = int(r["world_size"]), int(r["reference_mtbf_s"])
         assert int(r["total_time_s"]) == 8*d and int(r["interval_s"]) == d*256//n
+        if d != 1800:
+            assert r["soft_status"] != "ok" and r["soft_recovery_wall_s"] == ""
+            continue
         assert float(r["soft_recovery_wall_s"]) == 12*n//32
         assert float(r["soft_over_baseline_ettr"]) == pytest.approx(float(r["soft_ettr"]) / float(r["baseline_ettr"]))
         assert float(r["soft_over_baseline_effective_tokens_per_s"]) == pytest.approx(

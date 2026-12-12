@@ -31,10 +31,11 @@ ENV = dict(
     NCCL_PXN_DISABLE="0", NCCL_PLUGIN_P2P="ib", NCCL_SOCKET_IFNAME="eno1",
     GLOO_SOCKET_IFNAME="eno1", NCCL_NET_PLUGIN="shca", RCCL_PXN_GPU_BALANCE="1",
     SHCA_DEBUG_MASK="0", SHCA_CMR_LOG_LEVEL="1", UCX_IB_NUM_PATHS="1",
-    NU_RECOVERY_WAVE_MB="32", NU_RECOVERY_SYNC_WAVES="1", NU_PREALLOC_VRAM_GB="36", NCCL_DEBUG="WARN", RCCL_DELAY_UNLINK_SHM="1",
+    TORCH_COMPILE_DISABLE="1", NU_RECOVERY_WAVE_MB="64", NU_RECOVERY_SYNC_WAVES="0", NU_PREALLOC_VRAM_GB="36", NCCL_DEBUG="WARN", RCCL_DELAY_UNLINK_SHM="1",
 )
 CASES = ("no_fault", "single_gpu", "same_node_double", "cross_node_double", "node_failure", "continuous4")
-METHODS = ("soft", "ckpt_restart")
+METHODS = ("soft",)
+CALIBRATION_ROOT = ROOT / "experiments/e2e_eval/calibration"
 INTERVALS = (600, 1800, 3600, 7200, 30960, 78480)
 
 
@@ -84,7 +85,7 @@ def write_json(path: str | Path, value: object, *, fsync: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(path.suffix + ".tmp")
     data = json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-    with temp.open("w", encoding="utf-8") as stream:
+    with temp.open("w", encoding="utf-8", newline="\n") as stream:
         stream.write(data)
         if fsync:
             stream.flush()
@@ -140,13 +141,23 @@ def fault_trace(model: dict, world: int, case: str, mode: str, seed: int) -> lis
                  **({"inject_step": times[i] + 1} if mode == ATOMIC else {})) for i, ranks in enumerate(kills)]
 
 
+def initial_layer_ranges(model: dict) -> list[list[int]]:
+    """Minimize the heaviest stage, preferring full earlier stages on ties."""
+    count, stages = model["layers"], model["pp"]
+    # T4 estimates the 8b head at 1.5 transformer layers. Other models await calibration.
+    head = 1.5 if model["hidden"] == 4096 and count == 36 else 0
+    width = math.ceil((count + head) / stages)
+    bounds = [min(p * width, count - (stages - p)) for p in range(stages)] + [count]
+    return [list(pair) for pair in zip(bounds, bounds[1:])]
+
+
 def layout(model: dict, world: int) -> dict:
     """Emit the production v2 schema with contiguous physical replicas."""
     tp, pp = model["tp"], model["pp"]
-    layers = model["layers"] // pp
+    ranges = initial_layer_ranges(model)
     return {"version": 2, "replicas": [
         {"replica_id": d, "num_microbatches": 16, "stages": [
-            {"layers": [p * layers, (p + 1) * layers], "tp_size": tp,
+            {"layers": ranges[p], "tp_size": tp,
              "ranks": list(range(d * tp * pp + p * tp, d * tp * pp + (p + 1) * tp))}
             for p in range(pp)]}
         for d in range(world // (tp * pp))]}
@@ -176,21 +187,40 @@ def model_preset(name: str, world: int, mode="formal") -> dict:
     return dict(model)
 
 
-def validate_spec(spec: dict) -> None:
+def validate_spec(spec: dict, *, historical: bool = False) -> None:
     """Check batch, head, layer and fault invariants without GPU imports."""
     atomic = spec["mode"] == ATOMIC
+    m, world = spec["model"], spec["world_size"]
+    if world not in WORLD_SIZES or (world == 32 and spec["mode"] == "formal") or spec["method"] not in ("soft", "ckpt_restart"):
+        raise ValueError("unsupported world size or method")
+    if m != model_preset(spec["model_name"], world, spec["mode"]):
+        raise ValueError("model differs from the reference topology or dimensions")
+    legacy = historical and "reference_mtti_s" not in spec
+    expected_env = dict(ENV)
+    if legacy:
+        expected_env.pop("TORCH_COMPILE_DISABLE")
+        wave = tuple(spec["env"].get(k) for k in ("NU_RECOVERY_WAVE_MB", "NU_RECOVERY_SYNC_WAVES"))
+        if wave not in (("32", "1"), ("64", "0")):
+            raise ValueError("unrecognized historical wave settings")
+        expected_env.update(NU_RECOVERY_WAVE_MB=wave[0], NU_RECOVERY_SYNC_WAVES=wave[1])
+    else:
+        d = spec.get("reference_mtti_s")
+        if (type(d) is not int or d <= 0 or spec.get("recovery_mtti_seconds") != d * (256 // spec["world_size"])
+                or spec.get("initial_layer_ranges") != initial_layer_ranges(spec["model"])
+                or type(spec.get("diagnostic")) is not bool):
+            raise ValueError("invalid MTTI or initial layer ranges")
+        if spec.get("recovery_calibration_mode") not in ("require", "build") or (
+                spec["mode"] != "smoke" and (spec["recovery_calibration_mode"] != "require" or spec.get("diagnostic"))):
+            raise ValueError("formal evaluation requires calibration and timers off")
+        if not atomic and spec["env"] != expected_env:
+            raise ValueError("worker environment differs from evaluation settings")
     if atomic:
         if (spec["repeat_id"] != 0 or spec["image"] != IMAGE
-                or spec["env"] != dict(ENV, NCCL_DEBUG="INFO", NCCL_DEBUG_SUBSYS="INIT")
+                or spec["env"] != dict(expected_env, NCCL_DEBUG="INFO", NCCL_DEBUG_SUBSYS="INIT")
                 or not atomic_case(spec["world_size"], spec["model_name"], spec["case_id"])):
             raise ValueError("invalid atomic256 topology, environment or matrix")
     if spec.get("schema_version") != (ATOMIC_VERSION if atomic else SCHEMA_VERSION):
         raise ValueError("regenerate experiment configuration for the selected protocol")
-    m, world = spec["model"], spec["world_size"]
-    if world not in WORLD_SIZES or (world == 32 and not atomic) or spec["method"] not in METHODS:
-        raise ValueError("unsupported world size or method")
-    if m != model_preset(spec["model_name"], world, spec["mode"]):
-        raise ValueError("model differs from the reference topology or dimensions")
     tp, pp = m["tp"], m["pp"]
     if any(x % tp for x in (m["heads"], m["groups"], m["hidden"], m["ffn"])):
         raise ValueError("model dimensions must divide TP")
@@ -258,7 +288,8 @@ def parallel_identity(spec):
 
 def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "formal",
              models: tuple = tuple(MODELS), methods: tuple = METHODS, cases: tuple = CASES,
-             seed: int = 1234, fault_seed: int = 1234) -> Path:
+             seed: int = 1234, fault_seed: int = 1234, reference_mtti_s: int = 1800,
+             calibration_mode: str = "require", diagnostic: bool = False) -> Path:
     """Generate a de-duplicated matrix; JSON files are also valid YAML."""
     output = external_dir(output)
     if world not in WORLD_SIZES or repeats < 1 or mode not in ("formal", "smoke", ATOMIC):
@@ -266,8 +297,6 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
     if (output / "manifest.json").exists():
         raise FileExistsError("manifest already exists; choose a new output directory")
     env = dict(ENV)
-    for key in ("NU_RECOVERY_WAVE_MB", "NU_RECOVERY_SYNC_WAVES"):
-        env[key] = os.environ.get(key, env[key])
     version = SCHEMA_VERSION
     if mode == ATOMIC:
         if repeats != 1:
@@ -293,7 +322,10 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                                 repeat_id=repeat, mode=mode, case_id=case, seed=seed, faults=faults,
                                 fault_seed=fault_seed, checkpoint_interval=interval, train_iters=end,
                                 recompute=name in ("14b", "32b"),
-                                image=IMAGE, env=env, output_dir=str(output / run_id))
+                                image=IMAGE, env=env, output_dir=str(output / run_id),
+                                reference_mtti_s=reference_mtti_s, recovery_mtti_seconds=reference_mtti_s * (256 // world),
+                                recovery_calibration_mode=calibration_mode, diagnostic=diagnostic,
+                                initial_layer_ranges=initial_layer_ranges(m))
                     spec["contract"] = contract(spec)
                     if mode == ATOMIC:
                         spec["workload_id"] = digest(spec["contract"])
@@ -341,7 +373,11 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
         args += ["--lr-decay-iters", "18"]
     if spec["method"] == "soft":
         args += ["--nonuniform-parallel-layout", str(config_dir / "layout.json"),
-                 "--recovery-engine", "planner", "--recovery-calibration-root", str(run_dir / "calibration")]
+                 "--recovery-engine", "planner", "--recovery-calibration-root", str(CALIBRATION_ROOT),
+                 "--recovery-calibration-mode", spec["recovery_calibration_mode"],
+                 "--recovery-mtti-seconds", str(spec["recovery_mtti_seconds"])]
+        if spec.get("diagnostic"):
+            args += ["--timing-log-level", "2", "--nonuniform-parallel-profile-timers"]
         if spec["faults"]:
             args += ["--nonuniform-parallel-prototype-elastic-config", str(config_dir / "faults.json")]
     elif spec["mode"] == ATOMIC:
@@ -357,7 +393,31 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
                  "--save-interval", str(spec["checkpoint_interval"])]
         if load:
             args += ["--load", str(run_dir / "checkpoints")]
+    validate_train_argv(spec, args)
     return args
+
+
+def validate_train_argv(spec: dict, args: list[str]) -> None:
+    """Check actual worker argv, including --option=value spellings."""
+    if spec["method"] != "soft":
+        return
+    options = [token.partition("=")[0] for token in args]
+    if "--disable-jit-fuser" in options:
+        raise ValueError("unsupported --disable-jit-fuser")
+    if spec["mode"] != "smoke" and any(
+        option.startswith("--") and ("timing" in option or "timer" in option or "profil" in option)
+        for option in options
+    ):
+        raise ValueError("diagnostic flags are forbidden during formal evaluation")
+    for key, expected in (("--recovery-calibration-mode", spec["recovery_calibration_mode"]),
+                          ("--recovery-mtti-seconds", str(spec["recovery_mtti_seconds"])),
+                          ("--recovery-calibration-root", str(CALIBRATION_ROOT))):
+        if options.count(key) != 1:
+            raise ValueError(f"expected one {key}")
+        i = options.index(key)
+        value = args[i].split("=", 1)[1] if "=" in args[i] else (args[i + 1] if i + 1 < len(args) else None)
+        if value != expected or (key == "--recovery-calibration-mode" and spec["mode"] != "smoke" and value != "require"):
+            raise ValueError(f"{key} conflicts with the evaluation spec")
 
 
 def source_identity() -> dict:

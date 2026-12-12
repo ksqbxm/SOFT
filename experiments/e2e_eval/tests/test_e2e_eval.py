@@ -46,7 +46,7 @@ def production_schema():
 @pytest.mark.parametrize("world", [64, 128, 256])
 def test_matrix_and_production_layout(world, tmp_path, production_schema):
     manifest = read_json(generate(tmp_path / str(world), world))
-    assert len(manifest["runs"]) == 72
+    assert len(manifest["runs"]) == 36
     for filename in manifest["runs"]:
         spec = read_json(filename)
         m = spec["model"]
@@ -88,7 +88,7 @@ def test_matrix_and_production_layout(world, tmp_path, production_schema):
 
 
 def test_trace_is_shared_across_methods(tmp_path):
-    m = read_json(generate(tmp_path / "x", models=("32b",), cases=("continuous4",), repeats=1, world=64))
+    m = read_json(generate(tmp_path / "x", models=("32b",), methods=("soft", "ckpt_restart"), cases=("continuous4",), repeats=1, world=64))
     specs = [read_json(p) for p in m["runs"]]
     assert specs[0]["faults"] == specs[1]["faults"]
     assert [e["iteration"] for e in specs[0]["faults"]] == [6, 14, 22, 30]
@@ -177,6 +177,7 @@ def measured(case="single_gpu", method="soft"):
         case_id=case,
         repeat_id=0,
         config_id="fixture",
+        producer="resihp" if method == "ckpt_restart" else method,
         parallel_identity={"tp": 4, "pp": 4, "dp": 8},
         mode="formal",
         status="ok",
@@ -498,7 +499,7 @@ def test_cli_end_to_end_with_missing_measurements_and_dry_runs(tmp_path):
     invoke("generate", "--world-size", "64", "--mode", "formal", "--output-dir", output)
     manifest = output / "manifest.json"
     lines = invoke("run", "--manifest", manifest, "--jobid", "123", "--nodelist", "nodes", "--dry-run").splitlines()
-    assert len(lines) == 72
+    assert len(lines) == 36
     assert all(json.loads(s)["environment"]["LAUNCH_BACKEND"] == "torchrun" for s in lines)
     invoke("simulate", "--manifest", manifest)
     results = read_json(output / "simulation/results.json")
@@ -637,20 +638,24 @@ def test_report_measured_pipeline_with_plots(tmp_path):
     run = make_run(tmp_path)
     measurement = parse_run(run)
     base = dict(measurement, case_id="no_fault", recoveries=[], stages=measurement["stages"][:1])
-    plain = dict(base, method="ckpt_restart", stages=[dict(base["stages"][0], save_s=4)])
+    plain = dict(base, method="ckpt_restart", producer="resihp", stages=[dict(base["stages"][0], save_s=4)])
     rows, summary = sweep([measurement, base, plain])
     output = tmp_path / "report"
     # Retain one interval here; the separate matrix tests cover all intervals.
-    rows = [r for r in rows if r["interval_s"] == 1800]
-    summary = [s for s in summary if s["interval_s"] == 1800]
+    rows = [r for r in rows if r["interval_s"] in (1800, 3600)]
+    summary = [s for s in summary if s["interval_s"] in (1800, 3600)]
     report(output, rows, summary, plots=True, measurements=[measurement, base, plain])
     assert (output / "simulation/stages.csv").is_file()
     assert "2047" in (output / "simulation/stages.csv").read_text()
     assert next((output / "figures").glob("*.pdf")).read_bytes().startswith(b"%PDF")
     assert next((output / "figures").glob("*.png")).read_bytes().startswith(b"\x89PNG")
-    assert rows[0]["effective_tokens_per_s"] == pytest.approx(rows[0]["samples_per_s"] * 2047)
-    for pattern in ("*ettr.png", "*throughput_retention.png", "*no_fault_overhead_pct.png", "breakdown-*.png", "gpu-hours-*.png"):
+    fault_row = next(r for r in rows if r["case_id"] == "single_gpu" and r["interval_s"] == 3600)
+    assert fault_row["effective_tokens_per_s"] == pytest.approx(fault_row["samples_per_s"] * 2047)
+    for pattern in ("*ettr.png", "*throughput_retention.png", "*no_fault_overhead_pct.png", "gpu-hours-*.png"):
         assert next((output / "figures").glob(pattern)).stat().st_size > 0
+    # This synthetic log has no setup-start timestamp to locate the native timing.
+    assert not measurement["recoveries"][0]["phases_disjoint"]
+    assert not list((output / "figures").glob("breakdown-*.png"))
     assert "n_decision_s" in (output / "simulation/recovery_breakdown_summary.csv").read_text()
     assert "allocated_gpu_hours" in (output / "simulation/timeline.csv").read_text()
 
@@ -666,7 +671,8 @@ def test_checkpoint_replay_evidence(tmp_path):
     after_save = next(s for s in m["steps"] if s["attempt"] == 1 and s["iteration"] == 9)
     assert (after_save["compute_s"], after_save["commit_interval_s"]) == (3, 9)
     assert after_save["effective_tokens_per_s"] == pytest.approx(128 * 2047 / 9)
-    assert simulate(m, 100, True)["samples_per_s"] == (int((100 - 8 - 30) // 3.3) * 128) / 100
+    assert simulate(m, 100, True)["status"] == "missing_resihp_measurement"
+    assert simulate(m, 100, True, appendix=True)["samples_per_s"] == (int((100 - 8 - 30) // 3.3) * 128) / 100
 
 
 def test_preexisting_run_remains_untouched(tmp_path, monkeypatch):
@@ -979,6 +985,7 @@ def test_timeline_uses_observed_recovery_commit_then_normal_steps():
     assert times == sorted(times) and projection["samples_per_s"] == len(times) * 128 / 600
     # A faster-than-normal recovery really committed its first batch.
     r.update(wall_s=0.5)
+    m.pop("applicable_intervals_s")
     early = simulate(dict(m, method="soft"), 1, False)
     assert early["samples_per_s"] == 128 and early["timeline"][0]["time_s"] == 0.5
 
@@ -1097,7 +1104,7 @@ def test_checkpoint_abort_uses_exhausted_physical_replicas(tmp_path, world, acti
     m = parse_run(run)
     assert m["status"] == "aborted", m["issues"]
     assert len(m["stages"]) == len(m["recoveries"]) == len(history)
-    projection = simulate(m, 1800)
+    projection = simulate(m, 1800, appendix=True)
     assert projection["window_s"] == 9000 and projection["samples_per_s"] > 0
     abort, = (point for point in projection["timeline"] if point["event"] == "abort")
     assert abort["time_s"] == len(history) * 1800
@@ -1318,10 +1325,11 @@ def test_matched_efficiency_and_allocated_hours():
         )
         for case in ("no_fault", "single_gpu")
     ]
-    assert plain["no_fault_overhead_pct"] == 50
-    assert row["segments"][0]["projected_rollback_s"] == 30
+    period = (2 * 20 * 1800) ** 0.5 / 2
+    assert plain["no_fault_overhead_pct"] == pytest.approx(100 * 20 / period / 2)
+    assert row["segments"][0]["projected_rollback_s"] == pytest.approx(period / 2 * 3)
     assert row["ettr"] == row["samples_per_s"] * 2 / 128
-    assert row["throughput_retention"] == pytest.approx(3 / 3.3)
+    assert row["throughput_retention"] == pytest.approx((2 + 20 / period) / (3 + 6 / period))
     end = list(points(row))[-1]
     assert (end["allocated_gpu_hours"], end["alive_gpu_hours"], end["active_gpu_hours"]) == (64, 63.5, 6.5)
     assert sweep([m])[0][0]["ettr"] is None
@@ -1343,7 +1351,7 @@ def test_paper_projection_charges_no_rollback_for_idle_target():
     m["recoveries"][0].update(no_active_target=True, wall_s=0, rollback_s=0, recovery_credit_steps=0)
     projected = simulate(m, 100)
     assert projected["segments"][0]["projected_rollback_s"] == 0
-    assert projected["timeline"][0]["time_s"] == 3
+    assert projected["timeline"][0]["time_s"] == pytest.approx(2 + 20 / ((2 * 20 * 100) ** 0.5 / 2))
 
 
 @pytest.mark.parametrize("invalid", [{"active_gpus": 128}, {"gbs_consistent": False}, {"gbs": 64},

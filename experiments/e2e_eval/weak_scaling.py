@@ -8,13 +8,13 @@ from atomic_projection import continuous, matched
 from config import (ATOMIC, INTERVALS, PAPER_CKPT_INTERVAL, actual_intervals,
                     fault_ranks, weak_trace)
 from report import write_csv
-from simulate import index_measurements
+from simulate import checkpoint_period, index_measurements
 
 BASELINES = ("ckpt_restart", "chameleon", "resihp")
-METRICS = ("effective_tokens_per_s", "ettr", "recovery_wall_s")
+METRICS = ("effective_tokens_per_s", "ettr", "samples_per_s", "recovery_wall_s")
 
 
-def project_window(spec, atom, ref, row):
+def project_window(spec, atom, ref, row, *, appendix=False):
     """Charge lifecycle, recovery, replay and amortized saves on one absolute clock."""
     horizon = row["total_time_s"]
     times, ranks = row["fault_times_s"], row["fault_ranks"]
@@ -26,7 +26,17 @@ def project_window(spec, atom, ref, row):
     if init is None or teardown is None or times[0] < init or times[-1] >= horizon - teardown:
         raise ValueError("fault_overlaps_unmeasured_lifecycle")
     batch = spec["gbs"]
+    period = ref["checkpoint_interval"]
+    if atom["method"] == "ckpt_restart":
+        if not appendix:
+            if atom.get("producer") != "resihp" or ref.get("producer") != "resihp":
+                raise ValueError("missing_resihp_measurement")
+            period = checkpoint_period(initial.get("save_s"), initial["t_s"], row["interval_s"])
+        else:
+            period = PAPER_CKPT_INTERVAL
+        row["projection_checkpoint_interval"] = period
     ready, stage, credit = init, initial, 0
+    first_ordinary = None
     steps, tokens, recovery_wall = 0, 0.0, 0.0
     progress_reason = None
     row.update(status="ok", init_s=init, teardown_s=teardown, teardown_in_window_s=teardown, events=[])
@@ -46,8 +56,12 @@ def project_window(spec, atom, ref, row):
             if save is None:
                 progress_reason = "missing_checkpoint_save_cost"
                 return
-            step += save / PAPER_CKPT_INTERVAL
-        count = credit + math.floor((end - ready) / step)
+            step += save / period
+        elapsed = end - ready
+        if credit and first_ordinary is not None:
+            count = credit + (1 + math.floor((elapsed - first_ordinary) / step) if elapsed >= first_ordinary else 0)
+        else:
+            count = credit + math.floor(elapsed / step)
         steps += count
         rate = stage.get("effective_tokens_per_sample")
         if count and tokens is not None:
@@ -89,10 +103,11 @@ def project_window(spec, atom, ref, row):
         stage = stages[i + 1]
         replay = rec["rollback_s"]
         if atom["method"] == "ckpt_restart":
-            replay = PAPER_CKPT_INTERVAL / 2 * stage["t_s"] if stage["t_s"] is not None else None
+            replay = period / 2 * stage["t_s"] if stage["t_s"] is not None else None
         event["projected_rollback_s"] = replay
         if replay is None:
             progress_reason = "missing_replay_cost"
+        first_ordinary = rec.get("first_ordinary_step_s")
         ready, credit = time + wall + (replay or 0), rec["recovery_credit_steps"]
     if active:
         # A final recovery already in flight can finish during the reserved exit
@@ -104,20 +119,20 @@ def project_window(spec, atom, ref, row):
     if progress_reason:
         row.update(status="incomplete", ettr_reason=progress_reason, effective_tokens_per_s_reason=progress_reason)
     else:
-        row.update(committed_steps=steps, ettr=steps * initial["t_s"] / horizon)
+        row.update(committed_steps=steps, samples_per_s=steps * batch / horizon, ettr=steps * initial["t_s"] / horizon)
         if tokens is None:
             row["effective_tokens_per_s_reason"] = "missing_effective_token_count"
         else:
             row["effective_tokens_per_s"] = tokens / horizon
 
 
-def weak_rows(measurements, specs, worlds):
+def weak_rows(measurements, specs, worlds, *, appendix=False):
     index = index_measurements(measurements)
     by_world = {s["world_size"]: s for s in specs if s["model_name"] == "8b" and s["case_id"] == "single_gpu"}
     rows = []
     for world in sorted(worlds):
         ranks = fault_ranks(world)
-        for method in ("soft", *BASELINES):
+        for method in (("ckpt_restart",) if appendix else ("soft", *BASELINES)):
             # A layout may have only a no-fault record, or cover only some intervals.
             layouts = {k[5] for k in index if k[:3] == (method, "8b", world) and k[3] in ("single_gpu", "no_fault")}
             for layout in sorted(layouts) or [None]:
@@ -130,13 +145,16 @@ def weak_rows(measurements, specs, worlds):
                                total_time_s=8*d, fault_count=len(ranks), fault_ranks=ranks,
                                fault_times_s=[(j + 0.5)*delta for j in range(len(ranks))],
                                method=method, parallel_identity=layout, effective_tokens_per_s=None,
-                               ettr=None, recovery_wall_s=None, status="incomplete")
+                               samples_per_s=None, ettr=None, recovery_wall_s=None, status="incomplete", events=[])
                     rows.append(row)
                     if world not in by_world:
                         row["reason"] = "missing_single_gpu_spec"
                     elif atom is None or ref is None:
                         missing = key if atom is None else ref_key
-                        row["reason"] = "interval_not_declared" if missing in index else "missing_" + missing[3]
+                        if method == "soft" and missing in index:
+                            row["status"] = "missing_D_measurement"
+                        row["reason"] = ("missing_resihp_measurement" if method == "ckpt_restart" else
+                                         "interval_not_declared" if missing in index else "missing_" + missing[3])
                     elif atom["status"] not in ("ok", "aborted") or ref["status"] != "ok":
                         failed = ref if ref["status"] != "ok" else atom
                         issues = ", ".join(failed.get("issues", [])) or failed["status"]
@@ -148,7 +166,7 @@ def weak_rows(measurements, specs, worlds):
                     else:
                         row.update(config_id=atom["config_id"], reference_config_id=ref["config_id"])
                         try:
-                            project_window(by_world[world], atom, ref, row)
+                            project_window(by_world[world], atom, ref, row, appendix=appendix)
                         except ValueError as error:
                             row.update(status="unavailable", reason=str(error))
     return rows

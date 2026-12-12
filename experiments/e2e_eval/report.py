@@ -21,7 +21,7 @@ def write_csv(path, rows, fields=None):
                           for k, v in row.items()} for row in rows)
 
 
-PHASES = ("detection_s", "decision_s", "comm_rebuild_s", "state_transfer_s", "restart_init_s")
+PHASES = ("detection_s", "decision_s", "comm_rebuild_s", "state_transfer_s", "restart_init_s", "recovery_step_s")
 
 
 def breakdown(recovery):
@@ -64,22 +64,11 @@ def points(row):
                        if tokens is not None else None)
 
 
-def report(output: Path, rows: list[dict], summary: list[dict], plots=True, measurements=()):
-    """Export every status, measured costs, comparable rates and their provenance."""
-    sim = output / "simulation"
+def write_recovery_tables(sim, measurements):
     keys = ("method", "model_name", "world_size", "case_id", "repeat_id", "config_id")
-    ident = lambda m: {key: m.get(key) for key in keys}
-    write_csv(sim / "per_repeat.csv", [{k:v for k,v in r.items() if k not in ("timeline","segments")} for r in rows])
-    write_csv(sim / "timeline.csv", (dict(**ident(r), interval_s=r["interval_s"], accounting=r["accounting"], **p)
-              for r in rows for p in points(r)), [*keys,"interval_s","accounting","time_s","event","samples","effective_tokens","allocated_gpu_hours","alive_gpu_hours","active_gpu_hours"])
-    write_csv(sim/"segments.csv", (dict(**ident(r),interval_s=r["interval_s"],accounting=r["accounting"],**s)
-              for r in rows for s in r["segments"]))
-    if any(m["mode"] == "atomic256" for m in measurements):
-        write_csv(sim / "loss.csv", (dict(**ident(m), **s) for m in measurements for s in m.get("steps", [])))
-    write_csv(sim / "coverage.csv", (dict(**ident(m), status=m["status"], issues=m.get("issues"),
-              parallel_identity=m.get("parallel_identity"), applicable_intervals_s=m.get("applicable_intervals_s"),
-              error_evidence=m.get("error_evidence"),
-              source=m.get("source_run")) for m in measurements))
+    def ident(m):
+        return {key: m.get(key) for key in keys}
+
     stage_rows, recovery_rows, breakdowns = [], [], []
     for m in measurements:
         facts = m.get("contract", {})
@@ -92,6 +81,11 @@ def report(output: Path, rows: list[dict], summary: list[dict], plots=True, meas
                               applicable_intervals_s=m.get("applicable_intervals_s"),status=m["status"], **breakdown(r)) for r in m.get("recoveries",[]))
         recovery_rows.extend(dict(**ident(m), **r) for r in m.get("recoveries", []))
     write_csv(sim / "recovery_breakdown.csv", breakdowns)
+    write_csv(sim / "recovery_phase_totals.csv", (
+        {**{k: b[k] for k in ("method", "world_size", "model_name", "case_id", "event_id")},
+         "phase": phase, "seconds": b[phase], "stackable": b["stackable"]}
+        for b in breakdowns for phase in (*PHASES, "unattributed_s", "wall_s")
+    ))
     # Keep different Chameleon policies/intervals separate, including within one layout.
     cohorts = defaultdict(list)
     phase_keys = (
@@ -124,6 +118,26 @@ def report(output: Path, rows: list[dict], summary: list[dict], plots=True, meas
         if e.get("event") in {"fault_detected","native_complete","recovery_decision_timing","recovery_decision",
                               "donor_complete","damaged_state_ready","healthy_forward_started",
                               "healthy_grad_sync_entered","recovery_step_done","recovery_metrics","recovery_peak_memory"}))
+    return breakdowns
+
+
+def report(output: Path, rows: list[dict], summary: list[dict], plots=True, measurements=()):
+    """Export every status, measured costs, comparable rates and their provenance."""
+    sim = output / "simulation"
+    keys = ("method", "model_name", "world_size", "case_id", "repeat_id", "config_id")
+    ident = lambda m: {key: m.get(key) for key in keys}
+    write_csv(sim / "per_repeat.csv", [{k:v for k,v in r.items() if k not in ("timeline","segments")} for r in rows])
+    write_csv(sim / "timeline.csv", (dict(**ident(r), interval_s=r["interval_s"], accounting=r["accounting"], **p)
+              for r in rows for p in points(r)), [*keys,"interval_s","accounting","time_s","event","samples","effective_tokens","allocated_gpu_hours","alive_gpu_hours","active_gpu_hours"])
+    write_csv(sim/"segments.csv", (dict(**ident(r),interval_s=r["interval_s"],accounting=r["accounting"],**s)
+              for r in rows for s in r["segments"]))
+    if any(m["mode"] == "atomic256" for m in measurements):
+        write_csv(sim / "loss.csv", (dict(**ident(m), **s) for m in measurements for s in m.get("steps", [])))
+    write_csv(sim / "coverage.csv", (dict(**ident(m), status=m["status"], issues=m.get("issues"),
+              parallel_identity=m.get("parallel_identity"), applicable_intervals_s=m.get("applicable_intervals_s"),
+              error_evidence=m.get("error_evidence"),
+              source=m.get("source_run")) for m in measurements))
+    breakdowns = write_recovery_tables(sim, measurements)
     write_csv(sim / "summary.csv", summary)
     comparisons = []
     for soft in (s for s in summary if s["method"] == "soft"):

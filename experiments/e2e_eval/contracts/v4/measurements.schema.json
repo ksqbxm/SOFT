@@ -239,6 +239,10 @@
             ]
           }
         },
+        "initial_layer_ranges": {"$ref": "spec.schema.json#/properties/initial_layer_ranges"},
+        "producer": {"type": "string"},
+        "reference_mtti_s": {"type": "integer", "minimum": 1},
+        "recovery_mtti_seconds": {"type": "integer", "minimum": 1},
         "applicable_intervals_s": {
           "type": "array",
           "items": {

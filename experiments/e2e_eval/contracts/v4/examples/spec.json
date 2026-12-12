@@ -43,8 +43,9 @@
     "SHCA_DEBUG_MASK": "0",
     "SHCA_CMR_LOG_LEVEL": "1",
     "UCX_IB_NUM_PATHS": "1",
-    "NU_RECOVERY_WAVE_MB": "32",
-    "NU_RECOVERY_SYNC_WAVES": "1",
+    "TORCH_COMPILE_DISABLE": "1",
+    "NU_RECOVERY_WAVE_MB": "64",
+    "NU_RECOVERY_SYNC_WAVES": "0",
     "NU_PREALLOC_VRAM_GB": "36",
     "NCCL_DEBUG": "INFO",
     "RCCL_DELAY_UNLINK_SHM": "1",
@@ -159,5 +160,43 @@
     ]
   },
   "workload_id": "421025e69f5a67e17d2ff46c476019ce44e2e5b3dcba7539a815d9f17de70903",
-  "config_id": "0a7624fa34a295fc7aba064556c0373c13f51dcc6651a50ee1a89ab4d01d53cf"
+  "reference_mtti_s": 1800,
+  "recovery_mtti_seconds": 1800,
+  "recovery_calibration_mode": "require",
+  "diagnostic": false,
+  "initial_layer_ranges": [
+    [
+      0,
+      5
+    ],
+    [
+      5,
+      10
+    ],
+    [
+      10,
+      15
+    ],
+    [
+      15,
+      20
+    ],
+    [
+      20,
+      25
+    ],
+    [
+      25,
+      30
+    ],
+    [
+      30,
+      35
+    ],
+    [
+      35,
+      40
+    ]
+  ],
+  "config_id": "1653c1aa1d924a57f89b7765c6cbe893a7a31f49214b8b3b4a5ac9e429be5e28"
 }
