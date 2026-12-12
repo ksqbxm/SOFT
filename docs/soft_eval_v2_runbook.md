@@ -116,6 +116,8 @@ python "$cli" report --manifest "$RUNS/v2-32g/manifest.json" --manifest "$RUNS/v
 
 ### CPU 夹具复现
 
+选中布局的各段 TP、层区间、两副本的分配和预测，以及按 J 排序的前五名见[第 2 批复核](soft_eval_v2_batch2_review.md)。
+
 以下结果来自 T1–T5 启发的合成代价。8b、32 卡、故障 rank 13，源 Δ=1800 s，以下三项来自同一次搜索。microbatch 依目标副本顺序排列。峰值按十进制 GB 表示。
 
 | 候选 | Q（samples/s） | R（s） | J（samples） | microbatch | 预测 step（s） | 预测峰值（GB） |
@@ -140,6 +142,12 @@ python -m pytest -q -s tests/unit_tests/recovery_decision/test_search_budget.py
 32 卡夹具分别按 D=600、1800、7200 重新运行搜索，均选中表中的代价重切。
 
 同一工作树的 e2e、recovery_decision、recovery_semantics 回归为 410 项通过、4 项失败。四项均为第 1 批已有的 wave 注入异常断言（submit、complete、set、wait）。最终 planner 与两个运行时适配测试文件合计 181 项通过。nonuniform 的 10 个 CPU 文件首轮为 227 项通过、31 项失败、1 项跳过；修正非首段层号和迁移源兼容性后按同一用例 ID 合并复测，最终为 230 项通过、28 项失败、1 项跳过。剩余失败均在第 1 批的失败名单内。与第 1 批相比，两项 planner 入口测试用固定 HBM 容量运行后在 CPU 上通过。校准精度和集群吞吐仍由实测验收。
+
+后续 nonuniform 对比统一取每个提交的一次完整十文件运行并对齐 pytest node ID。上段的合并复测保留为历史记录。两侧单次重跑结果、6 个用例名称和硬件隔离控制实验见[第 2 批复核](soft_eval_v2_batch2_review.md)。
+
+## 第 3 批准备
+
+32 卡 T1 的恢复步与稳态步按相同边界比较，差额为 2.517053 s。C5 需给出步内首次集合通信的懒初始化、普通计算与等待分项，并独立核对步结束到提交的 2.822280 s。通信器复用及延后 abort 默认关闭。四种集群探针的执行和判定见[C5 验收与通信器探针](soft_eval_v2_recovery_probes.md)。
 
 ## 后续正式验收
 
