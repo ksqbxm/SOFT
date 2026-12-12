@@ -36,7 +36,11 @@ from megatron.core.nonuniform_parallel_migration import (
     layout_digest,
     param_schema_digest,
 )
-from megatron.core.nonuniform_parallel_recovery_policy import RecoveryAction, RecoveryDecision
+from megatron.core.nonuniform_parallel_recovery_policy import (
+    RecoveryAction,
+    RecoveryDecision,
+    unavailable_source_ranks,
+)
 
 __all__ = [
     "RECOVERY_CHUNK_NUMEL",
@@ -191,7 +195,7 @@ def prepare_topology_reconfiguration_plan(
             decision.source_layout,
             decision.target_layout,
             source_manifest,
-            failed_ranks=decision.failed_ranks,
+            failed_ranks=unavailable_source_ranks(decision),
         ),
     )
 

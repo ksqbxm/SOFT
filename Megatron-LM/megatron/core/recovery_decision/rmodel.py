@@ -13,8 +13,8 @@ Bandwidth dual track (§4-3): bounds consume optimistic capacities
 candidate evaluation consumes measured idle/contended curves.
 """
 
-import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from math import fsum
 from typing import Iterable
 
 from megatron.core.nonuniform_parallel_migration import MigrationPlan
@@ -30,11 +30,18 @@ class BwTrack:
     """Per-resource capacity model (bytes/s per GPU direction)."""
 
     per_gpu_bytes_per_s: float
-    name: str  # "spec" | "measured-best" | "idle" | "contended"
+    name: str  # spec, measured-best, idle or contended
+    inter_node_bytes_per_s: float | None = None
+    node_size: int = 8
+
+    def capacity(self, source, target):
+        if source // self.node_size != target // self.node_size and self.inter_node_bytes_per_s is not None:
+            return self.inter_node_bytes_per_s
+        return self.per_gpu_bytes_per_s
 
 
-def segment_bytes(segment, *, dtype_bytes: int = 2) -> float:
-    """Exact bytes of one shard segment from its logical shape + reduced range."""
+def segment_bytes(segment, *, dtype_bytes: int = 14) -> float:
+    """Recovery payload: bf16 model (2), fp32 master (4) and two fp32 Adam moments (8)."""
     shape = segment.logical_shape
     if segment.partition_dim is None:
         numel = 1
@@ -45,18 +52,20 @@ def segment_bytes(segment, *, dtype_bytes: int = 2) -> float:
     for idx, dim in enumerate(shape):
         if idx != segment.partition_dim:
             others *= dim
-    return segment.reduced_axis_length * others * dtype_bytes
+    return segment.reduced_axis_length * segment.partition_stride * others * dtype_bytes
 
 
 def migration_bytes_by_phase(
     plan: MigrationPlan,
     weights: dict | None = None,
+    *, track: BwTrack | None = None,
 ) -> dict[str, dict[int, dict[str, float]]]:
     """``{phase: {rank: {"in": bytes, "out": bytes}}}``; SELF segments omitted.
 
     SELF is a no-op self migration — nothing moves — so it contributes no
     bytes to any resource. ``weights`` (semantic id -> multiplicity, default
     1) prices one representative segment for every layer it stands for.
+    Supplying a track accumulates transfer seconds on each endpoint instead.
     """
     per_phase: dict[str, dict[int, dict[str, float]]] = {}
     for segment in plan.segments:
@@ -68,6 +77,8 @@ def migration_bytes_by_phase(
         nbytes = segment_bytes(segment)
         if weights is not None:
             nbytes *= weights.get(segment.semantic_id, 1)
+        if track is not None:
+            nbytes /= track.capacity(segment.source_rank, segment.target_rank)
         source = bucket.setdefault(int(segment.source_rank), {"in": 0.0, "out": 0.0})
         target = bucket.setdefault(int(segment.target_rank), {"in": 0.0, "out": 0.0})
         source["out"] += nbytes
@@ -83,14 +94,13 @@ def t_tr_cut(plan: MigrationPlan, track: BwTrack, weights: dict | None = None) -
     engines; serializing both directions only ever takes longer. ``weights``
     as in :func:`migration_bytes_by_phase`.
     """
-    per_phase = migration_bytes_by_phase(plan, weights)
-    capacity = track.per_gpu_bytes_per_s
+    per_phase = migration_bytes_by_phase(plan, weights, track=track)
     total = 0.0
     for _phase, ranks in per_phase.items():
         worst = 0.0
         for _rank, entry in ranks.items():
             worst = max(worst, entry["in"], entry["out"])
-        total += worst / capacity
+        total += worst
     return total
 
 
@@ -129,12 +139,45 @@ class RModel:
     w_const_s: float
     rho_overlap: float
     z_i_s: float
+    group_create_s_by_size: dict[int, float] = field(default_factory=dict)
+    recovery_step_s: float | None = None
+    transfer_track: BwTrack | None = None
+    reuse_groups: bool = False
 
     def __post_init__(self):
         if not 0.0 <= self.rho_overlap <= 1.0:
             raise ValueError(
                 f"rho_overlap must be within [0, 1], got {self.rho_overlap}"
             )
+
+    def transfer_s(self, plan, weights, *, fallback_track):
+        return t_tr_cut(plan, self.transfer_track or fallback_track, weights)
+
+    def group_cost(self, source, target):
+        """Sum per-size creation latency for the exact runtime namespaces.
+
+        The current globally ordered creator runs new_group calls serially.
+        When an exact size was not probed, use the next larger probed size,
+        clamping outside the measured range.
+        """
+        if not self.group_create_s_by_size:
+            return 0.0
+        from megatron.core.nonuniform_parallel import NonuniformParallelRuntime
+
+        def keys(layout):
+            groups = NonuniformParallelRuntime._process_group_specs_by_namespace(
+                layout.build_topology(untied_embeddings=True)
+            )
+            return {(ns, ranks) for ns, specs in groups.items() for ranks in specs}
+
+        new = keys(target)
+        if self.reuse_groups:
+            new -= keys(source)
+        sizes = sorted(self.group_create_s_by_size)
+        return fsum(
+            self.group_create_s_by_size[next((s for s in sizes if s >= len(ranks)), sizes[-1])]
+            for _, ranks in new
+        )
 
     def r_wall(self, *, w_var_s: float, t_rec: float, t_tr: float) -> float:
         return (

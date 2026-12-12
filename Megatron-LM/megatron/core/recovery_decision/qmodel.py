@@ -55,17 +55,17 @@ class StageTau:
 
     theta_us_per_layer: dict
     delta_us: dict
-    delta_F_us: float
-    delta_L_us: float
+    delta_F_us: dict[int, float] | float
+    delta_L_us: dict[int, float] | float
 
     def for_stage(self, num_layers: int, tp: int, *, first: bool, last: bool) -> float:
         theta = self.theta_us_per_layer[tp]
         delta = self.delta_us[tp]
         tau = num_layers * theta + delta
         if first:
-            tau += self.delta_F_us
+            tau += self.delta_F_us[tp] if isinstance(self.delta_F_us, dict) else self.delta_F_us
         if last:
-            tau += self.delta_L_us
+            tau += self.delta_L_us[tp] if isinstance(self.delta_L_us, dict) else self.delta_L_us
         return tau
 
 
@@ -106,6 +106,8 @@ class QModel:
         workload: WorkloadSpec,
         gbs: int,
         link_latency_us: float = 0.0,
+        inter_node_link_latency_us: float | None = None,
+        node_size: int = 8,
         delta_t_s: float = 0.0,
         rho_sync: float = 0.0,
         c_sync_s: float = 0.0,
@@ -117,6 +119,10 @@ class QModel:
         self.workload = workload
         self.gbs = gbs
         self.link_latency_us = link_latency_us
+        self.inter_node_link_latency_us = (
+            link_latency_us if inter_node_link_latency_us is None else inter_node_link_latency_us
+        )
+        self.node_size = node_size
         self.delta_t_s = delta_t_s
         self.rho_sync = rho_sync
         self.c_sync_s = c_sync_s
@@ -168,7 +174,7 @@ class QModel:
 
     def t_compute(self, layout: NonuniformParallelLayout) -> float:
         """Simulator-defined compute time: max makespan over replicas."""
-        makespans = []
+        distinct_specs = set()
         for replica in layout.replicas:
             first_last = [
                 (stage.local_stage_id == 0, stage.local_stage_id == len(replica.stages) - 1)
@@ -180,17 +186,18 @@ class QModel:
                 tau_f, tau_b = self.tau_of(stage, first=first, last=last)
                 taus_f.append(tau_f)
                 taus_b.append(tau_b)
-            makespans.append(
-                simulate_replica(
-                    ReplicaSimSpec(
-                        per_stage_forward=tuple(taus_f),
-                        per_stage_backward=tuple(taus_b),
-                        num_microbatches=replica.num_microbatches,
-                        link_latency=self.link_latency_us * 1e-6,
-                    )
-                ).makespan
+            links = tuple(
+                (self.link_latency_us if left.leader_rank // self.node_size == right.leader_rank // self.node_size
+                 else self.inter_node_link_latency_us) * 1e-6
+                for left, right in zip(replica.stages, replica.stages[1:])
             )
-        return max(makespans)
+            # Healthy replicas frequently have identical service, allocation
+            # and links. Their 1F1B makespans are exactly equal.
+            distinct_specs.add(ReplicaSimSpec(
+                per_stage_forward=tuple(taus_f), per_stage_backward=tuple(taus_b),
+                num_microbatches=replica.num_microbatches, link_latency=links,
+            ))
+        return max(simulate_replica(spec).makespan for spec in distinct_specs)
 
     def t_hat(self, layout: NonuniformParallelLayout) -> float:
         """Outlet 3: full scorer T-hat (seconds)."""

@@ -20,13 +20,12 @@ The cover table doubles as a checker unit-test fixture (design doc §6 E1).
 from dataclasses import dataclass
 from typing import Iterator
 
-from megatron.core.nonuniform_parallel_layout import (
-    NonuniformParallelLayout,
-    ReplicaPlan,
-    ReplicaStage,
-)
+from megatron.core.nonuniform_parallel_layout import (NonuniformParallelLayout,
+                                                      ReplicaPlan,
+                                                      ReplicaStage)
 from megatron.core.recovery_decision.legal_tp import legal_tp_sizes
-from megatron.core.recovery_decision.model_shape import ModelShape, stage_memory_bytes
+from megatron.core.recovery_decision.model_shape import (
+    ModelShape, replica_stage_memory_estimator, stage_memory_bytes)
 
 GRID_LAYER_CHOICES = (4, 8, 9, 12, 18, 36)
 DEFAULT_NUM_CALIBRATION_LAYOUTS = 3
@@ -76,6 +75,8 @@ def _replica_shapes(
     rank_budget: int,
     model_shape: ModelShape,
     hbm_bytes: float,
+    seq_length: int,
+    mbs: int,
 ) -> list[_ReplicaShape]:
     """All memory-feasible replica skeletons covering [0, num_layers)."""
     layers_sorted = sorted(layer_choices)
@@ -96,7 +97,8 @@ def _replica_shapes(
                 last = layers == rem_layers
                 if (
                     stage_memory_bytes(
-                        layers, tp, first=first, last=last, model=model_shape
+                        layers, tp, first=first, last=last, model=model_shape,
+                        seq_length=seq_length, micro_batch_size=mbs
                     )
                     > hbm_bytes
                 ):
@@ -122,10 +124,12 @@ def enumerate_candidate_layouts(
     hbm_bytes: float,
     model_shape: ModelShape,
     layer_choices=GRID_LAYER_CHOICES,
+    min_tp: int = 1,
+    seq_length: int = 2048,
 ) -> Iterator[NonuniformParallelLayout]:
     """Every legal embeddable layout over grid-valued stage sizes.
 
-    Deterministic: ranks are assigned in replica/stage order and replica
+    Deterministic: TP groups are packed largest first and replica
     skeletons assemble in canonical (sorted) multiset order.
     """
     if gbs % mbs != 0:
@@ -139,7 +143,7 @@ def enumerate_candidate_layouts(
             num_query_groups=model_dims.num_query_groups,
             padded_vocab_size=model_dims.padded_vocab_size,
         )
-        if tp <= num_ranks
+        if min_tp <= tp <= min(8, num_ranks)
     )
     shapes = _replica_shapes(
         layer_choices=layer_choices,
@@ -147,7 +151,7 @@ def enumerate_candidate_layouts(
         num_layers=num_layers,
         rank_budget=num_ranks,
         model_shape=model_shape,
-        hbm_bytes=hbm_bytes,
+        hbm_bytes=hbm_bytes, seq_length=seq_length, mbs=mbs,
     )
     by_cost: dict[int, list[_ReplicaShape]] = {}
     for shape in shapes:
@@ -166,19 +170,29 @@ def enumerate_candidate_layouts(
             yield from assemble(idx, rem_ranks - shape.rank_cost, acc)
             acc.pop()
 
+    memory = replica_stage_memory_estimator(
+        model_shape, num_layers, seq_length=seq_length, micro_batch_size=mbs
+    )
     for combination in assemble(0, num_ranks, []):
         num_replicas = len(combination)
         if num_replicas > microbatches_total:
             continue
         microbatches = _even_split(microbatches_total, num_replicas)
         replicas = []
+        # Place larger TP groups first so power-of-two widths never cross an 8-GPU node.
+        groups = {}
         next_rank = 0
+        for tp, rid, sid in sorted(
+            ((tp, rid, sid) for rid, shape in enumerate(combination)
+             for sid, (_, tp) in enumerate(shape.stages)), key=lambda item: -item[0]
+        ):
+            groups[rid, sid] = tuple(range(next_rank, next_rank + tp))
+            next_rank += tp
         for replica_id, (shape, num_mb) in enumerate(zip(combination, microbatches)):
             stages = []
             layer_start = 0
             for local_stage_id, (layers, tp) in enumerate(shape.stages):
-                ranks = tuple(range(next_rank, next_rank + tp))
-                next_rank += tp
+                ranks = groups[replica_id, local_stage_id]
                 stages.append(
                     ReplicaStage(
                         local_stage_id=local_stage_id,
@@ -203,7 +217,11 @@ def enumerate_candidate_layouts(
                     ),
                 )
             )
-        yield NonuniformParallelLayout(replicas=tuple(replicas))
+        if all(
+            memory.for_replica_stage(stage, replica) <= hbm_bytes
+            for replica in replicas for stage in replica.stages
+        ):
+            yield NonuniformParallelLayout(replicas=tuple(replicas))
 
 
 def cover_of(layout: NonuniformParallelLayout) -> frozenset[StageGridPoint]:
@@ -245,6 +263,8 @@ def generate_e1_grid_layouts(
     hbm_bytes: float,
     model_shape: ModelShape,
     layer_choices=GRID_LAYER_CHOICES,
+    min_tp: int = 1,
+    seq_length: int = 2048,
     num_calibration_layouts: int = DEFAULT_NUM_CALIBRATION_LAYOUTS,
 ) -> E1GridPlan:
     """Greedy set-cover family plus independent calibration layouts."""
@@ -258,6 +278,8 @@ def generate_e1_grid_layouts(
             hbm_bytes=hbm_bytes,
             model_shape=model_shape,
             layer_choices=layer_choices,
+            min_tp=min_tp,
+            seq_length=seq_length,
         )
     )
     covers = [cover_of(layout) for layout in candidates]
@@ -271,7 +293,7 @@ def generate_e1_grid_layouts(
             num_query_groups=model_dims.num_query_groups,
             padded_vocab_size=model_dims.padded_vocab_size,
         )
-        if tp <= num_ranks
+        if min_tp <= tp <= min(8, num_ranks)
     )
     all_points = grid_points(legal_tps=legal_tps)
     covered: set = set()
@@ -286,7 +308,7 @@ def generate_e1_grid_layouts(
             point.tp,
             first=bool(point.first),
             last=bool(point.last),
-            model=model_shape,
+            model=model_shape, seq_length=seq_length, micro_batch_size=mbs,
         )
         > hbm_bytes
     )

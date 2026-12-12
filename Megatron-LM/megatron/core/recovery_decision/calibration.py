@@ -43,6 +43,7 @@ def hw_digest(
     parts = [
         os.environ.get("HSA_OVERRIDE_GFX_VERSION", ""),
         os.environ.get("DTK_VERSION", ""),
+        os.environ.get("TORCH_COMPILE_DISABLE", "0"),
         impl,
         str(seq_length),
         str(micro_batch_size),

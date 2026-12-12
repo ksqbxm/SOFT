@@ -1,34 +1,12 @@
-"""Search layer (design doc §10-3): outer Q ladder + pruning + anytime.
+"""Budgeted recovery search over legal local surgeries.
 
-Flow per one fault context:
-
-1. gate — the coverage check (COVERAGE_GAP faults never enumerate);
-2. decomposition — failed replicas must change, frozen replicas are the
-   healthy contributor set H (ownership-identical replicas);
-3. warm start — surgical templates score the first incumbent in
-   milliseconds (plus the historical-incumbent cache hook);
-4. anytime ladder — geometric throughput rungs over the members' ``q_ub``;
-   a rung whose upper bound ``U = max(saturation_q * H(0), q_bar *
-   H(m_low(q_bar)))`` (the two-branch supremum: membership certifies
-   ``q <= q_ub <= q_bar`` only, never ``q >= a``) cannot beat the incumbent
-   is skipped without evaluating its members; otherwise members get the
-   full exact evaluation (migration plan + simulator + cap-check
-   microbatch split + credited R);
-5. LNS polish while budget remains; near-tie stop when the top-two gap sits
-   inside the residual bootstrap interval.
-
-The microbatch split is a solved subproblem, not an enumerated dimension:
-given a stage structure, the steady-state {b_i} is the cap-check min-max
-(§3-3 call point 1), so candidates are structures and evaluation assigns
-{b_i} exactly.
-
-Completeness semantics (§2-3): in certified mode — admissible lower bounds
-throughout — the pruned search returns the enumeration optimum; in
-calibrated mode completeness is empirical only (E_S search replay).
+The online path seeds an incumbent from surgical candidates, ranks bounded
+repartitions by calibrated stage bottlenecks and applies a streaming throughput
+upper bound. An explicitly supplied universe supports exhaustive CPU replay.
+The cap-check allocator determines microbatches for every evaluated structure.
 """
 
 import itertools
-import math
 import time
 from dataclasses import dataclass, field
 
@@ -43,8 +21,7 @@ from megatron.core.nonuniform_parallel_migration import (
     _plan_segments,
 )
 from megatron.core.recovery_decision.bounds import CreditBounds
-from megatron.core.recovery_decision.capcheck import (
-    ReplicaTimeModel, allocate_microbatches)
+from megatron.core.recovery_decision.capcheck import ReplicaTimeModel, allocate_microbatches
 from megatron.core.recovery_decision.layout_gen import layout_from_spec
 from megatron.core.recovery_decision.objective import ExponentialHazard
 from megatron.core.recovery_decision.rmodel import (
@@ -54,19 +31,21 @@ from megatron.core.recovery_decision.rmodel import (
     t_tr_cut,
 )
 from megatron.core.recovery_decision.templates import (
-    canonical_spec, surgical_candidates)
+    canonical_spec,
+    cost_repartitions,
+    drop_damaged,
+    shrink_idle,
+    surgical_candidates,
+)
 
 
 @dataclass
 class SearchConfig:
     budget_ms: float = 500.0
-    ladder_rungs: int = 6
+    ladder_rungs: int = 6  # retained for compatibility with offline replay configurations
     near_tie_sigma: float = 0.0  # residual sigma; 0 disables the near-tie stop
-    # Deterministic work cap (cheap-bound ingestion + ladder evaluations):
-    # with every survivor deciding independently, the incumbent must not
-    # depend on wall-clock cutoffs. The count binds first; budget_ms stays
-    # the safety net.
     max_evaluations: int | None = None
+    calibration: str = "unavailable"
 
 
 @dataclass(frozen=True)
@@ -80,6 +59,7 @@ class CandidateEval:
     t_tr: float
     microbatches: tuple
     healthy_ids: frozenset
+    recovery_microbatches: tuple
     # Search-internal plan over the layer-folded schema (segments only);
     # compiler.decide builds the full MigrationPlan for the winner.
     migration_plan: object = None
@@ -98,6 +78,10 @@ class SearchOutcome:
     warm_start_incumbent_j: float | None
     elapsed_ms: float
     near_tie_stopped: bool = False
+    truncated: bool = False
+    remaining_classes: tuple = ()
+    counts_by_class: dict = field(default_factory=dict)
+    candidates: list = field(default_factory=list)
 
 
 class RecoverySearch:
@@ -133,7 +117,7 @@ class RecoverySearch:
         # Migration-plan inputs shared by every candidate: the surviving old
         # owners (indexed once), and the decoder semantics grouped per layer
         # by (layer-free path, spec) for layer folding.
-        self._alive_old = _alive_old_owners(source, param_schema, self.failed_ranks)
+        self._alive_by_unavailable = {}
         self._plans = {}
         self._unfolded_schema = {}
         self._decoder_by_layer = {}
@@ -306,7 +290,18 @@ class RecoverySearch:
             return None
         schema, weights = self._folded_schema(layout)
         try:
-            segments = tuple(_plan_segments(self._alive_old, layout, schema))
+            # Healthy replicas only receive local self segments (zero bytes).
+            # Expand old owners only for semantics actually priced in this fold.
+            healthy = self._healthy_ids(layout)
+            changed = tuple(r for r in layout.replicas if r.replica_id not in healthy)
+            segments = ()
+            if changed:
+                unavailable = frozenset(self.source.active_ranks) - ranks
+                alive = self._alive_by_unavailable.setdefault(unavailable, {})
+                missing = {k: v for k, v in schema.items() if k not in alive}
+                if missing:
+                    alive.update(_alive_old_owners(self.source, missing, unavailable))
+                segments = tuple(_plan_segments(alive, NonuniformParallelLayout(changed), schema))
         except ValueError:
             return None
         plan = MigrationPlan(
@@ -344,6 +339,8 @@ class RecoverySearch:
         """Exact evaluation: cap-check {b_i}, simulator Q, credited R."""
         num_replicas = len(spec)
         total = self.gbs // self.mbs
+        if num_replicas > total:
+            return None
         skeleton = layout_from_spec(
             [(rid, 1, stages) for rid, _mb, stages in spec]
         )
@@ -368,16 +365,17 @@ class RecoverySearch:
             for idx, replica in enumerate(layout.replicas)
             if replica.replica_id in healthy
         ]
+        recovery_alloc = ()
         if healthy_models:
-            _alloc_h, t_rec = t_rec_capcheck(healthy_models, total)
+            recovery_alloc, t_rec = t_rec_capcheck(healthy_models, total)
+            if self.rmodel.recovery_step_s is not None:
+                t_rec = self.rmodel.recovery_step_s
         else:
             t_rec = 0.0
-        t_tr = t_tr_cut(plan, self.bw_lb, weights) if self.mode == "certified" else max(
-            t_tr_cut(plan, self.bw_lb, weights), 0.0
-        )
+        t_tr = self.rmodel.transfer_s(plan, weights, fallback_track=self.bw_lb)
         q = self.gbs / self.qmodel.t_hat(layout)
         r = self.rmodel.credited_r(
-            w_var_s=0.0, t_rec=t_rec, t_tr=t_tr, gbs=self.gbs,
+            w_var_s=self.rmodel.group_cost(self.source, layout), t_rec=t_rec, t_tr=t_tr, gbs=self.gbs,
             q=q if healthy else None,
         )
         j = q * self.hazard.h(r)
@@ -391,19 +389,18 @@ class RecoverySearch:
             t_tr=t_tr,
             microbatches=tuple(alloc),
             healthy_ids=frozenset(healthy),
+            recovery_microbatches=tuple(recovery_alloc),
             migration_plan=plan,
         )
 
     def _lb_components(self, spec):
-        """Cheap lower-bound components for one spec (no simulator).
+        """Bound an offline replay candidate before solving its final allocation.
 
-        The skeleton keeps the spec's own (canonical even) microbatch split so
-        the structural checks apply; the physical Q upper bound then uses the
-        CAP-CHECK-OPTIMAL split of the per-stage lower bounds, which is a
-        valid lower bound of the evaluated T-hat at its own optimal split.
+        Batch-dependent memory is checked on the exact evaluation. The
+        cap-check-optimal split of stage lower bounds applies to any split.
         """
         skeleton = layout_from_spec(spec)
-        report = self.checker.check(skeleton)
+        report = self.checker.check(skeleton, before_allocation=True)
         if not report.ok:
             return None
         planned = self._plan_for(skeleton)
@@ -432,9 +429,14 @@ class RecoverySearch:
         ]
         if healthy_lb:
             _alloc, t_rec_lb = t_rec_capcheck(healthy_lb, self.gbs // self.mbs)
+            if self.rmodel.recovery_step_s is not None:
+                t_rec_lb = self.rmodel.recovery_step_s
         else:
             t_rec_lb = 0.0
-        t_tr_lb = t_tr_cut(plan, self.bw_lb, weights)
+        t_tr_lb = min(
+            t_tr_cut(plan, self.bw_lb, weights),
+            self.rmodel.transfer_s(plan, weights, fallback_track=self.bw_lb),
+        )
         # Q upper bound: optimal-split physical lower bound in ZERO-FILL form.
         # The fill term is not a valid component of a SIMULATOR lower bound
         # (the 1F1B schedule overlaps the pipeline fill/drain that the linear
@@ -469,144 +471,116 @@ class RecoverySearch:
                 best = ev
         return best
 
-    def search(self, config: SearchConfig | None = None, *, universe=None) -> SearchOutcome:
-        config = config or SearchConfig()
-        start = time.perf_counter()
-        outcome = SearchOutcome(
-            best=None, evaluated=0, skipped_by_pruning=0, rungs_pruned=0,
-            warm_start_incumbent_j=None, elapsed_ms=0.0,
-        )
+    def _stage_cost(self, layers, width, first, last):
+        return sum(model.for_stage(layers, width, first=first, last=last)
+                   for model in (self.qmodel.tau_fwd, self.qmodel.tau_bwd))
 
-        # ① gate
-        if not self.checker.context_report().ok:
-            return outcome
-
-        # ③ warm start from surgical templates. The first feasible
-        # incumbent is always evaluated (the anytime contract); the clock
-        # and the evaluation cap bound the rest. Every warm-start evaluation
-        # counts and is remembered, so the ladder never re-evaluates it.
-        best = None
-        evaluated_keys = set()
-        for kind, spec in surgical_candidates(
-            self.source, self.failed_ranks, legal_tps=self.legal_tps
-        ):
-            if best is not None and (time.perf_counter() - start) * 1e3 > config.budget_ms:
-                break
-            if (
-                best is not None
-                and config.max_evaluations is not None
-                and outcome.evaluated >= config.max_evaluations
-            ):
-                break
-            if spec in evaluated_keys:
-                continue
-            ev = self.evaluate(spec)
-            outcome.evaluated += 1
-            evaluated_keys.add(spec)
-            if ev is not None and (best is None or ev.j > best.j):
-                best = ev
-        outcome.best = best
-        outcome.warm_start_incumbent_j = best.j if best else None
-
-        # ④ ladder over the cheap-bound universe
-        # A caller-supplied universe may carry ``spec_of``'s nested-list form
-        # (unhashable); the ladder keys specs by set membership, so ingest in
-        # the canonical tupled form. ``enumerate_all_layouts`` already yields
-        # tuples; canonical_spec is idempotent and keeps one ingestion shape.
-        # The ingestion loop runs the cheap-bound pipeline per spec (checker +
-        # migration plan) — the budget bounds it too, keeping whatever bounds
-        # were ingested when it expires.
-        specs = (
-            [canonical_spec(s) for s in universe]
-            if universe is not None
-            else [canonical_spec(s) for s in self.enumerate_all_layouts()]
-        )
-        lb_records = []
-        for spec in specs:
-            if (time.perf_counter() - start) * 1e3 > config.budget_ms:
-                break
-            if (
-                config.max_evaluations is not None
-                and len(lb_records) >= config.max_evaluations
-            ):
-                break
-            rec = self._lb_components(spec)
-            if rec is not None:
-                lb_records.append(rec)
-
-        if not lb_records:
-            outcome.elapsed_ms = (time.perf_counter() - start) * 1e3
-            return outcome
-
-        q_values = sorted(rec["q_ub"] for rec in lb_records)
-        q_min, q_max = q_values[0], q_values[-1]
-        if q_max <= q_min:
-            rung_edges = [(q_min, q_max)]
-        else:
-            ratio = (q_max / q_min) ** (1.0 / config.ladder_rungs)
-            edges = [q_min * ratio**i for i in range(config.ladder_rungs + 1)]
-            edges[-1] = max(edges[-1], q_max)
-            rung_edges = list(zip(edges, edges[1:]))
-
-        incumbent = best
-        for a, q_bar in reversed(rung_edges):
-            if (time.perf_counter() - start) * 1e3 > config.budget_ms:
-                break
-            if (
-                config.max_evaluations is not None
-                and outcome.evaluated >= config.max_evaluations
-            ):
-                break
-            members = [rec for rec in lb_records if a <= rec["q_ub"] <= q_bar + 1e-12]
-            if not members:
-                continue
-            t_rec_lb = min(rec["t_rec_lb"] for rec in members)
-            t_tr_lb = min(rec["t_tr_lb"] for rec in members)
-            wall_lb = max(t_rec_lb, t_tr_lb)
-            # Membership certifies only q <= q_ub <= q_bar, never q >= a:
-            # a member's evaluated q can sit arbitrarily below its own q_ub
-            # (the FLOPs bound ignores tau deltas, link latency and sync),
-            # and J = q*h(r) is NOT monotone in q around the credit
-            # saturation point (B/q >= R_wall => r = 0 => J = q*h(0)). The
-            # sound rung upper is therefore the two-branch supremum: the
-            # saturated branch caps J by the largest throughput that can
-            # still saturate the credit at the wall lower bound; the
-            # unsaturated branch is the region bound evaluated at the only
-            # membership-certified ceiling, q_bar (credit B/q_bar).
-            saturation_q = min(q_bar, self.gbs / wall_lb) if wall_lb > 0.0 else q_bar
-            upper = max(
-                saturation_q * self.hazard.h(0.0),
-                q_bar * self.hazard.h(
-                    self.bounds.region_m_low(
-                        t_rec_lb=t_rec_lb, t_tr_lb=t_tr_lb, a=q_bar
-                    )
-                ),
+    def _objective_upper(self, spec, *, oracle):
+        if oracle:
+            bound = self._lb_components(spec)
+            if bound is None:
+                return 0.0
+            q_ub = bound["q_ub"]
+            wall_lb = max(bound["t_rec_lb"], bound["t_tr_lb"])
+            # Lower throughput can saturate the one-step credit. Both
+            # branches are necessary even when q_ub is admissible.
+            saturation_q = min(q_ub, self.gbs / wall_lb) if wall_lb > 0 else q_ub
+            r_lb = self.bounds.region_m_low(
+                t_rec_lb=bound["t_rec_lb"], t_tr_lb=bound["t_tr_lb"], a=q_ub
             )
-            if incumbent is not None and upper <= incumbent.j:
-                outcome.rungs_pruned += 1
-                outcome.skipped_by_pruning += sum(
-                    1 for rec in members if rec["spec"] not in evaluated_keys
-                )
-                continue
-            for rec in members:
-                if rec["spec"] in evaluated_keys:
-                    continue
-                if (
-                    config.max_evaluations is not None
-                    and outcome.evaluated >= config.max_evaluations
-                ):
-                    break
-                ev = self.evaluate(rec["spec"])
-                outcome.evaluated += 1
-                if ev is not None and (incumbent is None or ev.j > incumbent.j):
-                    incumbent = ev
-                    outcome.best = ev
-                evaluated_keys.add(rec["spec"])
-                if (time.perf_counter() - start) * 1e3 > config.budget_ms:
-                    break
+            return max(saturation_q * self.hazard.h(0), q_ub * self.hazard.h(r_lb))
+        # Each stage must process every assigned microbatch in both
+        # directions. Summed ideal bottleneck rates ignore fill and R.
+        rates = []
+        for _rid, _mb, stages in spec:
+            bottleneck = max(
+                self._stage_cost(hi - lo, tp, i == 0, i == len(stages) - 1)
+                for i, (lo, hi, tp, _) in enumerate(stages)
+            )
+            rates.append(self.mbs * 1e6 / bottleneck)
+        return sum(rates) * self.hazard.h(0)
 
-        # near-tie stop flag (informational in v1; bootstrap residual interval)
-        if config.near_tie_sigma > 0 and outcome.best is not None:
-            outcome.near_tie_stopped = False  # refined once E7 residuals exist
-        outcome.elapsed_ms = (time.perf_counter() - start) * 1e3
+    def search(self, config: SearchConfig | None = None, *, universe=None, started_at=None) -> SearchOutcome:
+        """Evaluate a bounded online stream, or replay an explicit oracle universe."""
+        config = config or SearchConfig()
+        start = time.perf_counter() if started_at is None else started_at
+        deadline = start + config.budget_ms / 1000
+        outcome = SearchOutcome(None, 0, 0, 0, None, 0.0)
+        if not self.checker.context_report().ok:
+            outcome.elapsed_ms = (time.perf_counter() - start) * 1000
+            return outcome
+        def stop():
+            return outcome.best is not None and time.perf_counter() >= deadline
+
+        node_size = self.checker.ranks_per_node
+        # A/B/C and replica removal seed the incumbent before cost-guided variants.
+        # Search the finite template pool online. Exhaustive enumeration is an
+        # explicit offline oracle only.
+        def surgical(kind):
+            return (spec for _name, spec in surgical_candidates(
+                self.source, self.failed_ranks, legal_tps=self.legal_tps, ranks_per_node=node_size, only_kind=kind,
+            ))
+
+        classes = [
+            (kind, surgical(kind), cap)
+            for kind, cap in (("tp_shrink", 4), ("boundary_recut", 4), ("replica_rearrange", 4), ("joint_repair", 8))
+        ]
+        classes.extend([
+            ("drop_replica", drop_damaged(self.source, self.failed_ranks), 1),
+            ("shrink_idle", shrink_idle(self.source, self.failed_ranks, self.legal_tps, node_size), 1),
+            ("cost_repartition", cost_repartitions(self.source, self.failed_ranks, self.legal_tps,
+                                                   node_size, self._stage_cost, stop), 8),
+        ])
+        if universe is not None:
+            classes.append(("universe", iter(universe), None))
+
+        seen = set()
+        for index, (kind, stream, limit) in enumerate(classes):
+            outcome.counts_by_class[kind] = 0
+            stream = itertools.islice(stream, limit)
+            while True:
+                count_limited = config.max_evaluations is not None and outcome.evaluated >= config.max_evaluations
+                if stop() or (outcome.best is not None and count_limited):
+                    outcome.truncated = True
+                    break
+                spec = next(stream, None)
+                if spec is None:
+                    break
+                if stop():
+                    outcome.truncated = True
+                    break
+                spec = canonical_spec(spec)
+                if spec in seen:
+                    continue
+                seen.add(spec)
+                if outcome.best and self._objective_upper(spec, oracle=kind == "universe") < outcome.best.j:
+                    outcome.skipped_by_pruning += 1
+                    if kind == "universe":
+                        outcome.rungs_pruned += 1
+                    continue
+                evaluated = self.evaluate(spec)
+                outcome.evaluated += 1
+                outcome.counts_by_class[kind] += 1
+                if evaluated is None:
+                    continue
+                layout = evaluated.layout
+                peak = max((self.checker.estimate_bytes(stage, replica)
+                            for replica in layout.replicas for stage in replica.stages),
+                           default=None) if self.checker.stage_memory_bytes is not None else None
+                outcome.candidates.append({
+                    "kind": kind, "Q": evaluated.q, "R": evaluated.r, "J": evaluated.j,
+                    "MTTI": self.hazard.h(0), "calibration": config.calibration,
+                    "layout": layout.to_dict(), "microbatches": evaluated.microbatches,
+                    "recovery_microbatches": evaluated.recovery_microbatches,
+                    "predicted_step_s": self.gbs / evaluated.q, "predicted_peak_bytes": peak,
+                })
+                if outcome.best is None:
+                    outcome.warm_start_incumbent_j = evaluated.j
+                if outcome.best is None or evaluated.j > outcome.best.j:
+                    outcome.best = evaluated
+            if outcome.truncated or stop():
+                outcome.truncated = True
+                outcome.remaining_classes = tuple(name for name, _, _ in classes[index:])
+                break
+        outcome.elapsed_ms = (time.perf_counter() - start) * 1000
         return outcome

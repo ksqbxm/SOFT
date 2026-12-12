@@ -8,9 +8,15 @@ derived ``rebuild_target_replica_ids``, and the provenance label
 ``certified | calibrated-Q | no-floor``.
 """
 
+import gc
+import math
+import time
 from dataclasses import dataclass
 
-from megatron.core.nonuniform_parallel_layout import rebuild_target_replica_ids
+from megatron.core.nonuniform_parallel_layout import (
+    ReplicaMicrobatchPlan,
+    rebuild_target_replica_ids,
+)
 from megatron.core.nonuniform_parallel_migration import build_migration_plan
 from megatron.core.recovery_decision.constraints import ModelDims, RecoveryConstraintChecker
 from megatron.core.recovery_decision.objective import HazardModel
@@ -56,31 +62,47 @@ def decide(
     stage_memory_bytes=None,
     config: SearchConfig | None = None,
     universe=None,
+    ranks_per_node: int = 8,
+    materialize_plan: bool = True,
 ) -> RecoveryDecision:
     """Run the recovery compiler over one fault context."""
-    checker = RecoveryConstraintChecker(
-        source=source,
-        failed_ranks=frozenset(failed_ranks),
-        model_dims=model_dims,
-        global_batch_size=gbs,
-        micro_batch_size=mbs,
-        hbm_bytes_per_gpu=hbm_bytes_per_gpu,
-        stage_memory_bytes=stage_memory_bytes,
-    )
-    label = mode_label_of(qmodel=qmodel, delta_t_s=qmodel.delta_t_s)
-    search = RecoverySearch(
-        source=source,
-        failed_ranks=failed_ranks,
-        param_schema=param_schema,
-        checker=checker,
-        qmodel=qmodel,
-        rmodel=rmodel,
-        hazard=hazard,
-        bw_lb=bw_lb,
-        mode="certified" if label == "certified" else "calibrated",
-        legal_tps=legal_tps,
-    )
-    outcome = search.search(config, universe=universe)
+    start = time.perf_counter()
+    config = config or SearchConfig()
+    # The bounded coordinator path builds acyclic CPU metadata. A full
+    # interpreter GC can walk the entire training process mid-candidate.
+    # Preserve manual-GC training and resume normal GC after pricing.
+    defer_gc = not materialize_plan and universe is None and math.isfinite(config.budget_ms) and gc.isenabled()
+    if defer_gc:
+        gc.disable()
+    try:
+        checker = RecoveryConstraintChecker(
+            source=source,
+            ranks_per_node=ranks_per_node,
+            failed_ranks=frozenset(failed_ranks),
+            model_dims=model_dims,
+            global_batch_size=gbs,
+            micro_batch_size=mbs,
+            hbm_bytes_per_gpu=hbm_bytes_per_gpu,
+            stage_memory_bytes=stage_memory_bytes,
+        )
+        label = mode_label_of(qmodel=qmodel, delta_t_s=qmodel.delta_t_s)
+        search = RecoverySearch(
+            source=source,
+            failed_ranks=failed_ranks,
+            param_schema=param_schema,
+            checker=checker,
+            qmodel=qmodel,
+            rmodel=rmodel,
+            hazard=hazard,
+            bw_lb=bw_lb,
+            mode="certified" if label == "certified" else "calibrated",
+            legal_tps=legal_tps,
+        )
+        outcome = search.search(config, universe=universe, started_at=start)
+        del search  # release folded ownership and routing caches before restoring GC
+    finally:
+        if defer_gc:
+            gc.enable()
     if outcome.best is None:
         if not checker.context_report().ok:
             return RecoveryDecision(
@@ -93,15 +115,20 @@ def decide(
             )
         raise RuntimeError("search found no feasible candidate")
     best = outcome.best
-    plans = {
-        replica.replica_id: best.layout.microbatch_plan(
-            replica.replica_id, mbs
+    plans = {}
+    offset = 0
+    donors = (r for r in best.layout.replicas if r.replica_id in best.healthy_ids)
+    for replica, count in zip(donors, best.recovery_microbatches, strict=True):
+        samples = mbs * count
+        plans[replica.replica_id] = ReplicaMicrobatchPlan(
+            local_num_microbatches=count, local_num_samples=samples,
+            global_num_samples=gbs, global_sample_offset=offset,
         )
-        for replica in best.layout.replicas
-        if replica.replica_id in best.healthy_ids
-    }
-    migration_plan = build_migration_plan(
-        source, best.layout, param_schema, frozenset(failed_ranks)
+        offset += samples
+    unavailable = frozenset(source.active_ranks) - frozenset(best.layout.active_ranks)
+    migration_plan = (
+        build_migration_plan(source, best.layout, param_schema, unavailable)
+        if materialize_plan else None
     )
     return RecoveryDecision(
         new_layout=best.layout,

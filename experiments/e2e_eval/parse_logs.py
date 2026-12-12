@@ -157,6 +157,7 @@ def execution_evidence(run, issues):
 
 NATIVE = {
     "recovery_decision_timing": {"iteration": uint, "decide_ms": seconds},
+    "scheduled_fault_idle_ranks": {"iteration": uint, "idle_ranks": rank_list, "active_victims": rank_list},
     "recovery_decision": {"active_ranks": rank_list, "failed_ranks": rank_list},
     "recovery_peak_memory": {"iteration": uint, "max_allocated_bytes": uint},
 }
@@ -506,6 +507,12 @@ def parse_attempts(run: Path, spec: dict):
             e["event"] == "no_active_target" and e["attempt"] == attempt_id
             and e["iteration"] == f["iteration"] and e["event_id"] == k for e in primary
         )
+        if spec["method"] == "soft" and not targets:
+            noop = any(
+                e["event"] == "scheduled_fault_idle_ranks" and e["iteration"] == f["iteration"]
+                and set(e["idle_ranks"]) == set(f["kill_ranks"]) and not e["active_victims"]
+                for e in native["events"]
+            )
         if not (starts or evidence or noop):
             issues.append(f"scheduled fault {k} was not observed")
             break
@@ -594,7 +601,7 @@ def parse_attempts(run: Path, spec: dict):
             if spec["method"] == "soft"
             and e["event"] == "recovery_decision"
             and e.get("iteration", f["iteration"]) == f["iteration"]
-            and set(e["failed_ranks"]) == set(f["kill_ranks"])
+            and set(e["failed_ranks"]) == targets
         ]
         if decisions:
             rec["active_ranks"] = decisions[0]["active_ranks"]

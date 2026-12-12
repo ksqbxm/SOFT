@@ -86,8 +86,11 @@ from megatron.core.nonuniform_parallel_migration import (DONOR, INTRA_REPLICA,
 from megatron.core.nonuniform_parallel_recovery_landing import (
     land_recovered_model_optimizer, prepare_recovery_transfer)
 from megatron.core.nonuniform_parallel_recovery_policy import (
-    NonuniformParallelPrototypeFaultEvent, RecoveryAction,
-    build_recovery_microbatch_plans)
+    NonuniformParallelPrototypeFaultEvent,
+    RecoveryAction,
+    build_recovery_microbatch_plans,
+    unavailable_source_ranks,
+)
 from megatron.core.nonuniform_parallel_recovery_transfer import \
     launch_async_segments
 from megatron.core.num_microbatches_calculator import (
@@ -2018,6 +2021,12 @@ def _refresh_nonuniform_parallel_args_after_recovery(args, target_runtime) -> No
         args, target_runtime.topology, rank=args.rank, update_global_batch_size=True
     )
     _reconfigure_nonuniform_parallel_microbatches(args, args.nonuniform_parallel_microbatch_plan)
+    if getattr(args, "recovery_engine", None) == "planner":
+        expected = target_runtime.topology.layout.stage_rank(args.rank).num_microbatches
+        actual = get_num_microbatches()
+        if actual != expected:
+            raise RuntimeError(f"planner selected {expected} microbatches for rank {args.rank}, executor has {actual}")
+
 
 
 def _reconfigure_nonuniform_parallel_microbatches(args, plan: ReplicaMicrobatchPlan) -> None:
@@ -2038,6 +2047,9 @@ def _set_nonuniform_parallel_microbatch_plan(args, plan: ReplicaMicrobatchPlan) 
 
     args.nonuniform_parallel_microbatch_plan = plan
     _reconfigure_nonuniform_parallel_microbatches(args, plan)
+    if getattr(args, "recovery_engine", None) == "planner" and get_num_microbatches() != plan.local_num_microbatches:
+        raise RuntimeError("executed microbatch count differs from the planner's recovery allocation")
+
 
 
 def _refresh_nonuniform_parallel_model_config_after_recovery(cfg_container, target_runtime) -> None:
@@ -2189,14 +2201,7 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
     target_epoch_id = old_runtime.membership_epoch.epoch_id + 1
     rendezvous_id = f"epoch-{target_epoch_id}-iteration-{iteration}"
     if engine_is_planner:
-        # Planner agreement protocol. Every survivor decides independently,
-        # and the pre-fault world is dead (it contains the victim), so the
-        # world must be rebuilt BEFORE the decision: membership is
-        # decision-independent here (the constraint checker enforces exact
-        # survivor coverage, so any feasible target's active ranks ARE the
-        # survivors). The adapter then merges the per-rank schemas on the
-        # fresh world and the digests below refuse a divergent decision
-        # loudly instead of letting subgroup construction hang.
+        # Collect survivor schemas, then only the coordinator runs the bounded search.
         start = time.perf_counter()
         reinitialize_nonuniform_distributed_world(
             tuple(sorted(set(source_layout.active_ranks) - set(fault_event.kill_ranks))),
@@ -2235,7 +2240,9 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
                 "event": "recovery_decision",
                 "action": decision.action.value,
                 "active_ranks": decision.target_layout.active_ranks,
+                "iteration": iteration,
                 "failed_ranks": tuple(sorted(decision.failed_ranks)),
+                "idle_ranks": sorted(unavailable_source_ranks(decision) - decision.failed_ranks),
                 "reason": decision.reason,
             },
             sort_keys=True,
@@ -2263,11 +2270,12 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
     target_topology = repaired_layout.build_topology(
         untied_embeddings=getattr(args, "untie_embeddings_and_output_weights", False)
     )
-    if not engine_is_planner:
+    has_idle_survivors = bool(unavailable_source_ranks(decision) - decision.failed_ranks)
+    if not engine_is_planner or has_idle_survivors:
         survivor_world_ranks = tuple(sorted(repaired_layout.active_ranks))
         reinitialize_nonuniform_distributed_world(
             survivor_world_ranks,
-            rendezvous_id=rendezvous_id,
+            rendezvous_id=f"{rendezvous_id}-active" if engine_is_planner else rendezvous_id,
             logical_rank=args.rank,
         )
     rank_active_after_recovery = args.rank in repaired_layout.active_ranks
@@ -3061,20 +3069,29 @@ def train(
             # this timeout is triggered when there's no collective communication
             # for the duration of timeout
             update_pg_timeout(timedelta(seconds=args.distributed_timeout_seconds_after_init))
-        if (
-            nonuniform_parallel_prototype_event_index < len(nonuniform_parallel_prototype_events)
-            and iteration
-            == nonuniform_parallel_prototype_events[
-                nonuniform_parallel_prototype_event_index
-            ].iteration
-        ):
+        nonuniform_parallel_fault_event = None
+        if nonuniform_parallel_prototype_event_index < len(nonuniform_parallel_prototype_events):
+            scheduled = nonuniform_parallel_prototype_events[nonuniform_parallel_prototype_event_index]
+            if scheduled.iteration == iteration:
+                nonuniform_parallel_prototype_event_index += 1
+                nonuniform_parallel_fault_event = scheduled
+                if getattr(args, "recovery_engine", None) == "planner":
+                    active = get_active_nonuniform_parallel_runtime().topology.layout.active_ranks
+                    victims = tuple(rank for rank in scheduled.kill_ranks if rank in active)
+                    if victims != scheduled.kill_ranks:
+                        nonuniform_parallel_fault_event = (
+                            dataclasses.replace(scheduled, kill_ranks=victims) if victims else None
+                        )
+                        print_rank_0(json.dumps({
+                            "event": "scheduled_fault_idle_ranks", "iteration": iteration,
+                            "idle_ranks": sorted(set(scheduled.kill_ranks) - set(victims)),
+                            "active_victims": victims,
+                        }))
+        if nonuniform_parallel_fault_event is not None:
             if recovery_step_state is not None:
                 raise RuntimeError("a second failure cannot start during a recovery step")
             if (iteration + 1) in args.iterations_to_skip:
                 raise RuntimeError("a recovery step cannot be configured as a skipped iteration")
-            nonuniform_parallel_fault_event = nonuniform_parallel_prototype_events[
-                nonuniform_parallel_prototype_event_index
-            ]
             _maybe_setup_nonuniform_parallel_prototype_fault_injection(
                 nonuniform_parallel_fault_event
             )
@@ -3114,7 +3131,6 @@ def train(
                 recovery_train_dataset=recovery_train_dataset,
             )
             num_microbatches = get_num_microbatches()
-            nonuniform_parallel_prototype_event_index += 1
         # Update number of microbatches first without consistency check to decide if a
         # checkpoint should be saved. If the number of microbatches is different
         # from the previous iteration, save a checkpoint. Then run consistency check

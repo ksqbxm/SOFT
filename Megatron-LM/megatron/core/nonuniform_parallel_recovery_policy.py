@@ -15,12 +15,9 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Iterable, Mapping
 
 import yaml
-
 from megatron.core.nonuniform_parallel_layout import (
-    NonuniformParallelLayout,
-    ReplicaMicrobatchPlan,
-    rebuild_target_replica_ids,
-)
+    NonuniformParallelLayout, ReplicaMicrobatchPlan, migration_is_feasible,
+    rebuild_target_replica_ids)
 
 __all__ = [
     "NonuniformParallelPrototypeElasticConfig",
@@ -30,6 +27,7 @@ __all__ = [
     "build_recovery_microbatch_plans",
     "load_nonuniform_parallel_prototype_elastic_config",
     "required_coverage_bounds",
+    "unavailable_source_ranks",
     "validate_fault_schedule",
     "validate_first_fault_fits_hbm",
     "validate_launch_backend",
@@ -54,6 +52,7 @@ class RecoveryDecision:
     failed_ranks: frozenset[int]
     retired_replica_ids: tuple[int, ...]
     reason: str
+    planner_microbatch_plans: dict[int, ReplicaMicrobatchPlan] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "failed_ranks", frozenset(self.failed_ranks))
@@ -61,6 +60,11 @@ class RecoveryDecision:
             raise ValueError("recovery decision failed_ranks must not be empty")
         if self.failed_ranks & set(self.target_layout.active_ranks):
             raise ValueError("failed ranks must not appear in the recovery target layout")
+
+
+def unavailable_source_ranks(decision: RecoveryDecision) -> frozenset[int]:
+    """Victims and voluntarily retired ranks cannot supply state."""
+    return decision.failed_ranks | (set(decision.source_layout.active_ranks) - set(decision.target_layout.active_ranks))
 
 
 @dataclass(frozen=True)
@@ -247,26 +251,34 @@ def build_recovery_microbatch_plans(
     if not donor_replicas:
         return {}
 
-    base, remainder = divmod(target_total, len(donor_replicas))
-    if base <= 0:
-        raise ValueError("every donor replica must receive at least one recovery microbatch")
-    plans: dict[int, ReplicaMicrobatchPlan] = {}
-    sample_offset = 0
-    for index, replica in enumerate(donor_replicas):
-        local_num_microbatches = base + (1 if index < remainder else 0)
-        local_num_samples = local_num_microbatches * micro_batch_size
-        plans[replica.replica_id] = ReplicaMicrobatchPlan(
-            local_num_microbatches=local_num_microbatches,
-            local_num_samples=local_num_samples,
-            global_num_samples=target_total * micro_batch_size,
-            global_sample_offset=sample_offset,
-        )
-        sample_offset += local_num_samples
+    plans = decision.planner_microbatch_plans
+    if plans is not None:
+        if tuple(plans) != tuple(replica.replica_id for replica in donor_replicas):
+            raise RuntimeError("planner recovery microbatches do not match the executor's donors")
+    else:
+        base, remainder = divmod(target_total, len(donor_replicas))
+        if base <= 0:
+            raise ValueError("every donor replica must receive at least one recovery microbatch")
+        plans: dict[int, ReplicaMicrobatchPlan] = {}
+        sample_offset = 0
+        for index, replica in enumerate(donor_replicas):
+            local_num_microbatches = base + (1 if index < remainder else 0)
+            local_num_samples = local_num_microbatches * micro_batch_size
+            plans[replica.replica_id] = ReplicaMicrobatchPlan(
+                local_num_microbatches=local_num_microbatches,
+                local_num_samples=local_num_samples,
+                global_num_samples=target_total * micro_batch_size,
+                global_sample_offset=sample_offset,
+            )
+            sample_offset += local_num_samples
 
     if sum(plan.local_num_microbatches for plan in plans.values()) != target_total:
         raise RuntimeError("recovery microbatch plans do not cover the global microbatch count")
     expected_offset = 0
     for plan in plans.values():
+        if (plan.local_num_microbatches <= 0 or plan.global_num_samples != target_total * micro_batch_size
+                or plan.local_num_samples != plan.local_num_microbatches * micro_batch_size):
+            raise RuntimeError("invalid recovery microbatch plan")
         if plan.global_sample_offset != expected_offset:
             raise RuntimeError("recovery microbatch sample windows overlap or contain a gap")
         expected_offset += plan.local_num_samples
@@ -394,16 +406,9 @@ def validate_first_fault_fits_hbm(
     *,
     stage_memory_bytes: Callable[[Any], float],
     hbm_bytes_per_gpu: float,
+    ranks_per_node: int = 8,
 ) -> None:
-    """Refuse a first fault whose damaged replica cannot fit its survivors' HBM.
-
-    Every recovery template keeps a partly damaged replica on a subset of its
-    own survivors, so each of them holds at least ``replica state /
-    survivors``; above the budget no candidate can pass the HBM check and the
-    decision would fail mid-run. Only the first fault is checked: later
-    faults act on a layout decided at run time.
-    """
-
+    """Check the irreducible state of damaged replicas that cannot retire."""
     faults = tuple(faults)
     if not faults:
         return
@@ -411,6 +416,9 @@ def validate_first_fault_fits_hbm(
     for replica in layout.replicas:
         survivors = [rank for rank in replica.ranks if rank not in failed]
         if not survivors or len(survivors) == len(replica.ranks):
+            continue
+        if (all(rank >= ranks_per_node for rank in survivors)
+                and migration_is_feasible(layout, failed | set(survivors))):
             continue
         state = sum(stage_memory_bytes(stage) * stage.tp_size for stage in replica.stages)
         per_rank = state / len(survivors)

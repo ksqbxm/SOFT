@@ -1,214 +1,153 @@
 #!/usr/bin/env python3
-"""Build the recovery planner's calibration library (design doc §8).
-
-Merges the offline-profiling artifacts into the digested library file that
-``decide_recovery`` loads at fault time:
-
-  - ``e1_fit.json`` (exp/scripts/e1_fit.py)      -> compute.{fwd,bwd}
-  - ``check_timer_diff.py --json`` stdout        -> pipeline.t_residual_us
-  - ``p2p_bw.json`` (multi/check_nodes/probe_p2p_bw.py)
-                                                 -> comm.{p2p_idle_bytes_per_s,...}
-
-The filename keys on the SAME architecture fingerprint + hw digest the
-adapter computes at runtime (``calibration_library_path_for_args``), so what
-this script writes is exactly what the planner loads. Artifacts that are
-absent leave their section empty; every missing field means "keep the
-cold-start analytic prior" on the consumer side. The ``recovery`` and
-``bounds`` sections have no producer yet (W fitting / margin review are
-future work) and stay empty here.
-
-Usage (from the repo root):
-
-    PYTHONPATH=Megatron-LM python scripts/build_calibration_library.py \
-        [--e1-fit-json PATH] [--timer-diff-json PATH] [--p2p-bw-json PATH]
-
-Model dims default to the Qwen3-8B anchor; pass --num-layers etc. to key a
-different architecture. Run ``scripts/offline_profile.sh`` for the full
-pipeline instead of invoking this by hand.
-"""
-
+"""Build the 8B planner library from measured E1, link and process-group artifacts."""
 import argparse
-import datetime
 import json
+import math
 import os
+import re
 import statistics
 import sys
-from types import SimpleNamespace
+import tempfile
+from collections import defaultdict
+from pathlib import Path
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, REPO_ROOT)
-sys.path.insert(0, os.path.join(REPO_ROOT, "Megatron-LM"))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "Megatron-LM")]
 
-from megatron.core.recovery_decision.calibration import (  # noqa: E402
-    CALIBRATION_LIBRARY_VERSION, SECTION_NAMES, hw_digest)
-from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import (  # noqa: E402
-    _model_fingerprint)
+from megatron.core.recovery_decision.calibration import (
+    CALIBRATION_LIBRARY_VERSION, hw_digest)
 
-
-def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--e1-fit-json", default="exp/calibration/e1/e1_fit.json",
-        help="e1_fit.py output (default: %(default)s)")
-    parser.add_argument(
-        "--timer-diff-json", default=None,
-        help="check_timer_diff.py --json output for one steady E1 rep "
-             "(optional; pipeline section stays empty without it)")
-    parser.add_argument(
-        "--p2p-bw-json", default="multi/check_nodes/p2p_bw.json",
-        help="probe_p2p_bw.py output (default: %(default)s)")
-    parser.add_argument(
-        "--root", default="exp/calibration",
-        help="library directory (default: %(default)s)")
-    parser.add_argument("--num-layers", type=int, default=36)
-    parser.add_argument("--hidden-size", type=int, default=4096)
-    parser.add_argument("--ffn-hidden-size", type=int, default=12288)
-    parser.add_argument("--num-attention-heads", type=int, default=32)
-    parser.add_argument("--num-query-groups", type=int, default=8)
-    parser.add_argument("--padded-vocab-size", type=int, default=151936)
-    parser.add_argument("--seq-length", type=int, default=4096)
-    parser.add_argument("--micro-batch-size", type=int, default=1)
-    parser.add_argument("--impl", default="local", help="transformer impl tag")
-    return parser.parse_args()
-
-
-def _median(values):
-    return statistics.median(values) if values else None
-
-
-def section_compute(fit):
-    compute = {}
-    for phase in ("fwd", "bwd"):
-        entry = (fit.get("compute") or {}).get(phase)
-        if not entry:
-            continue
-        compute[phase] = {
-            "theta_us_per_layer": entry.get("theta_us_per_layer"),
-            "delta_us": entry.get("delta_us"),
-            "delta_F_us": entry.get("delta_F_us"),
-            "delta_L_us": entry.get("delta_L_us"),
-            "linearity_worst_residual_frac": entry.get(
-                "linearity_worst_residual_frac"),
-            "loo_layout_max_residual_frac": entry.get(
-                "loo_layout_max_residual_frac"),
-        }
-    return compute
-
-
-def section_pipeline(fit, timer_diff):
-    pipeline = {}
-    if not timer_diff:
-        return pipeline
-    residual_fracs = [
-        entry["median_residual_frac"]
-        for entry in timer_diff.values()
-        if entry.get("median_residual_frac") is not None
-    ]
-    accounted = [
-        entry["median_accounted_ratio"]
-        for entry in timer_diff.values()
-        if entry.get("median_accounted_ratio") is not None
-    ]
-    walls_ms = (fit.get("step_walls_ms") or {}).values()
-    med_resid = _median(residual_fracs)
-    med_wall_ms = _median(list(walls_ms))
-    if med_resid is not None and med_wall_ms is not None:
-        # Residual fraction of the step wall, times the wall, in us.
-        pipeline["t_residual_us"] = round(med_resid * med_wall_ms * 1e3, 1)
-    med_accounted = _median(accounted)
-    if med_accounted is not None:
-        pipeline["accounted_ratio_median"] = round(med_accounted, 4)
-    return pipeline
+from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import \
+    _model_fingerprint
 
 
 def section_comm(p2p):
-    comm = {}
-    idle = p2p.get("single_pair_idle_gb_s") or {}
-    contended = p2p.get("single_pair_contended_gb_s") or {}
-    if idle:
-        comm["p2p_idle_bytes_per_s"] = round(
-            _median(list(idle.values())) * 1e9, 1)
-    if contended:
-        comm["p2p_contended_bytes_per_s"] = round(
-            _median(list(contended.values())) * 1e9, 1)
-    decay = p2p.get("contended_decay_median")
-    if decay is not None:
-        comm["contended_decay_median"] = decay
-        # Design §4-3 trigger: decay > 30% -> L2 evaluation track must
-        # switch to the contended curve (advisory here; the track switch
-        # itself is a reviewed code change, not a silent library update).
-        comm["l2_track_verdict"] = (
-            "contended" if float(decay) > 0.30 else "idle")
+    nodes = p2p["rank_to_node"]
+    expected = {f"{i}->{j}" for i in range(len(nodes)) for j in range(len(nodes)) if i != j}
+    idle = p2p["single_pair_idle_gb_s"]
+    latency = p2p["pair_latency_us"]
+    if (len(nodes) != p2p["world"] or len(set(nodes)) < 2 or p2p.get("throughput_unit") != "GiB/s"
+            or set(idle) != expected or set(latency) != expected):
+        raise ValueError("expected full ordered pair matrices spanning at least two nodes")
+    groups = defaultdict(list)
+    for pair in expected:
+        i, j = map(int, pair.split("->"))
+        groups["intra" if nodes[i] == nodes[j] else "inter"].append(pair)
+        if not all(math.isfinite(v) and v > 0 for v in (idle[pair], latency[pair])):
+            raise ValueError(f"invalid measured link {pair}")
+    # Upper capacity on the optimistic cut track; medians on the measured track.
+    comm = dict(p2p_idle_bytes_per_s=max(idle.values()) * 2**30)
+    for kind in ("intra", "inter"):
+        pairs = groups[kind]
+        comm[f"p2p_{kind}_bytes_per_s"] = statistics.median(idle[p] for p in pairs) * 2**30
+        comm[f"link_{kind}_us"] = statistics.median(latency[p] for p in pairs)
+    if p2p.get("single_pair_contended_gb_s"):
+        comm["p2p_contended_bytes_per_s"] = statistics.median(p2p["single_pair_contended_gb_s"].values()) * 2**30
+        comm["contended_decay_median"] = p2p["contended_decay_median"]
+        comm["l2_track_verdict"] = "contended" if comm["contended_decay_median"] > 0.30 else "idle"
     return comm
 
 
-def main():
-    args = parse_args()
+def group_costs(text):
+    timings = defaultdict(dict)
+    for rank, members, run, ms in re.findall(r"\[probe-pg-cost\] rank=(\d+) members=(\d+) round=(\d+) rccl=(\d+)ms", text):
+        if int(rank) < int(members):
+            timings[int(members), int(run)][int(rank)] = float(ms) / 1000
+    costs = {}
+    for members in (2, 4, 8):
+        rounds = []
+        for rep in range(3):
+            ranks = timings[members, rep]
+            if set(ranks) != set(range(members)):
+                raise ValueError(f"missing PG member measurements for size {members}, round {rep}")
+            rounds.append(max(ranks.values()))
+        costs[str(members)] = statistics.median(rounds)
+    return costs
 
-    dims = SimpleNamespace(
-        num_layers=args.num_layers,
-        hidden_size=args.hidden_size,
-        ffn_hidden_size=args.ffn_hidden_size,
-        num_attention_heads=args.num_attention_heads,
-        num_query_groups=args.num_query_groups,
-        padded_vocab_size=args.padded_vocab_size,
-    )
-    fingerprint = _model_fingerprint(dims)
-    hw = hw_digest(
-        seq_length=args.seq_length,
-        micro_batch_size=args.micro_batch_size,
-        impl=args.impl,
-    )
-    path = os.path.join(
-        args.root, f"calibration_{fingerprint}_{hw}.json")
 
-    fit = {}
-    if os.path.exists(args.e1_fit_json):
-        with open(args.e1_fit_json) as fh:
-            fit = json.load(fh)
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
 
-    timer_diff = {}
-    if args.timer_diff_json and os.path.exists(args.timer_diff_json):
-        with open(args.timer_diff_json) as fh:
-            timer_diff = json.load(fh)
 
-    p2p = {}
-    if args.p2p_bw_json and os.path.exists(args.p2p_bw_json):
-        with open(args.p2p_bw_json) as fh:
-            p2p = json.load(fh)
-
-    data = {
-        "version": CALIBRATION_LIBRARY_VERSION,
-        "hw_digest": hw,
-        "model_fingerprint": fingerprint,
-        "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
-    }
-    for section in SECTION_NAMES:
-        data[section] = {}
-    data["compute"] = section_compute(fit)
-    data["pipeline"] = section_pipeline(fit, timer_diff)
-    data["comm"] = section_comm(p2p)
-    data["sources"] = {
-        name: os.path.abspath(path_)
-        for name, path_ in (
-            ("e1_fit_json", args.e1_fit_json),
-            ("timer_diff_json", args.timer_diff_json),
-            ("p2p_bw_json", args.p2p_bw_json),
-        )
-        if path_ and os.path.exists(path_)
-    }
-
-    os.makedirs(args.root, exist_ok=True)
-    with open(path, "w") as fh:
-        json.dump(data, fh, indent=2, sort_keys=True)
-
-    filled = [s for s in SECTION_NAMES if data[s]]
-    print(f"calibration library: {path}")
-    print(f"sections filled: {filled or 'NONE (all cold-start priors stay)'}")
-    empty = [s for s in SECTION_NAMES if not data[s]]
-    if empty:
-        print(f"sections empty (cold-start priors kept): {empty}")
+def build(args):
+    hw = hw_digest(seq_length=args.seq_length, micro_batch_size=args.micro_batch_size, impl=args.impl)
+    fit = read_json(args.e1_fit_json)
+    timer = read_json(args.timer_diff_json)
+    p2p = read_json(args.p2p_bw_json)
+    if fit["hw_digest"] != hw or not timer or any(row["hw_digest"] != hw for row in timer.values()):
+        raise ValueError("grid and build fingerprints must match")
+    for phase in ("fwd", "bwd"):
+        for key in ("theta_us_per_layer", "delta_us", "delta_F_us", "delta_L_us"):
+            values = fit["compute"][phase][key]
+            if set(values) != {"1", "2", "4", "8"} or not all(math.isfinite(v) and v >= 0 for v in values.values()):
+                raise ValueError(f"incomplete compute fit: {phase}.{key}")
+            if key == "theta_us_per_layer" and min(values.values()) <= 0:
+                raise ValueError(f"nonpositive layer cost: {phase}")
+    fingerprint = _model_fingerprint(args)
+    if fit["model_fingerprint"] != fingerprint:
+        raise ValueError("runtime model fingerprint differs from the 8B calibration target")
+    world = defaultdict(list)
+    for probe in [p2p, *(read_json(p) for p in args.world_probe_json)]:
+        expected_env = {key: os.environ.get(key, "") for key in
+                        ("HSA_OVERRIDE_GFX_VERSION", "DTK_VERSION", "TORCH_COMPILE_DISABLE")}
+        if probe["hw_env"] != expected_env:
+            raise ValueError("probe and build hardware/compile settings must match")
+        if not math.isfinite(probe["world_connect_s"]) or probe["world_connect_s"] <= 0:
+            raise ValueError("expected positive world connection time")
+        world[str(probe["world"])].append(probe["world_connect_s"])
+    rec = dict(group_create_s_by_size=group_costs(args.pg_cost_log.read_text()),
+               world_connect_s_by_size={n: statistics.median(v) for n, v in world.items()})
+    steps = defaultdict(list)
+    for path in args.recovery_measurement:
+        m = read_json(path)
+        spec = read_json(path.parent.parent / "spec.json")
+        env = spec["env"]
+        if (m["status"] != "ok" or m["method"] != "soft" or m["model_name"] != "8b"
+                or m.get("case_id") != "single_gpu" or len(m["recoveries"]) != 1 or m["case_id"] != "single_gpu"
+                or m["config_id"] != spec["config_id"] or m["world_size"] != spec["world_size"]
+                or (env.get("TORCH_COMPILE_DISABLE"), env.get("NU_RECOVERY_WAVE_MB"),
+                    env.get("NU_RECOVERY_SYNC_WAVES")) != ("1", "64", "0")):
+            raise ValueError(f"expected matching successful 8B recovery measurement: {path}")
+        observed = [r["recovery_step_s"] for r in m["recoveries"]
+                    if r.get("phases_disjoint") and r.get("recovery_credit_steps") == 1
+                    and r.get("recovery_step_s") is not None]
+        if not observed or not all(math.isfinite(s) and s > 0 for s in observed):
+            raise ValueError(f"missing measured recovery step in {path}")
+        steps[str(m["world_size"])].extend(observed)
+    if steps:
+        rec["recovery_step_s_by_size"] = {n: statistics.median(v) for n, v in steps.items()}
+    if len(world) == 1:
+        n, seconds = next(iter(rec["world_connect_s_by_size"].items()))
+        rec.update(world_size=int(n), w_const_s=seconds)
+    if len(steps) == 1:
+        n, seconds = next(iter(rec["recovery_step_s_by_size"].items()))
+        rec.update(recovery_step_world_size=int(n), recovery_step_s=seconds)
+    data = dict(version=CALIBRATION_LIBRARY_VERSION, hw_digest=hw, model_fingerprint=fingerprint,
+                compute=fit["compute"], comm=section_comm(p2p), recovery=rec, bounds={},
+                pipeline=dict(t_residual_us=max(0, statistics.median(r["median_wall_minus_compute_us"] for r in timer.values())),
+                              accounted_ratio_median=statistics.median(r["median_compute_ratio"] for r in timer.values())),
+                holdout_stage_max_relative_error=fit["holdout_stage_max_relative_error"],
+                sources=[str(p) for p in (args.e1_fit_json, args.timer_diff_json, args.p2p_bw_json,
+                                         args.pg_cost_log, *args.world_probe_json, *args.recovery_measurement)])
+    args.root.mkdir(exist_ok=True, parents=True)
+    path = args.root / f"calibration_{fingerprint}_{hw}.json"
+    with tempfile.NamedTemporaryFile("w", dir=args.root, delete=False, encoding="utf-8") as tmp:
+        json.dump(data, tmp, allow_nan=False, sort_keys=True, indent=2)
+    os.replace(tmp.name, path)
+    return path
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--e1-fit-json", type=Path, required=True)
+    parser.add_argument("--timer-diff-json", type=Path, required=True)
+    parser.add_argument("--p2p-bw-json", type=Path, required=True)
+    parser.add_argument("--pg-cost-log", type=Path, required=True)
+    parser.add_argument("--world-probe-json", type=Path, action="append", default=[])
+    parser.add_argument("--recovery-measurement", type=Path, action="append", default=[])
+    parser.add_argument("--root", type=Path, default=REPO_ROOT / "experiments/e2e_eval/calibration")
+    # Only the 8B context has an E1 producer in this batch.
+    parser.set_defaults(num_layers=36, hidden_size=4096, ffn_hidden_size=12288,
+                        num_attention_heads=32, kv_channels=128, num_query_groups=8,
+                        padded_vocab_size=152064, seq_length=2048, micro_batch_size=1, impl="local")
+    print(build(parser.parse_args()))

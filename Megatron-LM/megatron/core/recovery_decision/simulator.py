@@ -25,7 +25,7 @@ class ReplicaSimSpec:
     per_stage_forward: tuple[float, ...]
     per_stage_backward: tuple[float, ...]
     num_microbatches: int
-    link_latency: float = 0.0
+    link_latency: float | tuple[float, ...] = 0.0
 
 
 @dataclass(frozen=True)
@@ -61,6 +61,12 @@ def simulate_replica(spec: ReplicaSimSpec) -> ReplicaSimResult:
     num_stages = len(spec.per_stage_forward)
     if num_stages != len(spec.per_stage_backward):
         raise ValueError("forward/backward tau tuples must cover the same stages")
+    links = spec.link_latency
+    if isinstance(links, tuple):
+        if len(links) != num_stages - 1:
+            raise ValueError("one link latency required per pipeline boundary")
+    else:
+        links = (links,) * (num_stages - 1)
     b = spec.num_microbatches
     if b < 1:
         raise ValueError("num_microbatches must be >= 1")
@@ -83,12 +89,12 @@ def simulate_replica(spec: ReplicaSimSpec) -> ReplicaSimResult:
             if stage == 0:
                 return 0.0
             upstream = completed.get((stage - 1, "fwd", _next_mb(stage, "fwd")))
-            return None if upstream is None else upstream + spec.link_latency
+            return None if upstream is None else upstream + links[stage - 1]
         if stage == num_stages - 1:
             own = completed.get((stage, "fwd", _next_mb(stage, "bwd")))
             return None if own is None else own
         downstream = completed.get((stage + 1, "bwd", _next_mb(stage, "bwd")))
-        return None if downstream is None else downstream + spec.link_latency
+        return None if downstream is None else downstream + links[stage]
 
     def _next_mb(stage: int, kind: str) -> int:
         return orders[stage][pointers[stage]][1] if pointers[stage] < len(orders[stage]) else -1

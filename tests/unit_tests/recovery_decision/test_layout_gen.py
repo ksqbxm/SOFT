@@ -43,7 +43,10 @@ class TestModelShape:
         mid = lambda tp: stage_memory_bytes(
             18, tp, first=False, last=False, model=QWEN3_8B_SHAPE
         )
-        assert mid(1) == pytest.approx(2 * mid(2))
+        # Parameters and TP-sharded intermediates halve, while non-SP
+        # activations keep a replicated 10 bytes per hidden unit per token.
+        replicated = 18 * 2048 * QWEN3_8B_SHAPE.hidden_size * 10
+        assert mid(1) - replicated == pytest.approx(2 * (mid(2) - replicated))
 
 
 class TestGrid:

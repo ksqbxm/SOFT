@@ -11,6 +11,14 @@ from megatron.core.nonuniform_parallel_migration import build_migration_plan
 from megatron.core.nonuniform_parallel_recovery_exec import (
     DONOR_PHASE, INTRA_PHASE, SELF_PHASE, build_recovery_step_state,
     build_transfer_specs)
+from megatron.core.nonuniform_parallel_recovery_policy import (
+    RecoveryAction,
+    RecoveryDecision,
+    build_recovery_microbatch_plans,
+    unavailable_source_ranks,
+)
+from megatron.core.nonuniform_parallel_recovery_transfer import \
+    prepare_topology_reconfiguration_plan
 from recovery_decision_test_utils import (layout_from_spec,
                                           param_schema_for_layers)
 
@@ -100,3 +108,19 @@ class TestRecoveryStepState:
                 normal_plan=normal,
                 recovery_plan=ReplicaMicrobatchPlan(1, 1, 8, 0),
             )
+
+def test_executor_excludes_idle_source_and_uses_planned_donor_allocations():
+    source = layout_from_spec([(i, 2, [(0, 4, 2, [2*i, 2*i+1])]) for i in range(3)])
+    target = layout_from_spec([(0, 1, [(0, 4, 2, [0, 1])]), (1, 5, [(0, 4, 2, [2, 3])])])
+    plans = {
+        0: ReplicaMicrobatchPlan(local_num_microbatches=1, local_num_samples=2,
+                                 global_num_samples=12, global_sample_offset=0),
+        1: ReplicaMicrobatchPlan(local_num_microbatches=5, local_num_samples=10,
+                                 global_num_samples=12, global_sample_offset=2),
+    }
+    decision = RecoveryDecision(RecoveryAction.RECONFIGURE, source, target, frozenset({4}),
+                                (2,), "test", planner_microbatch_plans=plans)
+    assert unavailable_source_ranks(decision) == {4, 5}
+    assert build_recovery_microbatch_plans(decision, 2) == plans
+    migration = prepare_topology_reconfiguration_plan(decision, param_schema_for_layers(4))
+    assert all(segment.source_rank not in {4, 5} for segment in migration.migration_plan.segments)

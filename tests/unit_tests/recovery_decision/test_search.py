@@ -146,6 +146,8 @@ class TestCertifiedCompleteness:
         universe = list(search.enumerate_all_layouts())
         outcome = search.search(SearchConfig(budget_ms=0.0), universe=universe)
         assert outcome.best is not None
+        assert outcome.truncated and outcome.remaining_classes
+        assert sum(outcome.counts_by_class.values()) == outcome.evaluated
         # A template-sourced incumbent must be a legal, plannable candidate.
         report = search.checker.check(outcome.best.layout)
         assert report.ok
@@ -380,6 +382,13 @@ class TestCompilerContract:
                 window = plan.global_num_samples
             assert plan.global_num_samples == window
         assert window == 8
+        plans = list(decision.recovery_microbatch_plans.values())
+        assert tuple(p.local_num_microbatches for p in plans) == decision.outcome.best.recovery_microbatches
+        offset = 0
+        for plan in plans:
+            assert plan.global_sample_offset == offset
+            offset += plan.local_num_samples
+        assert offset == window
         # Rebuild ids derive from the ownership diff.
         healthy = search_probe._healthy_ids(decision.new_layout)
         expected_rebuild = frozenset(

@@ -139,3 +139,13 @@ class TestAssembledBounds:
         )
         model = make_model()
         assert model.t_hat(bad) >= model.t_hat(good)
+
+
+def test_tp_specific_endpoint_and_per_boundary_links():
+    tau = StageTau({1: 1, 2: 2}, {1: 0, 2: 0}, {1: 5, 2: 7}, {1: 11, 2: 13})
+    assert tau.for_stage(1, 2, first=True, last=True) == 2 + 7 + 13
+    model = make_model(link_latency_us=10., inter_node_link_latency_us=1010.)
+    # Identical two-stage, one-microbatch topology except for one boundary.
+    def compute(rank):
+        return model.t_compute(layout_from_spec([(0, 1, [(0, 2, 1, [0]), (2, 4, 1, [rank])])]))
+    assert compute(8) - compute(1) == pytest.approx(0.002)

@@ -1,0 +1,85 @@
+{
+  "provenance": "T1–T5 diagnostic-inspired CPU fixture; synthetic, never a formal calibration library.",
+  "assumptions": {
+    "source": "T1 32-GPU recovery forward/backward wall 5.963480358 s, transfer 0.620407593 s; T4 head prior 1.5 layer-equivalents from handoff. No independent T2/T3/T5 measurements available here.",
+    "compute": "Assumed per-layer forward rates at TP=1,2,4,8; backward twice forward. Test-only scalings.",
+    "recovery": "Illustrative fixed, link and group costs; 32-GPU recovery step anchors the fixture only."
+  },
+  "compute": {
+    "fwd": {
+      "theta_us_per_layer": {
+        "1": 12000,
+        "2": 6800,
+        "4": 3800,
+        "8": 2600
+      },
+      "delta_us": {
+        "1": 0,
+        "2": 0,
+        "4": 0,
+        "8": 0
+      },
+      "delta_F_us": {
+        "1": 0,
+        "2": 0,
+        "4": 0,
+        "8": 0
+      },
+      "delta_L_us": {
+        "1": 18000.0,
+        "2": 10200.0,
+        "4": 5700.0,
+        "8": 3900.0
+      }
+    },
+    "bwd": {
+      "theta_us_per_layer": {
+        "1": 24000,
+        "2": 13600,
+        "4": 7600,
+        "8": 5200
+      },
+      "delta_us": {
+        "1": 0,
+        "2": 0,
+        "4": 0,
+        "8": 0
+      },
+      "delta_F_us": {
+        "1": 0,
+        "2": 0,
+        "4": 0,
+        "8": 0
+      },
+      "delta_L_us": {
+        "1": 36000.0,
+        "2": 20400.0,
+        "4": 11400.0,
+        "8": 7800.0
+      }
+    }
+  },
+  "comm": {
+    "link_intra_us": 12.0,
+    "link_inter_us": 48.0,
+    "p2p_intra_bytes_per_s": 35000000000.0,
+    "p2p_inter_bytes_per_s": 9000000000.0,
+    "p2p_idle_bytes_per_s": 40000000000.0
+  },
+  "memory": {
+    "resident_fraction": 0.3
+  },
+  "pipeline": {},
+  "recovery": {
+    "w_const_s": 2.0,
+    "recovery_step_s": 5.963480358,
+    "group_create_s_by_size": {
+      "1": 0.012,
+      "2": 0.02,
+      "4": 0.035,
+      "8": 0.06,
+      "16": 0.1,
+      "32": 0.19
+    }
+  }
+}

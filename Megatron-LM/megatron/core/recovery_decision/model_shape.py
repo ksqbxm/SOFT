@@ -10,6 +10,8 @@ embeddability.
 
 from dataclasses import dataclass
 
+from megatron.core.nonuniform_parallel_layout import rank_ownership_index
+
 # bf16 params (2) + fp32 main-grad (4) + fp32 master (4) + Adam m (4) + v (4)
 DEFAULT_BYTES_FACTOR = 18.0
 
@@ -23,17 +25,24 @@ class ModelShape:
     output_params: float
     final_norm_params: float
     bytes_factor: float = DEFAULT_BYTES_FACTOR
+    hidden_size: int = 0
+    padded_vocab_size: int = 0
+    num_attention_heads: int = 0
+    recompute_full: bool = False
+    sequence_parallel: bool = False
+    flash_attention: bool = False
 
 
 def qwen3_8b_shape(*, hidden_size=4096, num_attention_heads=32, num_query_groups=8,
-                   ffn_hidden_size=12288, vocab_size=151936) -> ModelShape:
+                   ffn_hidden_size=12288, vocab_size=152064, kv_channels=None,
+                   recompute_full=False, sequence_parallel=False, flash_attention=False) -> ModelShape:
     """Untied Qwen3-8B parameter counts (36 layers; design doc §0-3 anchor)."""
-    head_dim = hidden_size // num_attention_heads
+    head_dim = kv_channels or hidden_size // num_attention_heads
     kv = num_query_groups * head_dim
     attention = (
-        hidden_size * hidden_size  # Wq
+        hidden_size * num_attention_heads * head_dim  # Wq
         + 2 * hidden_size * kv     # Wk, Wv
-        + hidden_size * hidden_size  # Wo
+        + hidden_size * num_attention_heads * head_dim  # Wo
     )
     mlp = 3 * hidden_size * ffn_hidden_size  # gate, up, down (swiglu)
     per_layer = attention + mlp + 2 * hidden_size  # input + post-attn norms
@@ -42,6 +51,12 @@ def qwen3_8b_shape(*, hidden_size=4096, num_attention_heads=32, num_query_groups
         embedding_params=float(vocab_size * hidden_size),
         output_params=float(vocab_size * hidden_size),
         final_norm_params=float(hidden_size),
+        hidden_size=hidden_size,
+        padded_vocab_size=vocab_size,
+        num_attention_heads=num_attention_heads,
+        recompute_full=recompute_full,
+        sequence_parallel=sequence_parallel,
+        flash_attention=flash_attention,
     )
 
 
@@ -67,29 +82,81 @@ def stage_memory_bytes(
     first: bool,
     last: bool,
     model: ModelShape,
+    seq_length: int = 2048,
+    micro_batch_size: int = 1,
+    inflight_microbatches: int = 1,
+    resident_bytes: float = 0.0,
 ) -> float:
-    """Planning estimate of per-rank memory for one stage at TP width ``tp``."""
-    return (
-        stage_param_count(num_layers, first=first, last=last, model=model)
-        / tp
-        * model.bytes_factor
-    )
+    """Planning estimate per rank, in bytes, for dense GPT training.
 
-
-def replica_stage_memory_estimator(model: ModelShape, num_layers: int):
-    """``stage_memory_bytes`` for the constraint checker: ``ReplicaStage`` -> per-rank bytes.
-
-    The stage's roles follow from its position: local stage 0 holds the
-    embedding, and the stage ending at ``num_layers`` holds the output head.
+    The transformer activation prior separates replicated and TP-sharded
+    tensors and the materialized attention matrix. With per-layer full
+    recompute, count checkpoint inputs plus one layer of transient workspace.
+    The last stage additionally holds fp32 vocabulary-parallel logits.
     """
+    params = stage_param_count(num_layers, first=first, last=last, model=model)
+    tokens = seq_length * micro_batch_size
+    replicated = 1 if not model.sequence_parallel else tp
+    layer_activations = tokens * model.hidden_size * (10 / replicated + 24 / tp)
+    if not model.flash_attention:
+        layer_activations += 5 * tokens * seq_length * model.num_attention_heads / tp
+    if model.recompute_full:
+        checkpoints = 2 * tokens * model.hidden_size * num_layers * inflight_microbatches / replicated
+        activations = checkpoints + layer_activations
+    else:
+        activations = layer_activations * num_layers * inflight_microbatches
+    logits = 4 * tokens * model.padded_vocab_size / tp if last else 0
+    return params * model.bytes_factor / tp + activations + logits + resident_bytes
 
-    def estimate(stage) -> float:
+
+class ReplicaStageMemoryEstimator:
+    """Estimate peak for the busiest rank of a stage, including old-layout residency."""
+
+    def __init__(
+        self, model, num_layers, *, seq_length=2048, micro_batch_size=1,
+        source=None, resident_fraction=0.0,
+    ):
+        self.model = model
+        self.num_layers = num_layers
+        self.seq_length = seq_length
+        self.micro_batch_size = micro_batch_size
+        self.old_bytes = {}
+        self.old_ownership = {}
+        if not 0 <= resident_fraction <= 1:
+            raise ValueError("resident_fraction must be in [0, 1]")
+        if source is not None and resident_fraction:
+            self.old_ownership = rank_ownership_index(source)
+            for replica in source.replicas:
+                for stage in replica.stages:
+                    params = stage_param_count(
+                        stage.num_layers, first=stage.local_stage_id == 0,
+                        last=stage.layer_end == num_layers, model=model,
+                    )
+                    old = params * model.bytes_factor * resident_fraction / stage.tp_size
+                    self.old_bytes.update(dict.fromkeys(stage.tp_ranks, old))
+
+    def __call__(self, stage):
+        return self.for_replica_stage(stage, None)
+
+    def for_replica_stage(self, stage, replica):
+        inflight = 1 if replica is None else min(
+            replica.num_microbatches, len(replica.stages) - stage.local_stage_id
+        )
+        resident = 0.0
+        if self.old_bytes and replica is not None:
+            rebuilt = any(
+                self.old_ownership.get(rank) != (s.layer_start, s.layer_end, s.tp_size, i)
+                for s in replica.stages for i, rank in enumerate(s.tp_ranks)
+            )
+            if rebuilt:
+                resident = max(self.old_bytes.get(rank, 0.0) for rank in stage.tp_ranks)
         return stage_memory_bytes(
-            stage.num_layers,
-            stage.tp_size,
-            first=stage.local_stage_id == 0,
-            last=stage.layer_end == num_layers,
-            model=model,
+            stage.num_layers, stage.tp_size, first=stage.local_stage_id == 0,
+            last=stage.layer_end == self.num_layers, model=self.model,
+            seq_length=self.seq_length, micro_batch_size=self.micro_batch_size,
+            inflight_microbatches=inflight, resident_bytes=resident,
         )
 
-    return estimate
+
+# Preserve the factory name used by existing planner and diagnostic callers.
+replica_stage_memory_estimator = ReplicaStageMemoryEstimator

@@ -153,3 +153,38 @@ def test_eval_startup_requires_matching_library_and_mtti(tmp_path):
     path.write_text(json.dumps(dict(data, hw_digest="different")))
     with pytest.raises(ValueError, match="fingerprint"):
         validate_recovery_startup(args)
+
+
+def test_planner_applies_tp_link_recovery_and_hazard_inputs():
+    args = _args(kv_channels=128, recovery_mtti_seconds=7200)
+    stack = _cold_start_stack(args, survivors=31)
+    shape = stack.workload.model_shape
+    h = args.hidden_size
+    expected = 2 * h * (args.num_attention_heads + args.num_query_groups) * 128
+    assert shape.decoder_params_per_layer == expected + 3 * h * args.ffn_hidden_size + 2 * h
+    assert stack.hazard.rate == pytest.approx(1 / 7200)
+    lib = {"compute": {"fwd": {"delta_L_us": {"2": 11.5}}},
+           "comm": {"link_intra_us": 2, "link_inter_us": 7, "p2p_idle_bytes_per_s": 30e9,
+                    "p2p_intra_bytes_per_s": 20e9, "p2p_inter_bytes_per_s": 5e9},
+           "recovery": {"group_create_s_by_size": {"8": 0.2}, "recovery_step_s": 6}}
+    fitted, _ = _apply_calibration_overrides(stack, lib)
+    assert fitted.qmodel.tau_fwd.delta_L_us[2] == 11.5
+    assert fitted.qmodel.tau_fwd.delta_L_us[1] == stack.qmodel.tau_fwd.delta_L_us[1]
+    assert (fitted.qmodel.link_latency_us, fitted.qmodel.inter_node_link_latency_us) == (2, 7)
+    assert fitted.rmodel.group_create_s_by_size == {8: 0.2}
+    assert fitted.rmodel.recovery_step_s == 6
+    assert fitted.rmodel.transfer_track.inter_node_bytes_per_s == 5e9
+    with pytest.raises(ValueError, match="mtti"):
+        _cold_start_stack(_args(recovery_calibration_mode="require"), survivors=31)
+
+
+def test_size_specific_recovery_costs_do_not_leak_between_scales():
+    stack = _cold_start_stack(_args(), survivors=31)
+    library = {"recovery": {"w_const_s": 1.3, "world_size": 16, "world_connect_s_by_size": {"31": 2.5},
+                            "recovery_step_s": 5.9, "recovery_step_world_size": 32}}
+    fitted, sources = _apply_calibration_overrides(stack, library, world_size=32, survivor_count=31)
+    assert (fitted.rmodel.w_const_s, fitted.rmodel.recovery_step_s) == (2.5, 5.9)
+    assert sources["world"] == sources["recovery_step"] == "library"
+    fitted, sources = _apply_calibration_overrides(stack, library, world_size=64, survivor_count=63)
+    assert (fitted.rmodel.w_const_s, fitted.rmodel.recovery_step_s) == (0.0, None)
+    assert sources["world"] == sources["recovery_step"] == "cold-start"

@@ -29,7 +29,7 @@ python -m torch.distributed.run --standalone --nproc-per-node 8 -m pytest -q tes
 
 ## 生成、诊断与正式评测
 
-`D` 是 256 卡参考间隔，实际启动参数 `--recovery-mtti-seconds` 等于 `D × 256/N`。D=1800 时，32 卡为 14400 s，64 卡为 7200 s。模型词表使用运行时 padding 后的维度（8b 为 152064），序列长度为 2048。每个 worker 在 tokenizer 初始化后按实际模型与硬件指纹读取 `experiments/e2e_eval/calibration/`。正式模式需要匹配的库；第 2 批开始把该间隔用于 planner 的目标函数。本批尚无正式校准库。
+`D` 是 256 卡参考间隔，实际启动参数 `--recovery-mtti-seconds` 等于 `D × 256/N`。D=1800 时，32 卡为 14400 s，64 卡为 7200 s。模型词表使用运行时 padding 后的维度（8b 为 152064），序列长度为 2048。每个 worker 在 tokenizer 初始化后按实际模型与硬件指纹读取 `experiments/e2e_eval/calibration/`。正式模式需要匹配的库；planner 的目标函数使用该间隔。本地验收使用 T1–T5 夹具，正式运行须另行建库。
 
 ```bash
 cli=experiments/e2e_eval/eval.py
@@ -107,6 +107,39 @@ python "$cli" report --manifest "$RUNS/v2-32g/manifest.json" --manifest "$RUNS/v
 同一幸存 rank 0 的故障到下一次提交包含一次恢复步。未标记时间为 wall 扣除五个互斥实测阶段后的余量。两例阶段和与原始时间戳之差均小于 1 ns。净开销保留两位小数后分别为 31.05 s 和 37.38 s。
 
 相较旧配置，恢复步从 16.107 / 22.205 s 降至 5.963 / 5.847 s，分别缩短 10.143 / 16.357 s。第 4 步提交间隔也从 151.406 / 157.493 s 降到 3.756 / 3.949 s。这与关闭编译可减少首次执行开销的解释一致。启动配置还改变了 wave 大小和同步策略，且缺少仅切换编译开关的配对运行及分项编译计时，无法从这两组日志确定旧恢复步中有多少秒用于编译。
+
+## 第 2 批 · Planner、MTTI 与校准
+
+8b 的网格采样、独立 holdout、链路及建组探针、建库和校准命中检查见 [8b 校准操作说明](soft_eval_v2_calibration.md)。新硬件指纹包含编译开关。模型按各段 TP 读取首末段代价，区分节点内外链路，显存预测包含 1F1B 在途激活与 fp32 logits。没有驻留实测时，旧状态驻留比例以零作为先验。恢复传输按 BF16 参数、FP32 主副本和两个 FP32 动量共 14 B/参数计。world 建连按故障后存活数查表，恢复步按故障前活跃数查表。这两项查不到对应规模时使用先验。建组代价按实际成员数匹配探针，未采样的组取下一档，超过最大采样规模取最后一档；这部分仍需集群验准。
+
+幸存 world 的 rank 0 运行有时限的搜索，广播选定布局和分配，其他 worker 校验布局摘要。候选须满足 node0 活卡保留、节点内 TP、故障及闲置 rank 均不作迁移源。线上单卡故障搜索默认 100 ms，多卡故障 450 ms，首次可行解优先，检查点之间的一次候选评估可跨过时限。日志中的 `recovery_candidate` 逐行记录 Q、净开销 R、J、Δ、校准来源、完整布局、microbatch、预测 step 和峰值。`recovery_search` 汇总计数、截断、剩余类别与选中布局。当前执行器在选出闲置卡时另建一次目标 world；单次建 world 和复用优化属于第 3 批。
+
+### CPU 夹具复现
+
+以下结果来自 T1–T5 启发的合成代价。8b、32 卡、故障 rank 13，源 Δ=1800 s，以下三项来自同一次搜索。microbatch 依目标副本顺序排列。峰值按十进制 GB 表示。
+
+| 候选 | Q（samples/s） | R（s） | J（samples） | microbatch | 预测 step（s） | 预测峰值（GB） |
+|---|---:|---:|---:|---|---:|---:|
+| 缩 TP 并闲置余卡 | 13.0508 | 8.5789 | 23379.72 | 13 / 19 | 2.4520 | 27.011 |
+| 重排副本 | 13.8303 | 9.0549 | 24769.54 | 15 / 17 | 2.3138 | 30.031 |
+| 按代价重切（选中） | 14.3894 | 9.3956 | 25766.02 | 15 / 17 | 2.2239 | 38.538 |
+
+全部 13 个可行候选可按下列命令重建。夹具的解析翻转阈值约为 Δ=8.20442 s；在其两侧各偏移 1% 时选中不同候选。回放只在输入日志实际记录的可行集合上重排。正式运行时须记录实际 Δ，若选中布局变化则独立实跑。
+
+```bash
+export PYTHONPATH="$PWD:$PWD/Megatron-LM${PYTHONPATH:+:$PYTHONPATH}"
+python tests/unit_tests/recovery_decision/test_calibrated_costs.py > "$RUNS/fixture-rank13.jsonl"
+python scripts/sweep_recovery_mtti.py --candidate-log "$RUNS/fixture-rank13.jsonl" --world-size 32
+python -m pytest -q -s tests/unit_tests/recovery_decision/test_search_budget.py
+```
+
+### 第 2 批本地核验
+
+256 卡 CPU 测量使用正式拓扑、每层八种 Qwen 张量的元数据和测试代价。在预先合并好参数 schema 的 `decide_recovery` 入口，8b 单故障用时 0.119 s，评估 11 项后达到预算；14b 同节点双故障用时 0.206 s，评估 14 项并完成。计时包含候选生成、打分、选择和日志序列化。设备上的建连、跨 rank schema 交换和广播需要集群计时。并发测试中曾观察到一次 0.365 s 的单故障超时。重复执行时定位到首个候选的全代垃圾回收，并发现相同副本重复模拟。在线评分现在复用相同的模拟结果，并在评分期间暂缓自动垃圾回收，退出时恢复调用前状态。改后 8b 的 45 次串行决策为 101–129 ms，两进程交叠的 48 次为 102–165 ms；这些是本机 CPU 观察值。
+
+32 卡夹具分别按 D=600、1800、7200 重新运行搜索，均选中表中的代价重切。
+
+同一工作树的 e2e、recovery_decision、recovery_semantics 回归为 410 项通过、4 项失败。四项均为第 1 批已有的 wave 注入异常断言（submit、complete、set、wait）。最终 planner 与两个运行时适配测试文件合计 181 项通过。nonuniform 的 10 个 CPU 文件首轮为 227 项通过、31 项失败、1 项跳过；修正非首段层号和迁移源兼容性后按同一用例 ID 合并复测，最终为 230 项通过、28 项失败、1 项跳过。剩余失败均在第 1 批的失败名单内。与第 1 批相比，两项 planner 入口测试用固定 HBM 容量运行后在 CPU 上通过。校准精度和集群吞吐仍由实测验收。
 
 ## 后续正式验收
 

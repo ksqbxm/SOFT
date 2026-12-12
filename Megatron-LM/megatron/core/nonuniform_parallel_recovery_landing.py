@@ -29,7 +29,11 @@ from megatron.core.nonuniform_parallel_migration import (
     build_ownership_index,
     layout_digest,
 )
-from megatron.core.nonuniform_parallel_recovery_policy import RecoveryAction, RecoveryDecision
+from megatron.core.nonuniform_parallel_recovery_policy import (
+    RecoveryAction,
+    RecoveryDecision,
+    unavailable_source_ranks,
+)
 from megatron.core.nonuniform_parallel_recovery_transfer import (
     RecoveryContext,
     RecoveryReport,
@@ -186,7 +190,7 @@ def prepare_recovery_transfer(
         old_layout=decision.source_layout,
         new_layout=decision.target_layout,
         plan=reconfiguration_plan.migration_plan,
-        failed_ranks=decision.failed_ranks,
+        failed_ranks=unavailable_source_ranks(decision),
         epoch=epoch,
         step=step,
         recovery_group=recovery_group,

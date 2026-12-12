@@ -10,9 +10,7 @@ layouts against every constraint the search must respect:
 3. exact global-batch accounting: ``micro_batch_size * sum(b_i) == GBS`` with
    every ``b_i >= 1`` (fact C: the sampler alignment guarantees no integer
    holes once the sum is exact);
-4. **all surviving ranks placed** — the migration planner only requires the
-   target's rank set to be a subset of survivors, but at runtime every world
-   member needs a stage identity, so spectator survivors are illegal here;
+4. node-local TP and a live node-zero control plane; idle ranks cannot donate;
 5. no foreign ranks, no failed ranks placed;
 6. the coverage gate ``migration_is_feasible(source, failed)`` — exactly
    ``build_migration_plan``'s coverage condition, i.e. COVERAGE_GAP faults are
@@ -32,6 +30,7 @@ from typing import Callable
 from megatron.core.nonuniform_parallel_layout import (
     NonuniformParallelLayout,
     ReplicaStage,
+    cross_node_tp_group_count,
     migration_is_feasible,
 )
 
@@ -43,6 +42,7 @@ ALL_RANKS_PLACED = "ALL_RANKS_PLACED"
 TARGET_NOT_SUBSET = "TARGET_NOT_SUBSET"
 FAILED_RANK_PLACED = "FAILED_RANK_PLACED"
 COVERAGE_GAP = "COVERAGE_GAP"
+CROSS_NODE_TP = "CROSS_NODE_TP"
 HBM_EXCEEDED = "HBM_EXCEEDED"
 
 
@@ -93,12 +93,17 @@ class RecoveryConstraintChecker:
         global_batch_size: int,
         micro_batch_size: int,
         hbm_bytes_per_gpu: float | None = None,
+        ranks_per_node: int = 8,
         stage_memory_bytes: Callable[[ReplicaStage], float] | None = None,
     ) -> None:
         if global_batch_size <= 0:
             raise ValueError(f"global_batch_size must be positive, got {global_batch_size}")
         if micro_batch_size <= 0:
             raise ValueError(f"micro_batch_size must be positive, got {micro_batch_size}")
+        if ranks_per_node < 1:
+            raise ValueError("ranks_per_node must be positive")
+        self.ranks_per_node = ranks_per_node
+        self._coverage = {}
         self.source = source
         self.failed_ranks = frozenset(failed_ranks)
         self.model_dims = model_dims
@@ -111,10 +116,24 @@ class RecoveryConstraintChecker:
     def survivors(self) -> frozenset[int]:
         return frozenset(self.source.active_ranks) - self.failed_ranks
 
+    def _covered(self, unavailable):
+        if unavailable not in self._coverage:
+            intact = any(unavailable.isdisjoint(replica.ranks) for replica in self.source.replicas)
+            self._coverage[unavailable] = intact or migration_is_feasible(self.source, unavailable)
+        return self._coverage[unavailable]
+
+    def estimate_bytes(self, stage, replica):
+        estimate = self.stage_memory_bytes
+        if estimate is None:
+            return None
+        if hasattr(estimate, "for_replica_stage"):
+            return estimate.for_replica_stage(stage, replica)
+        return estimate(stage)
+
     def context_report(self) -> ConstraintReport:
         """Fault-level gate: can this fault be recovered at all?"""
         violations: list[Violation] = []
-        if not migration_is_feasible(self.source, self.failed_ranks):
+        if not self._covered(self.failed_ranks):
             violations.append(
                 Violation(
                     COVERAGE_GAP,
@@ -125,7 +144,7 @@ class RecoveryConstraintChecker:
             )
         return ConstraintReport(tuple(violations))
 
-    def check(self, target: NonuniformParallelLayout) -> ConstraintReport:
+    def check(self, target: NonuniformParallelLayout, *, before_allocation=False) -> ConstraintReport:
         """Full validation of one candidate target (context included)."""
         violations: list[Violation] = list(self.context_report().violations)
 
@@ -161,7 +180,7 @@ class RecoveryConstraintChecker:
         placed_bytes = (
             self.micro_batch_size * target.total_num_microbatches
         )
-        if placed_bytes != self.global_batch_size:
+        if not before_allocation and placed_bytes != self.global_batch_size:
             violations.append(
                 Violation(
                     MICROBATCH_SUM,
@@ -189,20 +208,18 @@ class RecoveryConstraintChecker:
                     f"target places failed ranks {resurrected}",
                 )
             )
-        unplaced = sorted(self.survivors - placed)
-        if unplaced:
-            violations.append(
-                Violation(
-                    ALL_RANKS_PLACED,
-                    f"surviving ranks {unplaced} are placed nowhere; every world "
-                    "member needs a stage identity at runtime",
-                )
-            )
+        idle = self.survivors - placed
+        if any(rank < self.ranks_per_node for rank in idle):
+            violations.append(Violation(ALL_RANKS_PLACED, "cannot idle survivors on TCPStore node 0"))
+        elif idle and not self._covered(self.failed_ranks | idle):
+            violations.append(Violation(COVERAGE_GAP, "fault and idle ranks leave state uncovered"))
+        if not foreign and cross_node_tp_group_count(target, self.ranks_per_node):
+            violations.append(Violation(CROSS_NODE_TP, "a target TP group spans multiple nodes"))
 
-        if self.stage_memory_bytes is not None and self.hbm_bytes_per_gpu is not None:
+        if not before_allocation and self.stage_memory_bytes is not None and self.hbm_bytes_per_gpu is not None:
             for replica in target.replicas:
                 for stage in replica.stages:
-                    estimate = self.stage_memory_bytes(stage)
+                    estimate = self.estimate_bytes(stage, replica)
                     if estimate > self.hbm_bytes_per_gpu:
                         violations.append(
                             Violation(

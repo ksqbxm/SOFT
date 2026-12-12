@@ -1,31 +1,12 @@
-"""Recovery-engine adapter: the executor's ``decide_recovery`` seam over the
-rebuilt decision layer (``megatron.core.recovery_decision``).
+"""Translate a recovery fault into a bounded planner decision.
 
-The original engine module (stub / exact-planner selection) was removed
-together with the old decision package; the executor wiring keeps consuming
-this single function, so the module is reborn as a thin adapter:
-
-- coverage gate first (COVERAGE_GAP faults are unrecoverable by definition);
-- derive the param schema from the live model via the landing capture path;
-- build the Q/R model stack COLD-START (no-floor physical track at the
-  measured-best peak times the anchor efficiency constant, design doc §3-3)
-  until the calibration library lands real numbers;
-- run ``recovery_decision.compiler.decide`` over the surgical-template plus
-  E1-grid universe within the anytime budget (fast first solution, improved
-  while the budget lasts);
-- translate to the policy contract the executor consumes.
-
-Distributed agreement (planner engine): every survivor calls
-``decide_recovery`` independently, so the executor rebuilds the survivor
-world FIRST and the adapter (a) merges the per-rank param schemas on that
-world (:func:`_param_schema_from_model`) and (b) exposes
-:func:`verify_recovery_decision_agreement` for the caller to refuse a
-divergent decision loudly. Outside those two collectives this module is
-pure CPU decision making; process groups are never created or destroyed here.
+Survivors merge their live parameter schemas on the replacement world.
+Its rank zero prices the candidates and broadcasts the selected policy.
 """
 
+import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import torch.distributed as dist
@@ -42,14 +23,11 @@ ANCHOR_TFLOPS = 149.7  # vanilla-path anchor efficiency reference
 DEFAULT_MTTI_SECONDS = 3600.0
 # Optimistic per-GPU p2p capacity for the L1 transfer cut; refined by E5.
 DEFAULT_P2P_SPEC_BYTES_PER_S = 25.6e9
-# No wall-clock cutoff: every survivor runs the search independently, so the
-# incumbent must not depend on timing. The deterministic evaluation cap below
-# is the only truncation; verify_recovery_decision_agreement catches any
-# residual divergence.
-DEFAULT_BUDGET_MS = float("inf")
+# Budget for the coordinator's online search, in milliseconds.
+DEFAULT_BUDGET_MS = 100.0
+MULTI_FAULT_BUDGET_MS = 450.0
 DEFAULT_MAX_EVALUATIONS = 256
-# Share of per-card HBM a recovered stage's parameter state may use; the rest
-# is headroom for activations.
+# Budget includes modeled activations and leaves room for allocator/runtime overhead.
 RECOVERY_HBM_FRACTION = 0.7
 
 # Engine selection constants consumed by the feature's argument validation
@@ -117,6 +95,7 @@ def _model_fingerprint(args) -> str:
         str(getattr(args, "ffn_hidden_size", 0) or 0),
         str(getattr(args, "num_attention_heads", 0) or 0),
         str(getattr(args, "num_query_groups", 0) or 0),
+        str(getattr(args, "kv_channels", None) or args.hidden_size // args.num_attention_heads),
         str(
             getattr(args, "padded_vocab_size", None)
             or getattr(args, "vocab_size", 0)
@@ -186,41 +165,27 @@ def _merge_tau(tau, fit):
     """
     if not fit:
         return tau
-    from megatron.core.recovery_decision.qmodel import StageTau
-
-    theta = dict(tau.theta_us_per_layer)
-    delta = dict(tau.delta_us)
-    for key, table in (("theta_us_per_layer", theta), ("delta_us", delta)):
-        for tp_str, value in (fit.get(key) or {}).items():
-            tp = int(tp_str)
-            if tp in table and value is not None:
-                table[tp] = float(value)
-    return StageTau(
-        theta_us_per_layer=theta,
-        delta_us=delta,
-        delta_F_us=(
-            float(fit["delta_F_us"])
-            if fit.get("delta_F_us") is not None
-            else tau.delta_F_us
-        ),
-        delta_L_us=(
-            float(fit["delta_L_us"])
-            if fit.get("delta_L_us") is not None
-            else tau.delta_L_us
-        ),
-    )
+    widths = tau.theta_us_per_layer
+    overrides = {}
+    for name in ("theta_us_per_layer", "delta_us", "delta_F_us", "delta_L_us"):
+        measured = fit.get(name)
+        if measured is None:
+            continue
+        if isinstance(measured, dict):
+            prior = getattr(tau, name)
+            values = dict(prior) if isinstance(prior, dict) else dict.fromkeys(widths, prior)
+            values.update({int(k): float(v) for k, v in measured.items()
+                           if int(k) in widths and v is not None})
+            overrides[name] = values
+        elif name in ("delta_F_us", "delta_L_us"):
+            overrides[name] = float(measured)  # older scalar role fits
+    return replace(tau, **overrides)
 
 
-def _apply_calibration_overrides(stack, lib_data):
-    """Library values over the cold-start stack; absent fields keep priors.
-
-    Pure function of (stack, raw section dicts) -> (stack, provenance):
-    CPU-testable without distributed state, and every survivor applies the
-    identical overrides from the identical file, so the agreement contract
-    (verify_recovery_decision_agreement) still backstops divergence.
-    """
+def _apply_calibration_overrides(stack, lib_data, *, world_size=None, survivor_count=None):
+    """Apply measured coefficients and retain priors at unmeasured widths."""
     from megatron.core.recovery_decision.qmodel import QModel
-    from megatron.core.recovery_decision.rmodel import BwTrack, RModel
+    from megatron.core.recovery_decision.rmodel import BwTrack
 
     provenance = {
         "compute": "cold-start",
@@ -249,48 +214,54 @@ def _apply_calibration_overrides(stack, lib_data):
     if pipeline.get("delta_t_s") is not None:
         delta_t_s = float(pipeline["delta_t_s"])
         provenance["pipeline"] = "library"
+    comm = lib_data.get("comm") or {}
     qmodel = QModel(
-        core=qm.core,
-        tau_fwd=tau_fwd,
-        tau_bwd=tau_bwd,
-        workload=qm.workload,
-        gbs=qm.gbs,
-        link_latency_us=qm.link_latency_us,
-        delta_t_s=delta_t_s,
-        rho_sync=rho_sync,
-        c_sync_s=qm.c_sync_s,
-        t_residual_s=t_residual_s,
+        core=qm.core, workload=qm.workload, gbs=qm.gbs, node_size=qm.node_size,
+        c_sync_s=qm.c_sync_s, tau_fwd=tau_fwd, tau_bwd=tau_bwd,
+        link_latency_us=float(comm.get("link_intra_us", qm.link_latency_us)),
+        inter_node_link_latency_us=comm.get("link_inter_us", qm.inter_node_link_latency_us),
+        delta_t_s=delta_t_s, rho_sync=rho_sync, t_residual_s=t_residual_s,
     )
+    bw_lb = stack.bw_lb
+    transfer_track = None
+    if comm.get("p2p_idle_bytes_per_s"):
+        bw_lb = replace(bw_lb, per_gpu_bytes_per_s=float(comm["p2p_idle_bytes_per_s"]), name="idle")
+    if comm.get("p2p_intra_bytes_per_s") and comm.get("p2p_inter_bytes_per_s"):
+        transfer_track = BwTrack(
+            per_gpu_bytes_per_s=float(comm["p2p_intra_bytes_per_s"]),
+            inter_node_bytes_per_s=float(comm["p2p_inter_bytes_per_s"]),
+            node_size=qm.node_size, name="measured",
+        )
+    if bw_lb is not stack.bw_lb or transfer_track or "link_intra_us" in comm or "link_inter_us" in comm:
+        provenance["comm"] = "library"
 
     rm = stack.rmodel
     recovery = lib_data.get("recovery") or {}
-    w_const_s = rm.w_const_s
-    z_i_s = rm.z_i_s
-    rho_overlap = rm.rho_overlap
-    if recovery.get("w_const_s") is not None:
-        w_const_s = float(recovery["w_const_s"])
-        provenance["recovery"] = "library"
-    if recovery.get("z_i_s") is not None:
-        z_i_s = float(recovery["z_i_s"])
-        provenance["recovery"] = "library"
+    updates = {k: float(recovery[k]) for k in ("w_const_s", "z_i_s", "recovery_step_s")
+               if recovery.get(k) is not None}
+    for field, table, size_key, requested in (
+        ("w_const_s", "world_connect_s_by_size", "world_size", survivor_count),
+        ("recovery_step_s", "recovery_step_s_by_size", "recovery_step_world_size", world_size),
+    ):
+        if requested is None:
+            continue
+        if str(requested) in recovery.get(table, {}):
+            updates[field] = float(recovery[table][str(requested)])
+        elif recovery.get(table) or recovery.get(size_key) not in (None, requested):
+            updates.pop(field, None)
     if recovery.get("rho_overlap") is not None:
-        rho_overlap = min(1.0, max(0.0, float(recovery["rho_overlap"])))
+        updates["rho_overlap"] = min(1.0, max(0.0, float(recovery["rho_overlap"])))
+    if recovery.get("group_create_s_by_size"):
+        updates["group_create_s_by_size"] = {
+            int(size): float(seconds) for size, seconds in recovery["group_create_s_by_size"].items()
+        }
+    if updates:
         provenance["recovery"] = "library"
-    rmodel = RModel(w_const_s=w_const_s, rho_overlap=rho_overlap, z_i_s=z_i_s)
-
-    comm = lib_data.get("comm") or {}
-    bw_lb = stack.bw_lb
-    # The measured idle curve replaces the spec constant on the optimistic
-    # track (idle capacity >= contended capacity, so the bound stays
-    # admissible); the contended curve and the >30% decay verdict stay
-    # advisory in v1 (design §4-3 track switch is a human-reviewed change).
-    if comm.get("p2p_idle_bytes_per_s"):
-        bw_lb = BwTrack(
-            per_gpu_bytes_per_s=float(comm["p2p_idle_bytes_per_s"]),
-            name="idle",
-        )
-        provenance["comm"] = "library"
-
+    if survivor_count is not None:
+        provenance["world"] = "library" if "w_const_s" in updates else "cold-start"
+    if world_size is not None:
+        provenance["recovery_step"] = "library" if "recovery_step_s" in updates else "cold-start"
+    rmodel = replace(rm, **updates, transfer_track=transfer_track)
     calibrated = _ColdStartStack(
         qmodel=qmodel,
         rmodel=rmodel,
@@ -317,24 +288,29 @@ class _ColdStartStack:
 
 
 def _gpt_model_shape(args):
-    from megatron.core.recovery_decision.model_shape import ModelShape
+    from megatron.core.recovery_decision.model_shape import qwen3_8b_shape
 
-    hidden = args.hidden_size
-    heads = args.num_attention_heads
-    kv_groups = getattr(args, "num_query_groups", 0) or heads
-    ffn = args.ffn_hidden_size
-    vocab = getattr(args, "padded_vocab_size", None) or getattr(
-        args, "vocab_size", 0
+    return qwen3_8b_shape(
+        hidden_size=args.hidden_size, num_attention_heads=args.num_attention_heads,
+        num_query_groups=getattr(args, "num_query_groups", None) or args.num_attention_heads,
+        ffn_hidden_size=args.ffn_hidden_size,
+        vocab_size=getattr(args, "padded_vocab_size", None) or getattr(args, "vocab_size", 0),
+        kv_channels=getattr(args, "kv_channels", None),
+        recompute_full=getattr(args, "recompute_granularity", None) == "full",
+        sequence_parallel=bool(getattr(args, "sequence_parallel", False)),
+        flash_attention=bool(getattr(args, "use_flash_attn", False)),
     )
-    head_dim = hidden // heads
-    attention = 2 * hidden * hidden + 2 * hidden * (kv_groups * head_dim)
-    mlp = 3 * hidden * ffn
-    per_layer = attention + mlp + 2 * hidden
-    return ModelShape(
-        decoder_params_per_layer=float(per_layer),
-        embedding_params=float(vocab * hidden),
-        output_params=float(vocab * hidden),
-        final_norm_params=float(hidden),
+
+
+def _memory_estimator(args, layout, library):
+    from megatron.core.recovery_decision.model_shape import \
+        replica_stage_memory_estimator
+
+    return replica_stage_memory_estimator(
+        _gpt_model_shape(args), layout.num_layers,
+        seq_length=getattr(args, "decoder_seq_length", None) or args.seq_length,
+        micro_batch_size=args.micro_batch_size, source=layout,
+        resident_fraction=library.get("memory", {}).get("resident_fraction", 0.0),
     )
 
 
@@ -390,33 +366,36 @@ def _cold_start_stack(args, *, survivors: int) -> _ColdStartStack:
     tau_fwd = StageTau(
         theta_us_per_layer=theta,
         delta_us=delta,
-        delta_F_us=per_microbatch_flops(shape.embedding_params) / effective * 1e6,
-        delta_L_us=per_microbatch_flops(
-            shape.output_params + shape.final_norm_params
-        )
-        / effective
-        * 1e6,
+        delta_F_us={tp: per_microbatch_flops(shape.embedding_params) / (effective * tp) * 1e6 for tp in legal},
+        delta_L_us={tp: per_microbatch_flops(shape.output_params + shape.final_norm_params)
+                    / (effective * tp) * 1e6 for tp in legal},
     )
     tau_bwd = StageTau(
         theta_us_per_layer={tp: 2.0 * v for tp, v in theta.items()},
         delta_us=dict(delta),
-        delta_F_us=tau_fwd.delta_F_us,
-        delta_L_us=tau_fwd.delta_L_us,
+        delta_F_us={tp: 2.0 * v for tp, v in tau_fwd.delta_F_us.items()},
+        delta_L_us={tp: 2.0 * v for tp, v in tau_fwd.delta_L_us.items()},
     )
+    mtti = getattr(args, "recovery_mtti_seconds", None)
+    if mtti is None and getattr(args, "recovery_calibration_mode", None) != "require":
+        mtti = DEFAULT_MTTI_SECONDS
+    if mtti is None or not 0 < mtti < float("inf"):
+        raise ValueError("planner requires a finite positive --recovery-mtti-seconds")
+    node_size = int(os.environ.get("LOCAL_WORLD_SIZE", 8))
     qmodel = QModel(
         core=core,
         tau_fwd=tau_fwd,
         tau_bwd=tau_bwd,
         workload=workload,
         gbs=args.global_batch_size,
-        link_latency_us=0.0,
+        link_latency_us=0.0, node_size=node_size,
     )
     return _ColdStartStack(
         qmodel=qmodel,
         rmodel=RModel(w_const_s=0.0, rho_overlap=0.0, z_i_s=0.0),
-        hazard=ExponentialHazard(rate=1.0 / DEFAULT_MTTI_SECONDS),
+        hazard=ExponentialHazard(rate=1.0 / mtti),
         bw_lb=BwTrack(
-            per_gpu_bytes_per_s=DEFAULT_P2P_SPEC_BYTES_PER_S, name="spec"
+            per_gpu_bytes_per_s=DEFAULT_P2P_SPEC_BYTES_PER_S, name="spec", node_size=node_size
         ),
         model_dims=model_dims,
         workload=workload,
@@ -425,38 +404,34 @@ def _cold_start_stack(args, *, survivors: int) -> _ColdStartStack:
 
 
 def _param_schema_from_model(source_layout, rank, model):
+    from functools import partial
+
+    from megatron.core.nonuniform_parallel_layout import \
+        semantic_id_for_dense_gpt_parameter_name
     from megatron.core.nonuniform_parallel_recovery_landing import (
         _collect_local_parameter_records, _derive_param_schema,
         _gather_param_schema)
 
     chunks = model if isinstance(model, (list, tuple)) else [model]
+    coordinates = source_layout.stage_rank(rank)
+    stage = source_layout.get_replica(coordinates.replica_id).stages[coordinates.stage_id]
     records = _collect_local_parameter_records(
-        chunks, semantic_id_for_param_name=None
+        chunks, semantic_id_for_param_name=partial(
+            semantic_id_for_dense_gpt_parameter_name, decoder_layer_offset=stage.layer_start,
+        ),
     )
     local_schema = _derive_param_schema(source_layout, rank, records)
     if dist.is_initialized():
-        # Every survivor decides INDEPENDENTLY; a rank-local schema prices
-        # only this rank's semantics and the decisions would diverge. Merge
-        # the per-rank schemas on the (already rebuilt) survivor world so the
-        # search sees identical inputs everywhere. No distributed context
-        # (pure-CPU tests) keeps the rank-local schema.
+        # Merge semantics from every survivor before coordinator-only search.
         return _gather_param_schema(local_schema)
     return local_schema
 
 
 def verify_recovery_decision_agreement(decision, *, group=None) -> None:
-    """Fail loudly unless every survivor derived the identical target layout.
-
-    The planner's decision must be a distributed agreement: each survivor
-    runs the search locally, and any divergence (timing, inputs) that reached
-    the world rebuild would surface as a subgroup hang. This check turns that
-    into a startup-loud RuntimeError: hash the canonical target layout,
-    all-gather the digests, and refuse to continue on mismatch.
-    """
+    """Verify the decoded target layout before replacing any subgroups."""
     if not dist.is_initialized():
         return
     import hashlib
-    import json
 
     payload = json.dumps(decision.target_layout.to_dict(), sort_keys=True)
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -478,7 +453,7 @@ def decide_recovery(
     model=None,
     args=None,
     param_schema=None,
-    budget_ms: float = DEFAULT_BUDGET_MS,
+    budget_ms: float | None = None,
 ):
     """Executor seam: one fault -> policy-contract decision (pure CPU).
 
@@ -496,6 +471,8 @@ def decide_recovery(
 
         return stub_decide_recovery(source_layout, failed_ranks)
     failed = frozenset(failed_ranks)
+    if budget_ms is None:
+        budget_ms = DEFAULT_BUDGET_MS if len(failed) == 1 else MULTI_FAULT_BUDGET_MS
     if not migration_is_feasible(source_layout, failed):
         raise RuntimeError(
             "COVERAGE_GAP: failed ranks "
@@ -511,11 +488,27 @@ def decide_recovery(
             )
         param_schema = _param_schema_from_model(source_layout, args.rank, model)
 
+    distributed = dist.is_initialized()
+    if not distributed:
+        return _planner_decision(source_layout, failed, args, param_schema, budget_ms)
+
+    # All survivors take the same collective, including when the coordinator
+    # finds no feasible layout. Rank zero is relative to the rebuilt world.
+    message = [None]
+    if dist.get_rank() == 0:
+        try:
+            message[0] = _planner_decision(source_layout, failed, args, param_schema, budget_ms)
+        except Exception as exc:
+            message[0] = f"{type(exc).__name__}: {exc}"
+    dist.broadcast_object_list(message, src=0)
+    if isinstance(message[0], str):
+        raise RuntimeError(f"coordinator recovery search failed: {message[0]}")
+    return message[0]
+
+
+def _planner_decision(source_layout, failed, args, param_schema, budget_ms):
     from megatron.core.recovery_decision.compiler import decide
-    from megatron.core.recovery_decision.model_shape import \
-        replica_stage_memory_estimator
     from megatron.core.recovery_decision.search import SearchConfig
-    from megatron.core.recovery_decision.templates import surgical_candidates
 
     stack = _cold_start_stack(args, survivors=len(source_layout.active_ranks) - len(failed))
     lib_path = calibration_library_path_for_args(args)
@@ -527,22 +520,17 @@ def decide_recovery(
     except (OSError, ValueError):
         if getattr(args, "recovery_calibration_mode", None) == "require":
             raise
+        library_data = {}
         calibration_note = "calibration=miss"
     else:
-        stack, provenance = _apply_calibration_overrides(stack, library_data)
+        stack, provenance = _apply_calibration_overrides(
+            stack, library_data, world_size=len(source_layout.active_ranks),
+            survivor_count=len(source_layout.active_ranks) - len(failed),
+        )
         calibration_note = "calibration=" + ",".join(
             f"{section}:{source}"
             for section, source in sorted(provenance.items())
         )
-
-    # Universe: the surgical templates only. The E1 grid enumeration grows
-    # combinatorially with the survivor count (it never returns past ~16
-    # survivors), so it is not part of the online universe.
-    universe = [
-        spec for _kind, spec in surgical_candidates(
-            source_layout, failed, legal_tps=stack.legal_tps
-        )
-    ]
 
     decision = decide(
         source=source_layout,
@@ -557,35 +545,31 @@ def decide_recovery(
         bw_lb=stack.bw_lb,
         legal_tps=stack.legal_tps,
         hbm_bytes_per_gpu=_recovery_hbm_bytes_per_gpu(),
-        stage_memory_bytes=replica_stage_memory_estimator(
-            stack.workload.model_shape, source_layout.num_layers
-        ),
+        stage_memory_bytes=_memory_estimator(args, source_layout, library_data),
         config=SearchConfig(
-            budget_ms=budget_ms, max_evaluations=DEFAULT_MAX_EVALUATIONS
+            budget_ms=budget_ms, max_evaluations=DEFAULT_MAX_EVALUATIONS, calibration=calibration_note,
         ),
-        universe=universe,
+        ranks_per_node=stack.qmodel.node_size, materialize_plan=False,
     )
-    retired = tuple(
-        sorted(
-            replica.replica_id
-            for replica in source_layout.replicas
-            if not (set(replica.ranks) - failed)
-        )
-    )
-    # Logged only (no node rule yet): TP groups the decision spreads over
-    # nodes. Unknown when the launcher does not export LOCAL_WORLD_SIZE.
-    ranks_per_node = os.environ.get("LOCAL_WORLD_SIZE")
-    cross_node = (
-        cross_node_tp_group_count(decision.new_layout, int(ranks_per_node))
-        if ranks_per_node
-        else "unknown"
-    )
+    for row in decision.outcome.candidates:
+        print(json.dumps(dict(row, event="recovery_candidate"), sort_keys=True), flush=True)
+    print(json.dumps(dict(
+        event="recovery_search", truncated=decision.outcome.truncated,
+        evaluated=decision.outcome.evaluated, counts_by_class=decision.outcome.counts_by_class,
+        remaining_classes=decision.outcome.remaining_classes,
+        elapsed_ms=decision.outcome.elapsed_ms, selected_layout=decision.new_layout.to_dict(),
+        selected_microbatches=decision.outcome.best.microbatches,
+    ), sort_keys=True), flush=True)
+    retired = tuple(sorted({r.replica_id for r in source_layout.replicas}
+                           - {r.replica_id for r in decision.new_layout.replicas}))
+    cross_node = cross_node_tp_group_count(decision.new_layout, stack.qmodel.node_size)
     return RecoveryDecision(
         action=RecoveryAction.RECONFIGURE,
         source_layout=source_layout,
         target_layout=decision.new_layout,
         failed_ranks=failed,
         retired_replica_ids=retired,
+        planner_microbatch_plans=decision.recovery_microbatch_plans,
         reason=(
             f"recovery_decision v1 [{decision.mode_label}] "
             f"evaluated={decision.outcome.evaluated} "
@@ -644,16 +628,20 @@ def install_recovery_engine(*, args, runtime):
         )
     faults = _scheduled_faults(args)
     validate_planner_coverage(args, faults)
-    from megatron.core.recovery_decision.model_shape import \
-        replica_stage_memory_estimator
+    from megatron.core.recovery_decision.model_shape import stage_param_count
 
+    layout = runtime.topology.layout
+    shape = _gpt_model_shape(args)
+    # The startup bound uses only state that is invariant under repartition.
+    # Layout-dependent activation and resident peaks are checked per candidate.
     validate_first_fault_fits_hbm(
-        runtime.topology.layout,
-        faults,
-        stage_memory_bytes=replica_stage_memory_estimator(
-            _gpt_model_shape(args), runtime.topology.layout.num_layers
-        ),
+        layout, faults,
+        stage_memory_bytes=lambda stage: stage_param_count(
+            stage.num_layers, first=stage.layer_start == 0, last=stage.layer_end == layout.num_layers,
+            model=shape,
+        ) * shape.bytes_factor / stage.tp_size,
         hbm_bytes_per_gpu=_recovery_hbm_bytes_per_gpu(),
+        ranks_per_node=int(os.environ.get("LOCAL_WORLD_SIZE", 8)),
     )
     # Structural chain walk (permissive by construction): every scheduled
     # kill set must live among the survivors of the previous fault. This is

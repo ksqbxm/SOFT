@@ -201,7 +201,11 @@ def _planner_args(config_path, layout, *, rank=0):
     )
 
 
-def test_adapter_planner_path_derives_schema_and_decides(tmp_path):
+def test_adapter_planner_path_derives_schema_and_decides(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine._recovery_hbm_bytes_per_gpu",
+        lambda: 48 * 2**30,
+    )
     layout = _six_rank_layout()
     path = _write_fault_table(
         tmp_path,
@@ -241,7 +245,11 @@ faults:
     ), decision.reason
 
 
-def test_adapter_planner_path_refuses_modelless_schema_derivation(tmp_path):
+def test_adapter_planner_path_refuses_modelless_schema_derivation(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine._recovery_hbm_bytes_per_gpu",
+        lambda: 48 * 2**30,
+    )
     layout = _six_rank_layout()
     path = _write_fault_table(
         tmp_path,
@@ -283,15 +291,16 @@ class TestDecisionAgreement:
         # dist not initialized in CPU tests: returns immediately.
         import types
 
-        from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine \
-            import verify_recovery_decision_agreement
+        from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import \
+            verify_recovery_decision_agreement
         verify_recovery_decision_agreement(
             types.SimpleNamespace(target_layout=_six_rank_layout()))
 
     def test_divergent_decisions_fail_loudly(self, monkeypatch, tmp_path):
+        from megatron.core.nonuniform_parallel import NonuniformParallelLayout
+
         from hcu_megatron.features_manager.nonuniform import \
             nonuniform_recovery_engine as engine_mod
-        from megatron.core.nonuniform_parallel import NonuniformParallelLayout
 
         other = NonuniformParallelLayout.from_dict(
             {
@@ -322,8 +331,55 @@ class TestDecisionAgreement:
         engine_mod.verify_recovery_decision_agreement(mine)
 
         # peer derived a different target: loud RuntimeError, never a hang
-        import hashlib, json
+        import hashlib
+        import json
         payload = json.dumps(other.to_dict(), sort_keys=True)
         _FakeDist.peer_digest = hashlib.sha256(payload.encode()).hexdigest()
         with pytest.raises(RuntimeError, match="diverged"):
             engine_mod.verify_recovery_decision_agreement(mine)
+
+
+def test_only_coordinator_searches_and_broadcasts_errors(monkeypatch):
+    from hcu_megatron.features_manager.nonuniform import \
+        nonuniform_recovery_engine as engine
+
+    layout = _six_rank_layout()
+    args = SimpleNamespace(recovery_engine=ENGINE_PLANNER)
+    wire = []
+    calls = []
+
+    def broadcast(message, src):
+        assert src == 0
+        if rank == 0:
+            wire[:] = message
+        else:
+            message[:] = wire
+
+    def search(*unused):
+        calls.append(rank)
+        if len(calls) > 1:
+            raise ValueError("no candidate")
+        return SimpleNamespace(target_layout=layout)
+
+    monkeypatch.setattr(engine.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(engine.dist, "get_rank", lambda: rank)
+    monkeypatch.setattr(engine.dist, "broadcast_object_list", broadcast)
+    monkeypatch.setattr(engine, "_planner_decision", search)
+    for rank in (0, 1):
+        assert engine.decide_recovery(layout, [5], args=args, param_schema={}).target_layout == layout
+    assert calls == [0]
+    for rank in (0, 1):
+        with pytest.raises(RuntimeError, match="coordinator recovery search failed: ValueError: no candidate"):
+            engine.decide_recovery(layout, [5], args=args, param_schema={})
+    assert calls == [0, 0]
+
+
+def test_planner_schema_uses_global_decoder_layer_ids_on_every_stage():
+    from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import \
+        _param_schema_from_model
+
+    layout = _six_rank_layout()
+    chunk = _FakeGptChunk(num_layers=2, hidden=64, vocab=256)
+    for rank, expected in ((0, {0, 1}), (2, {2, 3})):
+        schema = _param_schema_from_model(layout, rank, chunk)
+        assert {key.layer_id for key in schema if key.component == "decoder"} == expected

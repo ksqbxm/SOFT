@@ -366,32 +366,34 @@ class TestExhaustiveSmallUniverse:
 
 
 class TestRecoveryHbmBudget:
-    # Qwen3-8B TP2PP2: a first stage holds 18 layers + embedding, ~37 GB of
-    # parameter state per rank at TP2. A TP1 shrink doubles it, which must
-    # not fit a 64 GiB card under the 0.7 recovery fraction.
-    BUDGET = 64 * 2**30 * 0.7
+    # At 64 GiB the TP2 PP2 layout fits. A TP1 shrink of the first stage
+    # exceeds the same budget with weights and optimizer state alone.
+    BUDGET = 64 * 2**30
     SOURCE = [
         (0, 4, [(0, 18, 2, [0, 1]), (18, 36, 2, [2, 3])]),
         (1, 4, [(0, 18, 2, [4, 5]), (18, 36, 2, [6, 7])]),
     ]
 
-    def _checker(self, estimate):
+    def _checker(self, estimate, budget=BUDGET):
         return RecoveryConstraintChecker(
             source=layout_from_spec(self.SOURCE),
             failed_ranks=frozenset({1}),
             model_dims=QWEN3_8B_DIMS,
             global_batch_size=8,
             micro_batch_size=1,
-            hbm_bytes_per_gpu=self.BUDGET,
+            hbm_bytes_per_gpu=budget,
             stage_memory_bytes=estimate,
         )
 
     def test_tp1_shrink_of_a_37gb_stage_exceeds_the_budget(self):
         estimate = replica_stage_memory_estimator(QWEN3_8B_SHAPE, 36)
         source = layout_from_spec(self.SOURCE)
-        assert 36e9 < estimate(source.replicas[0].stages[0]) < 38e9
+        replica = source.replicas[0]
+        first = replica.stages[0]
+        assert estimate(first) < estimate.for_replica_stage(first, replica) < self.BUDGET
         checker = self._checker(estimate)
         assert HBM_EXCEEDED not in checker.check(source).violation_codes
+        assert HBM_EXCEEDED in self._checker(estimate, self.BUDGET * 0.7).check(source).violation_codes
         shrunk = layout_from_spec([
             (0, 4, [(0, 18, 1, [0]), (18, 36, 2, [2, 3])]),
             (1, 4, [(0, 18, 2, [4, 5]), (18, 36, 2, [6, 7])]),
@@ -402,5 +404,6 @@ class TestRecoveryHbmBudget:
         estimate = replica_stage_memory_estimator(QWEN3_8B_SHAPE, 36)
         first, last = layout_from_spec(self.SOURCE).replicas[0].stages
         # Same 18 layers either way; embedding vs output head + final norm.
-        delta = QWEN3_8B_SHAPE.final_norm_params / 2 * QWEN3_8B_SHAPE.bytes_factor
+        delta = (QWEN3_8B_SHAPE.final_norm_params * QWEN3_8B_SHAPE.bytes_factor
+                 + 4 * 2048 * QWEN3_8B_SHAPE.padded_vocab_size) / 2
         assert estimate(last) - estimate(first) == pytest.approx(delta)
