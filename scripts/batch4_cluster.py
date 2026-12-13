@@ -1,7 +1,6 @@
 """Collect batch 4 on an existing idle Slurm allocation. No shell expansion."""
 import argparse
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -9,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import time
 from datetime import date
 from pathlib import Path
 
@@ -43,7 +43,17 @@ def new_output(path, dry):
 
 CONSTRUCTION = ("serial-all", "parallel-all", "serial-used", "parallel-used", "topo-dump", "topo-reuse")
 ABORT = ("control", "parallel-abort", "defer-abort", "parallel-defer-abort")
-PARTS = ("calibration", "groups", "b7", "c5", "s15")
+PHASE_A = ("groups", "c5", "s15", "b7")
+NODE_COUNTS = dict(groups=8, c5=8, s15=4, b7=4, calibration=2)
+
+
+def parse_parts(value):
+    if value == "all":
+        return (*PHASE_A, "calibration")
+    parts = tuple(value.split(","))
+    if len(set(parts)) != len(parts) or not set(parts) <= NODE_COUNTS.keys():
+        raise argparse.ArgumentTypeError("select distinct stages from groups,c5,s15,b7,calibration")
+    return parts
 
 
 def target(world):
@@ -71,12 +81,39 @@ def container_worker(command):
     os.execv(sys.executable, [sys.executable, *command])
 
 
+def check_groups(base, world):
+    # Each worker already ran in isolation. Import torch once per scale for
+    # the read-only checks after all its rank files have been closed.
+    from megatron.core.nonuniform_parallel_layout import \
+        NonuniformParallelLayout
+
+    from multi.check_nodes import (probe_group_construction,
+                                   probe_recovery_groups)
+
+    target_layout = NonuniformParallelLayout.from_dict(read_json(base / "layout.json"))
+    failed = []
+    for mode in (*CONSTRUCTION, *ABORT):
+        out = base / mode
+        try:
+            if mode in ABORT:
+                result = probe_recovery_groups.check(out, mode, world)
+            else:
+                result = probe_group_construction.check(out, mode, world, target_layout, False)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+            result = dict(status="failed", mode=mode, reason=str(exc))
+            failed.append(mode)
+        write_json(out / "result.json", result)
+        print(mode, result["status"], flush=True)
+    if failed:
+        raise SystemExit(f"Failed checks: {failed}")
+
+
 class Collection:
     def __init__(self, args):
         self.dry = args.dry_run
         self.root = new_output(args.output, self.dry)
         self.plan, self.failures = [], {}
-        count = 2 if args.only == "calibration" else 4 if args.only in ("b7", "s15") else 8
+        count = max(NODE_COUNTS[part] for part in args.only)
         if not self.dry:
             for path in (ROOT, self.root):
                 if not path.is_relative_to(Path("/public/home/qianyj1")):
@@ -158,11 +195,11 @@ class Collection:
                        PROBE_TOPO_DIR=str(base / "topology"))
         worker = [script, out, "--mode", mode]
         self.step(world // 8, out / "worker.log", "torchrun", *worker, env=env, timeout=600)
-        self.step(1, out / "check.log", *worker, "--check", world, env=env)
-        if not self.dry:
-            lines = (out / "check.log").read_text().splitlines()
-            result = next(json.loads(line) for line in reversed(lines) if line.startswith("{"))
-            write_json(out / "result.json", result)
+
+    def verify_groups(self, world):
+        base = self.root / "groups" / str(world)
+        self.step(1, base / "checks.log", "scripts/batch4_cluster.py", "check-groups", base, world,
+                  env=dict(PROBE_ABORT_LAYOUT="1", PROBE_TOPO_DIR=str(base / "topology")))
 
     def train(self, name, world, switch=None, method="soft"):
         from scripts.batch4_measurements import from_run
@@ -229,10 +266,11 @@ def verify_rank_timers(run, world):
         raise ValueError(f"missing per-rank backward-compute timers: {log}")
 
 
-def archive(root):
-    dest = root.with_name(root.name + ".tar.gz")
+def archive(root, part):
+    dest = root / f"{part}.tar.gz"
     with tarfile.open(dest, "x:gz", compresslevel=3) as bundle:
-        for path in sorted(root.rglob("*")):
+        paths = [root / "source.json", *(root / "preflight").rglob("*"), *(root / part).rglob("*")]
+        for path in sorted(paths):
             relative = path.relative_to(root)
             if set(relative.parts).intersection(("data_cache", "snapshots")):
                 continue
@@ -244,12 +282,14 @@ def archive(root):
             digest.update(block)
     with dest.with_name(dest.name + ".sha256").open("x") as stream:
         stream.write(f"{digest.hexdigest()}  {dest.name}\n")
-    print(dest, digest.hexdigest())
+    print("Archive ready", dest, digest.hexdigest(), flush=True)
 
 
 def main():
     if sys.argv[1:2] == ["worker"]:
         container_worker(sys.argv[2:])
+    if sys.argv[1:2] == ["check-groups"]:
+        return check_groups(Path(sys.argv[2]), int(sys.argv[3]))
     if sys.argv[1:2] == ["node"]:
         cid = Path(sys.argv[2] + "." + os.environ["SLURMD_NODENAME"] + ".cid")
         return launcher.run_owned_container(sys.argv[3:], cid)
@@ -257,7 +297,8 @@ def main():
     parser.add_argument("output", type=Path, nargs="?")
     parser.add_argument("--jobid", default=os.getenv("SLURM_JOB_ID"))
     parser.add_argument("--nodelist")
-    parser.add_argument("--only", choices=("all", *PARTS), default="all")
+    parser.add_argument("--only", type=parse_parts, default=PHASE_A,
+                        help="ordered comma-separated stages, default groups,c5,s15,b7")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--checked-run", action="store_true")
@@ -288,29 +329,41 @@ def main():
     run_matrix(suite, args.only)
 
 
-def run_matrix(suite, only):
-    tasks = PARTS if only == "all" else (only,)
-    if "calibration" in tasks:
+def run_matrix(suite, parts):
+    for part in parts:
+        start = time.monotonic()
+        first = len(suite.plan)
+        run_part(suite, part)
+        failed = {k: v for k, v in suite.failures.items() if k.split("/")[0] == part}
+        report = dict(stage=part, dry_run=suite.dry, elapsed_s=time.monotonic() - start,
+                      steps=suite.plan[first:], failures=failed)
+        write_json(suite.root / part / "collection.json", report)
+        if not suite.dry:
+            print(part, "FAILED" if failed else "OK", round(report["elapsed_s"], 1), "s", flush=True)
+            archive(suite.root, part)
+    if suite.failures:
+        raise SystemExit(f"Failed: {list(suite.failures)}")
+
+
+def run_part(suite, part):
+    if part == "calibration":
         suite.collect("calibration", suite.calibration)
-    if "groups" in tasks:
+    elif part == "groups":
         for world in (32, 64):
             for mode in (*CONSTRUCTION, *ABORT):
                 suite.collect(f"groups/{world}/{mode}", suite.groups, world, mode)
-    if "b7" in tasks:
+            suite.collect(f"groups/{world}/checks", suite.verify_groups, world)
+    elif part == "b7":
         suite.collect("b7", suite.train, "b7", 32, "NU_B7_REPLAY_RANK13")
-    if "c5" in tasks:
+    elif part == "c5":
         for world in (32, 64):
             suite.collect(f"c5/{world}", suite.train, f"c5/{world}", world)
-    if "s15" in tasks:
+    elif part == "s15":
         suite.collect("s15/on", suite.train, "s15/on", 32)
         suite.collect("s15/off", suite.train, "s15/off", 32, "NU_DISABLE_GRAD_OVERLAP")
         for overlap in ("off", "on"):
             name = f"s15/ckpt/{overlap}"
             suite.collect(name, suite.train, name, 32, None, "ckpt_restart")
-    if not suite.dry:
-        archive(suite.root)
-    if suite.failures:
-        raise SystemExit(f"Failed: {list(suite.failures)}")
 
 
 if __name__ == "__main__":

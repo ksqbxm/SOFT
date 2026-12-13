@@ -20,19 +20,26 @@
 在 zz-login02 的独立干净 SOFT 工作区运行。使用已有的 8 节点分配，仅创建 job step。没有 SLURM_JOB_ID 时会列出运行中的作业，请输入本人获准使用的作业号，也可以显式传 `--jobid`。不要自动借用共享账号下的其他作业。可用 `--nodelist` 限定节点。
 
 ```bash
-python3 -B scripts/batch4_cluster.py --checked-run
+python3 -B scripts/batch4_cluster.py --only groups,c5,s15,b7 --checked-run
 ```
 
-默认在 `/public/home/qianyj1/harry/lxh/e2e_runs/` 新建 `soft_b4_YYYYMMDD`，预演目录加 `_preview`。可显式指定该父目录下的新名称。目录、归档或校验文件已存在时退出。检查可用空间至少 200 GB 后才用 check_idle.py 实测，要求 8 台合格空闲节点，然后渲染 dry-run，通过后进入实际采集。只预演用 `--dry-run`，该模式不查空闲。单项传 `--only calibration`、`groups`、`b7`、`c5` 或 `s15` 并使用不同的新目录。所有 srun 的 stdin 为 DEVNULL，等价于 `< /dev/null`。
+默认在 `/public/home/qianyj1/harry/lxh/e2e_runs/` 新建 `soft_b4_YYYYMMDD`，预演目录加 `_preview`。可显式指定该父目录下的新名称。目录、归档或校验文件已存在时退出。检查可用空间至少 200 GB 后才用 check_idle.py 实测，要求 8 台合格空闲节点，然后渲染 dry-run，通过后进入实际采集。只预演用 `--dry-run`，该模式不查空闲。`--only` 支持单项或逗号分隔的多个不同项目，按参数中的顺序串行运行。默认只运行阶段 A 的四项。`--only calibration` 仍是完整 E1 网格，`--only all` 也包含完整网格，本次均不运行。所有 srun 的 stdin 为 DEVNULL，等价于 `< /dev/null`。
 
-前台按一次 Ctrl-C，或核实控制器 PID 后向这个 PID 发 SIGTERM。脚本停止派发并清理本次 srun 进程组，各节点只按本次 cidfile 回收容器。不要取消共享作业，不要按进程名批量停止。中断时保留已有目录，重新运行另取新名。按 31 个 E1 布局各 3 次、每次 1.5–3 分钟，加上探针、训练和归档，预留约 3–6 小时。实际以镜像启动、节点和共享盘速度为准。
+前台按一次 Ctrl-C，或核实控制器 PID 后向这个 PID 发 SIGTERM。脚本停止派发并清理本次 srun 进程组，各节点只按本次 cidfile 回收容器。不要取消共享作业，不要按进程名批量停止。中断时保留已有目录，重新运行另取新名。阶段 A 以一小时为目标，不设强制一小时作业终止。按原始 lifecycle 估算，32 卡无故障五步约 139 秒，32/64 卡故障七步约 184/197 秒。T5 三次八卡探针共约 163 秒，未实测新多机探针。下表按正常启动、无重试估计，预检与打包另计约 1–3 分钟，合计约 44–63 分钟。
 
-以下路径相对输出目录。SOFT 各训练 run 保存 `measurements/nu_profile_rankN.jsonl`、`events.jsonl`、`measurements.json`、`steps.csv`，逐卡 stdout 位于 `attempts/0/ranks/rank-N.log`。控制端记录 `collection.json`，失败项保留日志并使最终退出码非零。打包输出目录旁的同名 `.tar.gz` 和 `.tar.gz.sha256`，跳过数据缓存与快照。dry-run 不打包。
+| 项目 | 实际运行次数 | 预计耗时 | 产物 |
+|---|---|---:|---|
+| groups | 32/64 卡各 6 次建组与拓扑、4 次 abort，另各 1 次汇总检查 | 22–32 分钟 | `groups.tar.gz` |
+| c5 | 32/64 卡各 1 次 single_gpu，各 14 步 | 7–9 分钟 | `c5.tar.gz` |
+| s15 | 32 卡 SOFT on/off、ckpt off/on 各 1 次，各 20 步 | 11–14 分钟 | `s15.tar.gz` |
+| b7 | 32 卡固定布局 1 次 single_gpu，14 步 | 3–5 分钟 | `b7.tar.gz` |
+
+以下路径相对输出目录。SOFT 各训练 run 保存 `measurements/nu_profile_rankN.jsonl`、`events.jsonl`、`measurements.json`、`steps.csv`，逐卡 stdout 位于 `attempts/0/ranks/rank-N.log`。控制端记录 `collection.json`，失败项保留日志并使最终退出码非零。每一项完成就在输出目录内单独生成表中的压缩包及同名 `.sha256`，输出 `Archive ready` 后即可取走这一对文件。包中包含本项的 `collection.json`、运行证据、共享的源码和预检记录，排除其他项、缓存和快照。失败项也会打包排查，查看 `failures` 区分是否成功。dry-run 不打包。
 
 | 项目 | 相对路径 | 核验 |
 |---|---|---|
 | 校准 | `calibration/layouts.txt`、`grid/`、`raw/布局/r1..r3/`、`probes/`、`e1_fit.json`、`timer_diff.json`、`library/calibration_*.json`（均在 calibration 下） | 8b E1 使用一机或两机的微基准，36 GiB 筛选，三次各十步。每次单独保留 profile_rankN、context、train.log 和完成标记。训练场景只开 32/64 卡。 |
-| 建组 | `groups/32/` 和 `groups/64/` 的各模式目录、`layout.json`、`topology/节点.xml` | 逐模式查看 worker.log、check.log、rank-N.json 和 result.json。拓扑对照核对 rank-N.rccl.log 的文件加载及 topo 秒数。 |
+| 建组 | `groups/32/` 和 `groups/64/` 的各模式目录、`layout.json`、`topology/节点.xml` | 每个规模有一份 checks.log。逐模式查看 worker.log、rank-N.json 和 result.json。拓扑对照核对 rank-N.rccl.log 的文件加载及 topo 秒数。 |
 | B7 | `b7/soft-8b-single_gpu-r0/measurements/c5_b7.json` | 固定第 2 批 rank 13 的 15/17 microbatch 候选，核对 TP1 卡和每张卡的显存。 |
 | C5 | `c5/32/soft-8b-single_gpu-r0/measurements/c5_b7.json`，64 同结构 | 比较最后建组至第一笔实际工作，检查预连接两端记录。 |
 | 无故障 | `s15/on/soft-8b-no_fault-r0/`、`s15/off/soft-8b-no_fault-r0/` | 另有 `s15/ckpt/off/ckpt_restart-8b-no_fault-r0/`、`s15/ckpt/on/ckpt_restart-8b-no_fault-r0/`。四组均为 32 卡、9/9/9/9，ckpt 不写检查点，收发设置保持原值。 |

@@ -1,4 +1,5 @@
 """Controller-only coverage of the batch 4 collection plan and clock boundaries."""
+import hashlib
 import json
 import subprocess
 import sys
@@ -22,36 +23,70 @@ def test_collection_matrix_and_artifacts(monkeypatch, tmp_path):
     plan = json.loads((output / "collection.json").read_text())
     assert not plan["failures"]
     assert len([s for s in plan["steps"] if s.get("log", "").endswith("worker.log")]) == 20
+    checks = [s for s in plan["steps"] if s.get("log", "").endswith("checks.log")]
+    assert len(checks) == 2
+    assert all("check-groups" in s["argv"] and "PROBE_ABORT_LAYOUT=1" in s["argv"] for s in checks)
     assert all(step["argv"][0] == "srun" and "LAUNCH_BACKEND=torchrun" in step["argv"]
                for step in plan["steps"] if "argv" in step)
     runs = [s["result"] for s in plan["steps"] if "spec" in s]
+    assert not (output / "calibration").exists()
     assert len(runs) == 7
     for run in runs:
         argv = run["training_argv"]
         assert "NU_RECOVERY_DEFER_ABORT" not in run["environment"]
         assert argv[argv.index("--timing-log-option") + 1] == "all"
-        if run in runs[-2:]:
+        if run in runs[4:6]:
             assert "--save" not in argv and "--nonuniform-parallel-layout" not in argv
-            assert ("--overlap-grad-reduce" in argv) == (run is runs[-1])
+            assert ("--overlap-grad-reduce" in argv) == (run is runs[5])
             continue
         dest = argv[argv.index("--nonuniform-parallel-profile-timers-output") + 1]
         assert Path(dest) == Path(run["output_dir"]) / "measurements/nu_profile.jsonl"
-        assert ("--nonuniform-overlap-grad-reduce" in argv) == (run is runs[4])
-    assert runs[0]["environment"]["NU_B7_REPLAY_RANK13"] == "1"
-    assert runs[4]["training_argv"][-2:] == ["--nonuniform-overlap-grad-reduce", "off"]
+        assert ("--nonuniform-overlap-grad-reduce" in argv) == (run is runs[3])
+    assert runs[-1]["environment"]["NU_B7_REPLAY_RANK13"] == "1"
+    assert runs[3]["training_argv"][-2:] == ["--nonuniform-overlap-grad-reduce", "off"]
     assert len({run["output_dir"] for run in runs}) == 7
-    assert [len(run["nodes"]) for run in runs] == [4, 4, 8, 4, 4, 4, 4]
+    assert [len(run["nodes"]) for run in runs] == [4, 8, 4, 4, 4, 4, 4]
     assert {r for s in cluster.target(64)["replicas"] for t in s["stages"]
             for r in t["ranks"]} == set(range(64)) - {13}
-    for step in [s for s in plan["steps"] if "spec" in s][-4:]:
+    for step in [s for s in plan["steps"] if "spec" in s][2:6]:
         spec = json.loads(Path(step["spec"]).read_text())
         assert spec["initial_layer_ranges"] == [[0, 9], [9, 18], [18, 27], [27, 36]]
-    profile = Path(runs[4]["output_dir"]) / "measurements/nu_profile_rank7.jsonl"
+    profile = Path(runs[3]["output_dir"]) / "measurements/nu_profile_rank7.jsonl"
     profile.parent.mkdir(parents=True)
     profile.write_text("{}")
-    cluster.archive(output)
-    with tarfile.open(output.with_suffix(".tar.gz")) as archive:
+    cluster.archive(output, "s15")
+    with tarfile.open(output / "s15.tar.gz") as archive:
         assert profile.relative_to(output).as_posix() in archive.getnames()
+        assert all(name.startswith("s15/") for name in archive.getnames())
+
+
+def test_stage_order_and_early_delivery(monkeypatch, tmp_path):
+    parts = cluster.parse_parts("b7,c5")
+    suite = cluster.Collection(SimpleNamespace(dry_run=True, only=parts, output=tmp_path / "x"))
+    suite.dry = False
+    assert len(suite.nodes) == 8
+    (suite.root / "source.json").write_text("{}")
+
+    def train(name, world, *args):
+        if name.startswith("c5"):
+            data = (suite.root / "b7.tar.gz").read_bytes()
+            assert (suite.root / "b7.tar.gz.sha256").read_text().split()[0] == hashlib.sha256(data).hexdigest()
+        suite.plan.append(dict(name=name))
+
+    monkeypatch.setattr(suite, "train", train)
+    cluster.run_matrix(suite, parts)
+    with tarfile.open(suite.root / "c5.tar.gz") as bundle:
+        assert "source.json" in bundle.getnames()
+        assert "b7.tar.gz" not in bundle.getnames()
+        report = json.load(bundle.extractfile("c5/collection.json"))
+        assert [s["name"] for s in report["steps"]] == ["c5/32", "c5/64"]
+    assert not (suite.root / "calibration").exists()
+
+
+@pytest.mark.parametrize("choice", ["c5,c5", "groups,", "all,b7", "missing"])
+def test_invalid_parts(choice):
+    with pytest.raises(cluster.argparse.ArgumentTypeError):
+        cluster.parse_parts(choice)
 
 
 def test_preconnect_envelope_uses_last_group_and_first_payload():
@@ -82,7 +117,7 @@ def test_preconnect_envelope_uses_last_group_and_first_payload():
 
 
 def test_step_inherits_empty_stdin(monkeypatch, tmp_path):
-    suite = cluster.Collection(type("Args", (), dict(dry_run=True, only="s15", output=tmp_path / "x")))
+    suite = cluster.Collection(type("Args", (), dict(dry_run=True, only=("s15",), output=tmp_path / "x")))
     suite.dry = False
     calls = []
     def launch(argv, **kw):
