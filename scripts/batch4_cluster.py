@@ -130,6 +130,7 @@ class Collection:
     def __init__(self, args):
         self.dry = args.dry_run
         self.soft_only = getattr(args, "soft_only", False)
+        self.donor_report = getattr(args, "donor_report", False)
         self.index_cache_policy = "build" if getattr(args, "build_missing_index", False) else "require"
         self.root = new_output(args.output, self.dry)
         self.plan, self.failures = [], {}
@@ -244,7 +245,8 @@ class Collection:
         case = "no_fault" if part == "baseline32" else "single_gpu"
         manifest = generate(directory, world, 1, ATOMIC, models=("8b",), cases=(case,),
                             comparison_library=self.library, comparison_overlap=self.overlap,
-                            pin_resihp=pin, index_cache_policy=self.index_cache_policy)
+                            pin_resihp=pin, index_cache_policy=self.index_cache_policy,
+                            donor_report=self.donor_report and part == "prod32")
         path, = map(Path, read_json(manifest)["runs"])
         result = launcher.run_spec(path, self.job, ",".join(self.nodes[:world//8]), dry_run=self.dry)
         self.plan.append(dict(spec=str(path), result=result))
@@ -256,6 +258,13 @@ class Collection:
         if case == "no_fault":
             self.baseline_s = report["step_s"]
         write_json(directory / "comparison.json", report)
+        if self.donor_report and part == "prod32":
+            from scripts.prod32_measurements import report as donor_report
+
+            donors = donor_report(Path(result["run_dir"]))
+            print("R_s", donors["R_s"], "donor_ranks", donors["donor_ranks"], flush=True)
+            if not donors["observation_complete"]:
+                raise ValueError("incomplete donor evidence, see measurements/donor_report.json")
         print("Comparison", directory / "comparison.json", "step_s", report["step_s"], flush=True)
         if "c5_comparison" in report:
             for name, values in report["c5_comparison"]["metrics"].items():
@@ -385,6 +394,7 @@ def main():
     parser.add_argument("--only", type=parse_parts, default=PHASE_A,
                         help="ordered comma-separated stages, default groups,c5,s15,b7")
     parser.add_argument("--soft-only", action="store_true", help="skip the two native S15 checkpoint controls")
+    parser.add_argument("--donor-report", action="store_true", help="measure donor gradient waits for prod32")
     parser.add_argument("--calibration-root", type=Path, help="existing successful calibration/library for standalone runs")
     parser.add_argument("--overlap", choices=("off", "ask"), default="off",
                         help="production and pins use off; S15 diagnostics still run both settings")
@@ -394,6 +404,8 @@ def main():
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--checked-run", action="store_true")
     args = parser.parse_args()
+    if args.donor_report and "prod32" not in args.only:
+        parser.error("--donor-report requires prod32")
     comparisons = [name for name in args.only if name in COMPARISONS]
     if comparisons:
         if "calibration" in args.only:

@@ -11,6 +11,22 @@ from scripts import batch4_cluster as cluster
 from scripts.pinresihp_report import c5_comparison, summarize
 
 
+def test_prod32_donor_report_is_explicit_and_preserves_production_args(tmp_path, monkeypatch):
+    root = tmp_path / "probe"
+    monkeypatch.setattr(sys, "argv", ["batch4_cluster.py", str(root), "--only", "prod32", "--donor-report",
+                                      "--dry-run", "--calibration-root", str(tmp_path / "library")])
+    cluster.main()
+    row, = [r for r in read_json(root / "collection.json")["steps"] if "spec" in r]
+    spec = read_json(row["spec"])
+    assert spec["donor_report"] and not spec["diagnostic"]
+    assert spec["env"]["TORCH_COMPILE_DISABLE"] == "1" and not spec["overlap_grad_reduce"]
+    assert spec["faults"][0]["kill_ranks"] == [13]
+    args = row["result"]["training_argv"]
+    assert not any("timing" in arg or "profile-timers" in arg for arg in args if arg.startswith("--"))
+    with pytest.raises(ValueError, match="donor report"):
+        validate_spec(dict(spec, pin_resihp="top1"))
+
+
 @pytest.mark.parametrize("overlap", ["ask", "off"])
 def test_reduced_then_comparisons(monkeypatch, tmp_path, overlap):
     root = tmp_path / "round"
@@ -32,7 +48,7 @@ def test_reduced_then_comparisons(monkeypatch, tmp_path, overlap):
     assert [s["world_size"] for s in specs] == [32, 32, 64, 32, 32, 32]
     assert {s["workload_id"] for s in specs[3:]} == {specs[1]["workload_id"]}
     for row, spec in zip(training, specs):
-        assert spec["mode"] == ATOMIC and not spec["diagnostic"]
+        assert spec["mode"] == ATOMIC and not spec["diagnostic"] and "donor_report" not in spec
         args = row["result"]["training_argv"]
         assert not any("timing" in a or "profile-timers" in a for a in args if a.startswith("--"))
         assert spec["overlap_grad_reduce"] is False and spec["comparison_overlap"] == "off"

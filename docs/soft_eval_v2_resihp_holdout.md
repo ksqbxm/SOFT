@@ -45,6 +45,24 @@ python3 -B scripts/batch4_cluster.py /public/home/qianyj1/harry/lxh/e2e_runs/sof
 - 发生状态重建的卡检查 recovery_state_release。恢复提交后立即查看旧存储弱引用，逐卡记录 live_old_only_storage_bytes。只计仍存活且未由新状态使用的存储，另列清理前后 allocated 和 reserved。需要完整覆盖重建卡且所有类型均为 0 才可确认。状态清理和 empty_cache 在恢复步开始前，耗时计入 wall。旧 B7 数据的扣减只用于生成待验证的先验。
 - 先比较 prod32 与同库固定布局，再比较相同切分的 16/16 和最优分配，最后才与 ResiHP 复现版对照。固定布局快于自由搜索说明选择有改进空间。若同布局等分仍有差距，需继续检查运行时、跨布局同步和通信。不能凭 6.6 ms 的预测差认定最优。两种固定布局和 D 均不参与拟合。详见[重算表](soft_eval_v2_pinresihp.md)、[验收目标](soft_eval_v2_batch5.md)。
 
+## 单独测量 32 卡 donor
+
+268371c 实际交回的标定未成功，应使用[修正后重跑的库](soft_eval_v2_calibration_plan.md)。仅在重跑确认成功后，从同一干净工作树执行
+
+```bash
+df -h /public/home/qianyj1
+python3 -B scripts/batch4_cluster.py /public/home/qianyj1/harry/lxh/e2e_runs/soft_b5_prod32_donor_20261213 --only prod32 --calibration-root /public/home/qianyj1/harry/lxh/e2e_runs/soft_b5_e1_retry_20261213/calibration/library --overlap off --donor-report --build-missing-index --checked-run
+```
+
+只跑一次 8b、32 卡、rank 13 单卡故障。生产默认参数不变，TORCH_COMPILE_DISABLE=1、timing level 0、nu_profile 关闭。显式选择 `--donor-report` 后在 spec 中记录观测选择，计入 config_id。该选项不训练额外步骤，未开启时不安装[观测器](../experiments/e2e_eval/donor_observer.py)。训练参数、故障时刻、切分、提交与 workload_id 均不变。
+
+[报告](../scripts/prod32_measurements.py)随 prod32.tar.gz 归档，位置是 `prod32/auto/soft-8b-single_gpu-r0/measurements/donor_report.json`。使用同目录的 measurements.json 与 events.jsonl，不改原始测量。
+
+- `R_s = max(0, R_wall_s − G_rec_samples / Q_post_samples_per_s)`。只使用原计时卡的故障至恢复提交 wall。验证第 3 步完整提交后，G_rec 是一次全局 32 个样本。Q_post 是 32 除以第 5–7 步的平均提交间隔，闲置卡不会改变分子。结果与原 net_s 核对。不得按 donor 数重复抵扣。
+- `donor_ranks` 只列实际发送状态的健康卡。其余健康卡在 `healthy_non_senders`。逐卡 `by_rank` 中的 `phases_s` 拆出检测、决策、WORLD、建组、abort 及等待、状态搬运、其余、恢复步和步后提交。每卡分段和回到该卡 local_wall_s。状态搬运统计实际有工作的传输区间并集，包含等待。不能把不同卡的最大值相加。
+- `grad_sync.recovery_gpu_wait_s` 是第 3 步已有梯度同步依赖对本卡当前计算流暴露的等待。另给出同卡第 5–7 步均值 `steady_gpu_wait_s` 和有符号差 `delta_gpu_wait_s`。它们是步内观测，不能再加到 wall 上。涉及主机发射间隙、排队、RCCL 及重分片，无法单独推导等待受损副本到达的纯空闲时间。
+- 观测器只在目标步记录设备事件，不增加设备同步和集合通信。按事件依赖去重，训练结束时查询已完成的时间戳。主机调用耗时和 GPU 完成阶段单列，后者可与等待重叠。缺少数据保留 null 并标记证据不全。观测本身有额外事件开销，不从实测 wall 扣减。
+
 ## 生产报告中的 C5 对照
 
 prod32、prod64 各自的 `auto/comparison.json` 读取[原始补跑基准](../scripts/c5_retry_6c434ec.json)。`c5_comparison.metrics` 每项给出 `c5_s`、`prod_s`、`delta_s`，差值为生产减 C5。

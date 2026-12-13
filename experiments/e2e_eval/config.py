@@ -218,6 +218,10 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
             or spec.get("comparison_overlap", "off") != "off"):
         raise ValueError("formal evaluation requires gradient overlap off")
     comparison = "comparison_overlap" in spec
+    if "donor_report" in spec and not (
+            spec["donor_report"] is True and comparison and world == 32 and spec["case_id"] == "single_gpu"
+            and "pin_resihp" not in spec and spec.get("overlap_grad_reduce") is False):
+        raise ValueError("donor report requires a production 32-card single GPU failure")
     if comparison or "pin_resihp" in spec or "recovery_calibration_root" in spec:
         if (spec.get("comparison_overlap") not in ("off", "on") or not atomic
                 or world not in (32, 64) or spec["method"] != "soft"
@@ -334,7 +338,8 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
              seed: int = 1234, fault_seed: int = 1234, reference_mtti_s: int = 1800,
              calibration_mode: str = "require", diagnostic: bool = False, s15_overlap=None,
              index_cache_policy: str = "require", comparison_library: Path | None = None,
-             comparison_overlap: str | None = None, pin_resihp: str | None = None) -> Path:
+             comparison_overlap: str | None = None, pin_resihp: str | None = None,
+             donor_report: bool = False) -> Path:
     """Generate a de-duplicated matrix; JSON files are also valid YAML."""
     output = external_dir(output)
     if world not in WORLD_SIZES or repeats < 1 or mode not in ("formal", "smoke", ATOMIC):
@@ -378,6 +383,8 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                     if comparison_library is not None:
                         spec.update(comparison_overlap="off" if comparison_overlap is None else comparison_overlap,
                                     recovery_calibration_root=str(comparison_library))
+                    if donor_report:
+                        spec["donor_report"] = True
                     if pin_resihp is not None:
                         spec["pin_resihp"] = pin_resihp
                     if s15_overlap is not None:

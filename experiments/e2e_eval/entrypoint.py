@@ -106,7 +106,7 @@ def observe(function, recorder: Recorder, event: str):
     return wrapped
 
 
-def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder) -> None:
+def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder):
     """Install hooks in the actual training function globals, after HCU patching."""
     train = namespace["train"]
     space = train.__globals__
@@ -118,6 +118,11 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
     faults = {e["iteration"]: e for e in spec["faults"] if e["event_id"] >= attempt["next_event"]}
     first = True
     diagnostics = None
+    donor = None
+    if spec.get("donor_report") is True:
+        from donor_observer import DonorObserver
+
+        donor = DonorObserver()
     if "comparison_overlap" in spec and spec["faults"]:
         restore = space["_restore_nonuniform_parallel_data_path_after_recovery_step"]
 
@@ -229,7 +234,11 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         start = time.perf_counter()
         samples = []
         bound.arguments["forward_step_func"] = observe_forward(bound.arguments["forward_step_func"], samples)
-        result = original(*bound.args, **bound.kwargs)
+        if donor and (recovery or iteration + 1 in (5, 6, 7)):
+            with donor.observe(iteration + 1):
+                result = original(*bound.args, **bound.kwargs)
+        else:
+            result = original(*bound.args, **bound.kwargs)
         if diagnostics or "s15_overlap" in spec:
             import torch
 
@@ -374,6 +383,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         check_space["save_checkpoint_and_time"] = save
         setup_space = space["setup_model_and_optimizer"].__globals__
         setup_space["load_checkpoint"] = observe(setup_space["load_checkpoint"], recorder, "load")
+    return donor
 
 
 def main() -> None:
@@ -435,8 +445,12 @@ def main() -> None:
         recorder.emit("runtime", **recorder.runtime_identity,
                       hostname=socket.gethostname(), local_device=int(os.environ["LOCAL_RANK"]),
                       physical_rank=attempt["physical_ranks"][rank])
-        install_hooks(vars(training), spec, attempt, recorder)
-        runpy.run_path(str(script), run_name="__main__")
+        donor = install_hooks(vars(training), spec, attempt, recorder)
+        try:
+            runpy.run_path(str(script), run_name="__main__")
+        finally:
+            if donor:
+                donor.publish_ready(recorder)
         recorder.emit("process_complete")
     except BaseException as error:
         if isinstance(error, SystemExit) and error.code in (None, 0):
