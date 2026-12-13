@@ -75,6 +75,10 @@ def test_sync14_fit_and_readback(tmp_path, monkeypatch):
         assert data["provenance"]["dp_gradient_sync"] == "prior"
         report = read_json(out / "report.json")
         assert report["status"] == "ok"
+        dp = report["dp_control"]
+        assert dp["repeats_s"] == pytest.approx([.10, .10])
+        assert dp["exposed_s"] == pytest.approx(.10) and dp["prior_s"] == 0
+        assert dp["prior_minus_observed_s"] == pytest.approx(-.10) and dp["relative_error"] == -1
         narrow = report["summary"]["narrow"]
         assert narrow["exposed_delta_s"] == pytest.approx(.14)
         assert narrow["step_delta_s"] == pytest.approx(.14)
@@ -95,6 +99,7 @@ def test_sync14_rejects_mismatch_incomplete_or_nonpositive(tmp_path, monkeypatch
     with pytest.raises(ValueError, match="unidentifiable"):
         probe.fit(out, path.parent)
     assert read_json(out / "report.json")["status"] == "unfitted"
+    assert read_json(out / "report.json")["dp_control"]["exposed_s"] == pytest.approx(.10)
     run = out / "raw/narrow/r2"
     file = run / "rank-31.json"
     row = read_json(file)

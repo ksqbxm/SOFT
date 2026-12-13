@@ -206,6 +206,16 @@ def fit(out: Path, library: Path) -> None:
     target = summary["narrow"]["exposed_delta_s"]
     report = dict(status="unfitted", base_digest=identity, summary=summary, runs=runs,
                   window=[4, 5, 6, 7, 8, 9, 10], unit="seconds")
+    # Same TP and layer cuts throughout. This is exposed DP finalization,
+    # including packing, dispatch and waits, not an isolated collective kernel.
+    observed = summary["control"]["exposed_s"]
+    prior = summary["control"]["prior"]["baseline_sync_s"]
+    report["dp_control"] = dict(
+        repeats_s=[row["exposed_s"] for row in runs["control"]], exposed_s=observed,
+        prior_s=prior, prior_minus_observed_s=prior - observed,
+        relative_error=prior / observed - 1 if observed > 0 else None,
+    )
+    print("Homogeneous DP2 exposure", report["dp_control"], flush=True)
     write_json(out / "report.json", report)
 
     def predict(bandwidth):

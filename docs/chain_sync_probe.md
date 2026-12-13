@@ -34,3 +34,9 @@ sha256sum -c sync14.tar.gz.sha256
 - 单独输出 `sync14/library/`，保留模型和硬件指纹、原始库摘要、三个观测值及拟合量。仅 `provenance.cross_layout_sync` 变为 `measured_14b_dp2`，`comm.gradient_bytes_per_s` 为拟合结果，不能当作链路峰值。一般 DP 梯度同步仍为先验，向 DP8 和其他布局外推时须复核。检查留出误差后再决定是否以新库重做 T3。
 
 回传 `sync14.tar.gz` 及同名 `.sha256`。重点查看 `sync14/report.json` 的逐步记录、step_delta_s、exposed_delta_s、先验及留出误差，`sync14/raw/组名/r1或r2/rank-编号.json` 的原始计时，和 `sync14/library/` 的标定 JSON。
+
+## 同构 DP 校验
+
+同构对照中两个副本的 TP 和层边界完全一致，模型跨布局项为零。以每轮第 4–10 步的暴露时间中位数再取两轮中位数作为 DP2 的实测暴露。用 `baseline_sync_s = rho_sync × c_sync_s` 单独做预测校验。14B 的 E1 单副本校准没有提供普通 DP 实测值，当前 c_sync_s 默认为零。报告给出先验减实测的有符号误差和相对误差。实测包含梯度打包、窗口调度、归约和完成等待，不能等同于纯 RCCL 内核执行时间。
+
+`092c56d` 的 `sync14/report.json` 已包含两轮 `runs.control[*].exposed_s`、`summary.control.exposed_s` 和 `summary.control.prior.baseline_sync_s`。可直接复算，无需重复训练。后续拟合在同一报告中另列 `dp_control`，即使窄段拟合因增量不可辨识被拒绝，控制组校验仍保留。校验结果不写回普通 DP 先验，不改变跨布局带宽拟合。
