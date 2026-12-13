@@ -6,9 +6,6 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import median
 
-import numpy as np
-from scipy.optimize import nnls
-
 COEFFICIENTS = ("theta_us_per_layer", "delta_us", "delta_F_us", "delta_L_us")
 
 
@@ -68,6 +65,9 @@ def records(run, context):
 
 
 def fit(samples):
+    import numpy as np
+    from scipy.optimize import nnls
+
     result = {phase: {key: {} for key in COEFFICIENTS} for phase in ("fwd", "bwd")}
     for phase, entry in result.items():
         for tp in (1, 2, 4, 8):
@@ -88,6 +88,8 @@ def fit(samples):
 
 
 def fit_grid(root):
+    import numpy as np
+
     digests = set()
     fingerprints = set()
     train = defaultdict(list)

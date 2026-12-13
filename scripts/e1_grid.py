@@ -38,6 +38,13 @@ def reduced_layout(name):
     for i, (tp, _) in sorted(enumerate(stages), key=lambda r: -r[1][0]):
         ranks[i] = range(start, start + tp)
         start += tp
+    # Megatron broadcasts do_train from global rank 0. In E1 only the
+    # boundary TP leaders build a loader. Exchange entire nodes so B keeps
+    # its TP8 group local and both inter-node links in the same places.
+    if name == "fitting-2n-B":
+        ranks = {i: [r ^ 8 for r in group] for i, group in ranks.items()}
+    if 0 not in (ranks[0][0], ranks[len(stages) - 1][0]):
+        raise ValueError(f"{name}: rank 0 must lead the first or last stage for do_train")
     spec = []
     start = 0
     for i, (tp, count) in enumerate(stages):

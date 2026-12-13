@@ -138,6 +138,58 @@ def test_collection_matrix_and_artifacts(monkeypatch, tmp_path):
         assert all(name.startswith("s15/") for name in archive.getnames())
 
 
+@pytest.mark.parametrize("valid_retry", [True, False])
+def test_reject_profile_before_done_and_retry_only_failed_repeat(tmp_path, monkeypatch, valid_retry):
+    suite = cluster.Collection(SimpleNamespace(dry_run=True, only=("calibration",), output=tmp_path / "out"))
+    suite.dry = False
+    base = suite.root / "calibration"
+    layout = base / "grid/fitting-2n-B/layout.json"
+    run = base / "raw/fitting-2n-B/r2"
+    trials = []
+
+    def train(nodes, log, grid, action, path, trial, *args, **kwargs):
+        assert (nodes, action, path) == (2, "worker", layout)
+        assert not (run / "done").exists()
+        trial.mkdir(parents=True)
+        trials.append(trial)
+        log.write_text("after training is done")
+
+    def check(trial, path, nodes):
+        assert not (trial / "done").exists()
+        if len(trials) == 1 or not valid_retry:
+            raise ValueError("expected profile iterations 3..9")
+
+    monkeypatch.setattr(suite, "step", train)
+    monkeypatch.setattr(cluster, "validate_profiles", check)
+    if valid_retry:
+        suite.calibration_repeat(layout, run)
+        assert (run / "done").is_file()
+        assert (base / "rejected/fitting-2n-B/r2/rejected.json").is_file()
+        assert not (run / "rejected.json").exists()
+    else:
+        with pytest.raises(ValueError, match="after retry"):
+            suite.calibration_repeat(layout, run)
+        assert not list(base.rglob("done"))
+        assert len(list(base.rglob("rejected.json"))) == 2
+    assert len(set(trials)) == len(trials) == 2
+
+
+def test_calibration_failure_archived_before_production(tmp_path, monkeypatch):
+    parts = ("calibration", "prod32")
+    suite = cluster.Collection(SimpleNamespace(dry_run=True, only=parts, output=tmp_path / "x"))
+    suite.dry = False
+    (suite.root / "source.json").write_text("{}")
+
+    def reject():
+        raise ValueError("invalid profiles after retry")
+
+    monkeypatch.setattr(suite, "calibration", reject)
+    monkeypatch.setattr(suite, "comparison", lambda *a: pytest.fail("production cannot use a missing library"))
+    with pytest.raises(SystemExit, match="calibration"):
+        cluster.run_matrix(suite, parts)
+    assert (suite.root / "calibration.tar.gz.sha256").exists()
+
+
 def test_stage_order_and_early_delivery(monkeypatch, tmp_path):
     parts = cluster.parse_parts("b7,c5")
     suite = cluster.Collection(SimpleNamespace(dry_run=True, only=parts, output=tmp_path / "x"))

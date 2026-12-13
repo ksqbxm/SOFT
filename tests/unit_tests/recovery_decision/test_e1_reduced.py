@@ -18,6 +18,7 @@ from megatron.core.recovery_decision.calibration import hw_digest
 from experiments.e2e_eval.config import INDEX_CACHE
 from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import (
     _model_fingerprint, validate_recovery_startup)
+from scripts.batch4_cluster import validate_profiles
 
 
 def test_reduced_grid_and_holdout(tmp_path, monkeypatch):
@@ -49,6 +50,12 @@ def test_reduced_grid_and_holdout(tmp_path, monkeypatch):
                 f"recovery calibration miss (build): calibration_{model}_{hardware}.json\n"
                 "overlap_grad_reduce .... True\ntiming_log_level .... 2\n", encoding="utf-8")
             stages = json.loads(path.read_text())["replicas"][0]["stages"]
+            assert 0 in (stages[0]["ranks"][0], stages[-1]["ranks"][0])
+            if path.parent.name == "fitting-2n-B":
+                assert [stage["ranks"] for stage in stages] == [
+                    [0, 1], [6], [7], [2, 3], list(range(8, 16)), [4, 5]]
+                assert [stage["layers"] for stage in stages] == [
+                    [0, 5], [5, 7], [7, 10], [10, 15], [15, 31], [31, 36]]
             for i, stage in enumerate(stages):
                 a, b = stage["layers"]
                 first, last = int(a == 0), int(b == 36)
@@ -67,7 +74,20 @@ def test_reduced_grid_and_holdout(tmp_path, monkeypatch):
                         lines.append(dict(meta, kind="step", wall_us=9e6, stage_pairs=64,
                                           sync_windows=0, reshard_windows=1, dropped_incomplete=1))
                     (run / f"profile_rank{rank}.jsonl").write_text("\n".join(map(json.dumps, lines)))
+            validate_profiles(run, path, len({r for s in stages for r in s["ranks"]}) // 8)
     assert len(commands) == 7
+    # A valid rank 0 must not hide a truncated peer or missing iteration.
+    b = runs[2]
+    b_layout = Path(paths[1])
+    rank15 = b / "profile_rank15.jsonl"
+    original = rank15.read_text()
+    rank15.write_text("")
+    with pytest.raises(ValueError, match="empty profile"):
+        validate_profiles(b, b_layout, 2)
+    rank15.write_text("\n".join(line for line in original.splitlines() if json.loads(line)["iter"] != 6))
+    with pytest.raises(ValueError, match="expected profile iterations"):
+        validate_profiles(b, b_layout, 2)
+    rank15.write_text(original)
     fit = fit_grid(tmp_path)
     assert len(fit["diagnostic_priors"]["samples"]) == 7
     assert fit["compute"]["fwd"]["theta_us_per_layer"]["1"] == pytest.approx(10000)

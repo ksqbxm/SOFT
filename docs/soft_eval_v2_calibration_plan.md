@@ -1,6 +1,34 @@
 # 阶段 B · 8b 精简校准
 
-[集群入口](../scripts/batch4_cluster.py) 的 `--only calibration` 调用 [e1_grid.py](../scripts/e1_grid.py) 的 `generate --reduced`。旧的全网格生成器保留供回放。此方案包含 7 次训练、两种双机通信探针和离线计时检查。集群实测尚未返回。
+[集群入口](../scripts/batch4_cluster.py) 的 `--only calibration` 调用 [e1_grid.py](../scripts/e1_grid.py) 的 `generate --reduced`。旧的全网格生成器保留供回放。此方案包含 7 次训练、两种双机通信探针和离线计时检查。首轮 268371c 的 B 布局未进入训练循环，没有产生可用的标定库。请在新工作树、新产物目录执行完整 7 次训练。
+
+## 首轮排查与重跑
+
+`calibration.tar.gz` 的 SHA-256 为 `7c16d19ab23b379e9368ff0d62163cf2c7f142af9dcb39120ffeeca3609d887f`。source.json 记录 268371c 且工作树干净。按原 [e1_fit.records](../scripts/e1_fit.py) 重放，对非空文件逐卡核对迭代 3–9、布局、每步 32 个 microbatch 的前后向及窗口计数。
+
+| 布局 | 重复 | 每次实际训练步 | 通过的 rank 文件 | 通过的卡步 | 服务记录 |
+|---|---:|---:|---:|---:|---:|
+| A | 2 | 10 | 16/16 | 112 | 7,168 |
+| B | 2 | 0 | 0/32 | 0 | 0 |
+| C | 2 | 10 | 32/32 | 224 | 14,336 |
+| D | 1 | 10 | 16/16 | 112 | 7,168 |
+
+B 的两个日志都打印了 `train_iters=10`、`skip_train=False`、`nonuniform_parallel_profile_timers=True` 和 warmup=3。输出路径正确，16 个 rank 的文件均已建立。[写入器](../Megatron-LM/megatron/core/nonuniform_parallel_profiling.py#L91)在初始化时打开文件，每个记录步结束时 flush。两次日志里均无训练迭代，从数据加载器建好到结束标记仅 10.999 和 11.037 ms。
+
+非故障 E1 只在[首尾两段的 TP0](../pretrain_gpt_nu.py#L322)建数据。原 B 把 rank 0 放在中间的 TP8 段 [15,31)，首末段 TP0 为 8、12。[Megatron](../Megatron-LM/megatron/training/training.py#L4238)按本地 loader 设置 do_train，从全局 rank 0 广播。所有进程据此跳过 [train 调用](../hcu_megatron/training/training_nu.py#L739)，仍打印 after training is done。旧控制器只认进程退出码，产生了误导性的 done。后续五个包中共 6 次正式训练在缺库检查处终止，不产生任何生产性能结论。
+
+[修复后的 B](../scripts/e1_grid.py)交换两个完整 8 卡节点的物理编号，按段的 rank 依次为 `[0,1] [6] [7] [2,3] [8..15] [4,5]`。两次跨机通信仍在第 4、5 段和第 5、6 段之间。层界、TP、GBS、拟合点和 D 留出均保持原值。所有精简布局生成时检查全局 rank 0 是首段或末段的 TP0。
+
+[控制器](../scripts/batch4_cluster.py)在每次训练进程及端口清退后立即复用完整的拟合输入校验，逐卡检查文件非空，严格核对迭代 3–9 和内容，成功才写 done。失败时打印路径及原因，仅将该布局的该次重复在独立 retry 目录再跑一次。重试成功则把原记录保留在 rejected 下，将通过的一次放入 raw。若仍失败，raw 和 retry 中均保留 rejected.json，不写 done，不拟合，归档失败证据并停止后续阶段。脚本的非零退出、清退异常不自动重跑。拟合的系数、校验、阈值保持不变。数值计算依赖延至拟合时导入，登录节点做输入检查无需安装 SciPy。
+
+在新工作树完成 HEAD 和可用空间检查后，先运行
+
+```bash
+df -h /public/home/qianyj1
+python3 -B scripts/batch4_cluster.py /public/home/qianyj1/harry/lxh/e2e_runs/soft_b5_e1_retry_20261213 --only calibration --build-missing-index --checked-run
+```
+
+检查 `calibration/collection.json` 的 failures 为空、`calibration/library/calibration_*.json` 存在。不要使用旧失败目录。
 
 ## 31 个布局的用途与局限
 
@@ -43,7 +71,7 @@ T5-32 iter 5–6、S15 iter 4 仅检查同次运行的时间漂移。T1-64 的 p
 
 ## 实际布局和次数
 
-按流水线顺序书写 TP×层数。单副本、共 36 层。物理分配按 TP 递减、同宽按段号排连续 rank，保证 TP 不跨 8 卡节点。A 原提案首段 1×3，按[重新拟合的 B7 模型](soft_eval_v2_batch5_memory.md)估算峰值 37.11 GiB，超过 36 GiB，已将首段一层移至末段。这里按没有旧状态的固定微基准对 36 GiB 做直接筛选。30.6 GiB 的带余量限额仅用于故障恢复候选。
+按流水线顺序书写 TP×层数。单副本、共 36 层。物理分配先按 TP 递减、同宽按段号排连续 rank，B 再按上文置换两个节点，保证 TP 不跨 8 卡节点。A 原提案首段 1×3，按[重新拟合的 B7 模型](soft_eval_v2_batch5_memory.md)估算峰值 37.11 GiB，超过 36 GiB，已将首段一层移至末段。这里按没有旧状态的固定微基准对 36 GiB 做直接筛选。30.6 GiB 的带余量限额仅用于故障恢复候选。
 
 | 编号 | 卡 | 8b 布局 | 用于拟合的新点 | 峰值估计 GiB | 次数 |
 |---|---:|---|---|---:|---:|

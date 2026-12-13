@@ -110,6 +110,22 @@ def check_groups(base, world):
         raise SystemExit(f"Failed checks: {failed}")
 
 
+def validate_profiles(run, layout, nodes):
+    # Reuse the full fitter checks on the login host without importing SciPy.
+    from scripts.e1_fit import records
+
+    context = read_json(run / "context.json")
+    stages = read_json(layout)["replicas"][0]["stages"]
+    if context["nodes"] != nodes or context.get("stages") != stages:
+        raise ValueError(f"{run}: profile context does not match the requested layout")
+    for rank in range(nodes * 8):
+        path = run / f"profile_rank{rank}.jsonl"
+        if not path.stat().st_size:
+            raise ValueError(f"{path}: empty profile, expected iterations 3..9")
+    for _ in records(run, context):
+        pass
+
+
 class Collection:
     def __init__(self, args):
         self.dry = args.dry_run
@@ -170,6 +186,32 @@ class Collection:
                     launcher.verify_cleanup([Path(f"{log}.{host}.cid") for host in self.nodes[:count]],
                                             endpoint, child.returncode == 0)
 
+    def calibration_repeat(self, path, run):
+        nodes = 2 if "-2n-" in path.parent.name else 1
+        for attempt in (1, 2):
+            trial = run if attempt == 1 else self.root / "calibration/retry" / path.parent.name / run.name
+            self.step(nodes, trial / "train.log", "scripts/e1_grid.py", "worker", path, trial, "--iters", 10,
+                      env={"SOFT_INDEX_CACHE_POLICY": self.index_cache_policy})
+            if self.dry:
+                return
+            try:
+                validate_profiles(trial, path, nodes)
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+                print(f"Calibration profile rejected on attempt {attempt}: {error}", file=sys.stderr, flush=True)
+                write_json(trial / "rejected.json", dict(attempt=attempt, error=str(error)))
+                if attempt == 2:
+                    raise ValueError(f"invalid profiles after retry: {trial}") from error
+                print("Retrying only", path.parent.name, run.name, flush=True)
+                continue
+            if attempt == 2:
+                # Retain both sets of rank files. Never reuse a rendezvous marker.
+                rejected = self.root / "calibration/rejected" / path.parent.name / run.name
+                rejected.parent.mkdir(parents=True, exist_ok=True)
+                run.rename(rejected)
+                trial.rename(run)
+            (run / "done").touch(exist_ok=False)
+            return
+
     def calibration(self):
         out = self.root / "calibration"
         grid = "scripts/e1_grid.py"
@@ -181,11 +223,7 @@ class Collection:
         for path in paths:
             for repeat in range(1, 2 if path.parent.name.startswith("holdout") else 3):
                 run = out / "raw" / path.parent.name / f"r{repeat}"
-                self.step(2 if "-2n-" in path.parent.name else 1, run / "train.log",
-                          grid, "worker", path, run, "--iters", 10,
-                          env={"SOFT_INDEX_CACHE_POLICY": self.index_cache_policy})
-                if not self.dry:
-                    (run / "done").touch()
+                self.calibration_repeat(path, run)
         self.step(1, out / "fit.log", "scripts/e1_fit.py", "--root", out)
         probes = out / "probes"
         bw, pg = probes / "p2p_bw.json", probes / "pg_cost.log"
@@ -415,6 +453,8 @@ def run_matrix(suite, parts):
         if not suite.dry:
             print(part, "FAILED" if failed else "OK", round(report["elapsed_s"], 1), "s", flush=True)
             archive(suite.root, part)
+            if part == "calibration" and failed:
+                break
     if suite.failures:
         raise SystemExit(f"Failed: {list(suite.failures)}")
 
