@@ -36,12 +36,25 @@ def local_state(model, optimizer):
     return logical, storages
 
 
-def snapshot(phase, iteration, rank, runtime, model, optimizer, old=None, role=None):
-    logical, current = local_state(model, optimizer)
+def live_old_only_bytes(logical, current, old):
     retained = dict.fromkeys(logical, 0)
     for key, (ref, kind, size) in (old or {}).items():
         if key not in current and not ref.expired():
             retained[kind] += size
+    return retained
+
+
+def report_release(iteration, rank, model, optimizer, old, allocator):
+    """Verify replaced ranks once, after commit, without a device or rank barrier."""
+    logical, current = local_state(model, optimizer)
+    retained = live_old_only_bytes(logical, current, old)
+    print(json.dumps(dict(event="recovery_state_release", iteration=iteration, rank=rank,
+                          live_old_only_storage_bytes=retained, **allocator)), flush=True)
+
+
+def snapshot(phase, iteration, rank, runtime, model, optimizer, old=None, role=None):
+    logical, current = local_state(model, optimizer)
+    retained = live_old_only_bytes(logical, current, old)
     stage = runtime.metadata.stage_rank
     layout = runtime.topology.layout
     slot = layout.get_replica(stage.replica_id).stages[stage.stage_id]

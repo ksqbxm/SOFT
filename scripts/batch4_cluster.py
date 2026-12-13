@@ -17,8 +17,9 @@ sys.path[:0] = [str(ROOT / "experiments/e2e_eval"), str(ROOT)]
 
 import launcher
 import preflight
-from config import (ENV, IMAGE, MODELS, RECOVERY_PROBE_ENV, external_dir,
-                    generate, layout, read_json, source_identity, write_json)
+from config import (ATOMIC, ENV, IMAGE, MODELS, RECOVERY_PROBE_ENV,
+                    external_dir, generate, layout, read_json, source_identity,
+                    write_json)
 
 RUNS = Path("/public/home/qianyj1/harry/lxh/e2e_runs")
 
@@ -44,15 +45,16 @@ def new_output(path, dry):
 CONSTRUCTION = ("serial-all", "parallel-all", "serial-used", "parallel-used", "topo-dump", "topo-reuse")
 ABORT = ("control", "parallel-abort", "defer-abort", "parallel-defer-abort")
 PHASE_A = ("groups", "c5", "s15", "b7")
-NODE_COUNTS = dict(groups=8, c5=8, s15=4, b7=4, calibration=2)
+COMPARISONS = {"baseline32": 4, "prod32": 4, "prod64": 8, "pin-resihp": 4, "pin-top1": 4}
+NODE_COUNTS = dict(groups=8, c5=8, s15=4, b7=4, calibration=2, **COMPARISONS)
 
 
 def parse_parts(value):
     if value == "all":
         return (*PHASE_A, "calibration")
-    parts = tuple(value.split(","))
+    parts = tuple("pin-resihp" if name == "pinresihp" else name for name in value.split(","))
     if len(set(parts)) != len(parts) or not set(parts) <= NODE_COUNTS.keys():
-        raise argparse.ArgumentTypeError("select distinct stages from groups,c5,s15,b7,calibration")
+        raise argparse.ArgumentTypeError("select distinct stages from " + ",".join(NODE_COUNTS))
     return parts
 
 
@@ -115,6 +117,9 @@ class Collection:
         self.index_cache_policy = "build" if getattr(args, "build_missing_index", False) else "require"
         self.root = new_output(args.output, self.dry)
         self.plan, self.failures = [], {}
+        self.overlap = getattr(args, "overlap", None)
+        self.library = (getattr(args, "calibration_root", None) or self.root / "calibration/library").resolve()
+        self.baseline_s = None
         count = max(NODE_COUNTS[part] for part in args.only)
         if not self.dry:
             for path in (ROOT, self.root):
@@ -160,16 +165,17 @@ class Collection:
     def calibration(self):
         out = self.root / "calibration"
         grid = "scripts/e1_grid.py"
-        self.step(1, out / "generate.log", grid, "generate", out / "grid", "--hbm-gib", 36)
-        if self.dry:
-            paths = [out / "grid" / f"example-{n}n-000/layout.json" for n in (1, 2)]
-        else:
-            paths = map(Path, (out / "layouts.txt").read_text().splitlines())
+        self.step(1, out / "generate.log", grid, "generate", out / "grid", "--hbm-gib", 36, "--reduced")
+        paths = [out / "grid" / name / "layout.json"
+                 for name in ("fitting-1n-A", "fitting-2n-B", "fitting-2n-C", "holdout-2n-D")]
+        if not self.dry and list(map(Path, (out / "layouts.txt").read_text().splitlines())) != paths:
+            raise ValueError("unexpected reduced calibration grid")
         for path in paths:
-            for repeat in range(1, 4):
+            for repeat in range(1, 2 if path.parent.name.startswith("holdout") else 3):
                 run = out / "raw" / path.parent.name / f"r{repeat}"
                 self.step(2 if "-2n-" in path.parent.name else 1, run / "train.log",
-                          grid, "worker", path, run, "--iters", 10)
+                          grid, "worker", path, run, "--iters", 10,
+                          env={"SOFT_INDEX_CACHE_POLICY": self.index_cache_policy})
                 if not self.dry:
                     (run / "done").touch()
         self.step(1, out / "fit.log", "scripts/e1_fit.py", "--root", out)
@@ -181,6 +187,30 @@ class Collection:
         self.step(1, out / "build.log", "scripts/build_calibration_library.py",
                   "--e1-fit-json", out / "e1_fit.json", "--timer-diff-json", out / "timer_diff.json",
                   "--p2p-bw-json", bw, "--pg-cost-log", pg, "--root", out / "library")
+
+    def comparison(self, part, pin):
+        from scripts.pinresihp_report import summarize
+
+        if not self.dry and ("calibration" in self.failures or not any(self.library.glob("calibration_*.json"))):
+            raise ValueError(f"no successful calibration available at {self.library}")
+        world = 8 * COMPARISONS[part]
+        directory = self.root / part / (pin or "auto")
+        case = "no_fault" if part == "baseline32" else "single_gpu"
+        manifest = generate(directory, world, 1, ATOMIC, models=("8b",), cases=(case,),
+                            comparison_library=self.library, comparison_overlap=self.overlap,
+                            pin_resihp=pin, index_cache_policy=self.index_cache_policy)
+        path, = map(Path, read_json(manifest)["runs"])
+        result = launcher.run_spec(path, self.job, ",".join(self.nodes[:world//8]), dry_run=self.dry)
+        self.plan.append(dict(spec=str(path), result=result))
+        if self.dry:
+            return
+        if result["status"] != "ok":
+            raise ValueError(str(result))
+        report = summarize(Path(result["run_dir"]), self.baseline_s)
+        if case == "no_fault":
+            self.baseline_s = report["step_s"]
+        write_json(directory / "comparison.json", report)
+        print("Comparison", directory / "comparison.json", report, flush=True)
 
     def groups(self, world, mode):
         base = self.root / "groups" / str(world)
@@ -303,12 +333,25 @@ def main():
     parser.add_argument("--only", type=parse_parts, default=PHASE_A,
                         help="ordered comma-separated stages, default groups,c5,s15,b7")
     parser.add_argument("--soft-only", action="store_true", help="skip the two native S15 checkpoint controls")
+    parser.add_argument("--calibration-root", type=Path, help="existing successful calibration/library for standalone runs")
+    parser.add_argument("--overlap", choices=("on", "off", "ask"), help="explicit S15 choice for production and pins")
     parser.add_argument("--build-missing-index", action="store_true",
                         help="permit rank 0 to build a missing shared index after logging its path and key")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--checked-run", action="store_true")
     args = parser.parse_args()
+    comparisons = [name for name in args.only if name in COMPARISONS]
+    if comparisons:
+        if "calibration" in args.only:
+            if args.calibration_root or args.only.index("calibration") > args.only.index(comparisons[0]):
+                parser.error("run calibration before production and pins without --calibration-root")
+        elif not args.calibration_root:
+            parser.error("specify --calibration-root or run calibration first in --only")
+        if args.overlap == "ask":
+            args.overlap = input("S15 selected overlap (on/off): ").strip()
+        if args.overlap not in ("on", "off"):
+            parser.error("set --overlap on or off according to S15")
     if args.output is None:
         suffix = "_preview" if args.dry_run else ""
         args.output = RUNS / f"soft_b4_{date.today():%Y%m%d}{suffix}"
@@ -339,7 +382,7 @@ def main():
 
 
 def dataset_preflight(suite, parts):
-    if {"c5", "b7", "s15"}.intersection(parts):
+    if {"c5", "b7", "s15", "calibration", *COMPARISONS}.intersection(parts):
         log = suite.root / "preflight" / "helpers.log"
         print("Checking dataset helpers in the training image", log, flush=True)
         suite.step(1, log, "experiments/e2e_eval/dataset_helpers.py")
@@ -364,6 +407,10 @@ def run_matrix(suite, parts):
 def run_part(suite, part):
     if part == "calibration":
         suite.collect("calibration", suite.calibration)
+    elif part in COMPARISONS:
+        pins = {"pin-resihp": ("equal", "optimal"), "pin-top1": ("top1",)}.get(part, (None,))
+        for pin in pins:
+            suite.collect(f"{part}/{pin or 'auto'}", suite.comparison, part, pin)
     elif part == "groups":
         for world in (32, 64):
             for mode in (*CONSTRUCTION, *ABORT):

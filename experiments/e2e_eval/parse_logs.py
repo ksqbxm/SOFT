@@ -863,6 +863,9 @@ def atomic_evidence(spec, run, result):
     result["fault_steps"] = [f["inject_step"] for f in spec["faults"]]
     result["workload_id"] = digest(spec["contract"])
     result["kind"] = "validation" if spec["case_id"] == "continuous4" else "atomic"
+    if "comparison_overlap" in spec:
+        result.update(kind="resihp_comparison", pin_resihp=spec.get("pin_resihp"),
+                      comparison_overlap=spec["comparison_overlap"])
     if spec["method"] == "soft" and spec["faults"]:
         observed, split = set(), set()
         rebuilt = defaultdict(set)

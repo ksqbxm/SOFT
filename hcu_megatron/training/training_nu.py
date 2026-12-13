@@ -84,10 +84,11 @@ from megatron.core.nonuniform_parallel_layout import (
 from megatron.core.nonuniform_parallel_migration import (DONOR, INTRA_REPLICA,
                                                          SELF)
 from megatron.core.nonuniform_parallel_recovery_landing import (
-    land_recovered_model_optimizer, prepare_recovery_transfer)
+    land_recovered_model_optimizer, prepare_recovery_transfer,
+    release_retired_state)
 from megatron.core.nonuniform_parallel_recovery_policy import (
     NonuniformParallelPrototypeFaultEvent, RecoveryAction,
-    build_recovery_microbatch_plans, unavailable_source_ranks)
+    unavailable_source_ranks)
 from megatron.core.nonuniform_parallel_recovery_transfer import \
     launch_async_segments
 from megatron.core.num_microbatches_calculator import (
@@ -124,6 +125,7 @@ from megatron.core.transformer.moe.paged_stash import PagedStashRunner
 
 from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import (
     decide_recovery, decide_recovery_via_store, validate_recovery_startup)
+from hcu_megatron.training.recovery_memory import local_state, report_release
 
 try:
     from megatron.core.transformer.moe.router_trace import (
@@ -722,6 +724,18 @@ def pretrain(
 
         iteration = 0
         args.curr_iteration = iteration
+
+        def install_recovery_state(result):
+            # The suspended pretrain frame otherwise owns the original Adam
+            # moments through both optimizer and scheduler until train returns.
+            nonlocal model, optimizer, opt_param_scheduler, model_cfg, p2p_communicator, pg_collection
+            model = result.model
+            optimizer = result.optimizer
+            opt_param_scheduler = result.opt_param_scheduler
+            model_cfg = result.config
+            p2p_communicator = result.p2p_communicator
+            pg_collection = result.pg_collection
+
         if args.do_train and (args.train_iters or 0) > 0:
             iteration, num_floating_point_operations_so_far = train(
                 forward_step_func,
@@ -741,6 +755,7 @@ def pretrain(
                 cfg_container=cfg_container,
                 model_type=model_type,
                 model_provider=model_provider,
+                install_recovery_state=install_recovery_state,
             )
 
         print_datetime('after training is done')
@@ -2158,6 +2173,7 @@ class NonuniformParallelRecoveryResult(NamedTuple):
     model_pg_collection: Any
     recovery_step_state: RecoveryStepState | None
     rank_active: bool
+    retired_storages: dict | None = None
 
 
 def _run_nonuniform_parallel_prototype_elastic_recovery(
@@ -2286,13 +2302,10 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
         namespace=_ACTIVE_PROCESS_GROUP_NAMESPACE,
     )
     rebuild_set: frozenset[int] = frozenset()
-    recovery_microbatch_plans = None
+    if decision.planner_microbatch_plans:
+        raise RuntimeError('normal recovery cannot use a donor-only microbatch plan')
     if decision.action is RecoveryAction.RECONFIGURE:
         rebuild_set = rebuild_target_replica_ids(decision.source_layout, decision.target_layout)
-        if rebuild_set:
-            recovery_microbatch_plans = build_recovery_microbatch_plans(
-                decision, args.micro_batch_size
-            )
 
     target_runtime = NonuniformParallelRuntime.from_topology(
         target_topology,
@@ -2425,10 +2438,8 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
             report = transfer_handle.report
             _rebind_nonuniform_parallel_optimizer_process_groups(optimizer, target_runtime)
 
-    # With no unchanged replica, migration is synchronous on every survivor.
-    # All replicas must now train the SAME unconsumed window normally. An
-    # all-zero Adam step would still update momentum/weights and lose a batch.
-    overlap_recovery = bool(recovery_microbatch_plans)
+    retired_model = tuple(model) if optimizer is not source_optimizer else ()
+    retired_config = config
     model[:] = rebuilt_model
     _refresh_nonuniform_parallel_args_after_recovery(args, target_runtime)
     _refresh_nonuniform_parallel_model_config_after_recovery(cfg_container, target_runtime)
@@ -2437,9 +2448,8 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
     config.grad_scale_func = optimizer.scale_loss
     config.timers = get_timers()
     config.finalize_model_grads_func = target_runtime.finalize_model_grads
-    target_runtime.rebuild_grad_sync_plan_after_recovery(
-        model, defer_sequence_hash=overlap_recovery
-    )
+    args.finalize_model_grads_func = target_runtime.finalize_model_grads
+    target_runtime.rebuild_grad_sync_plan_after_recovery(model, defer_sequence_hash=False)
     _refresh_train_step_model_hooks(args, config, model)
     pg_collection = target_runtime.pg_collection
     model_pg_collection = target_runtime.pg_collection
@@ -2450,17 +2460,24 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
     forward_backward_func = _rebuild_forward_backward_func_after_nonuniform_parallel_recovery(
         args, pg_collection
     )
-    if not overlap_recovery:
-        # Every replica trains this step normally, including full-world rebuilds
-        # and ownership-preserving RECONFIGURE. Never retain destroyed groups.
-        _nonuniform_parallel_recovery_barrier(tuple(repaired_layout.active_ranks), recovery_group)
-        get_rerun_state_machine().set_reduction_group(recovery_group)
-    # The timers' barrier group must never keep pointing at a process group
-    # the world rebuild just destroyed — a second fault's recovery step would
-    # barrier on it. Point it at the new recovery group immediately (the
-    # overlap path refines it to the new active group after the catch-up
-    # step at the train_step tail).
+    # The first unconsumed window uses the permanent split on every replica.
+    # Complete migration and verify the new sync plan before training resumes.
+    _nonuniform_parallel_recovery_barrier(tuple(repaired_layout.active_ranks), recovery_group)
+    get_rerun_state_machine().set_reduction_group(recovery_group)
     get_timers().set_barrier_group(recovery_group)
+    old_runtime.release_grad_sync_plan()
+    retired_storages = None
+    if retired_model:
+        _, retired_storages = local_state(retired_model, source_optimizer)
+        release_retired_state(retired_model, model, source_optimizer, optimizer)
+        if retired_config is not config:
+            # The launcher's initial P2P communicator keeps this config alive.
+            # Bound methods would otherwise pin its DDP and optimizer.
+            retired_config.no_sync_func = None
+            retired_config.grad_sync_func = None
+            retired_config.param_sync_func = None
+            retired_config.grad_scale_func = None
+            retired_config.finalize_model_grads_func = None
     if decision.action is RecoveryAction.RETIRE_REPLICA:
         print_rank_0(
             f"nonuniform parallel prototype retired replicas at iteration {iteration}: {decision.reason}"
@@ -2482,41 +2499,15 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
         normal_microbatch_plan = repaired_layout.microbatch_plan(
             target_runtime.metadata.stage_rank.replica_id, args.micro_batch_size
         )
-    if not overlap_recovery:
-        # Once all transfers complete, every replica contributes real gradients.
-        recovery_step_state = RecoveryStepState(
-            iteration=iteration,
-            membership_epoch=target_epoch,
-            role=RecoveryStepRole.NORMAL,
-            rebuild_target_replica_ids=frozenset(),
-            normal_microbatch_plan=normal_microbatch_plan,
-            recovery_microbatch_plan=None,
-            timings_ns=recovery_timings_ns,
-        )
-    else:
-        assert recovery_microbatch_plans is not None
-        assert report is not None
-        local_replica_id = target_runtime.metadata.stage_rank.replica_id
-        if local_replica_id in rebuild_set:
-            recovery_step_state = RecoveryStepState(
-                iteration=iteration,
-                membership_epoch=target_epoch,
-                role=RecoveryStepRole.ZERO_GRADIENT_PARTICIPANT,
-                rebuild_target_replica_ids=rebuild_set,
-                normal_microbatch_plan=normal_microbatch_plan,
-                recovery_microbatch_plan=None,
-                timings_ns=recovery_timings_ns,
-            )
-        else:
-            recovery_step_state = RecoveryStepState(
-                iteration=iteration,
-                membership_epoch=target_epoch,
-                role=RecoveryStepRole.HEALTHY_CONTRIBUTOR,
-                rebuild_target_replica_ids=rebuild_set,
-                normal_microbatch_plan=normal_microbatch_plan,
-                recovery_microbatch_plan=recovery_microbatch_plans[local_replica_id],
-                timings_ns=recovery_timings_ns,
-            )
+    recovery_step_state = RecoveryStepState(
+        iteration=iteration,
+        membership_epoch=target_epoch,
+        role=RecoveryStepRole.NORMAL,
+        rebuild_target_replica_ids=frozenset(),
+        normal_microbatch_plan=normal_microbatch_plan,
+        recovery_microbatch_plan=None,
+        timings_ns=recovery_timings_ns,
+    )
     return NonuniformParallelRecoveryResult(
         model=model,
         optimizer=optimizer,
@@ -2528,6 +2519,7 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
         model_pg_collection=model_pg_collection,
         recovery_step_state=recovery_step_state,
         rank_active=True,
+        retired_storages=retired_storages,
     )
 
 
@@ -2624,6 +2616,7 @@ def train(
     cfg_container: PretrainConfigContainer | None = None,
     model_type: ModelType | None = None,
     model_provider=None,
+    install_recovery_state=None,
 ):
     """Training function: run train_step desired number of times, run validation, checkpoint.
 
@@ -2766,6 +2759,7 @@ def train(
     # Turn on training mode which enables dropout.
     for model_module in model:
         model_module.train()
+    del model_module  # A loop-local reference would pin the initial DDP wrapper.
 
     model_pg_collection = get_attr_wrapped_model(model[0], "pg_collection")
 
@@ -3107,6 +3101,7 @@ def train(
                 model_provider=model_provider,
                 checkpointing_context=checkpointing_context,
             )
+            replaced_optimizer = recovery_result.optimizer is not optimizer
             model = recovery_result.model
             optimizer = recovery_result.optimizer
             opt_param_scheduler = recovery_result.opt_param_scheduler
@@ -3119,6 +3114,17 @@ def train(
             if not recovery_result.rank_active:
                 _terminate_nonuniform_parallel_prototype_rank()
                 break
+            if install_recovery_state is not None:
+                install_recovery_state(recovery_result)
+            if replaced_optimizer:
+                # Both train frames now point to the new optimizer. Reclaim
+                # old autograd cycles before returning unused allocator blocks.
+                release_allocator = dict(allocated_before_gc=torch.cuda.memory_allocated(),
+                                         reserved_before_gc=torch.cuda.memory_reserved())
+                gc.collect()
+                torch.cuda.empty_cache()
+                release_allocator.update(allocated_after_gc=torch.cuda.memory_allocated(),
+                                         reserved_after_gc=torch.cuda.memory_reserved())
             train_data_iterator = _activate_nonuniform_parallel_recovery_step_data_path(
                 args=args,
                 config=config,
@@ -3412,6 +3418,10 @@ def train(
         )
         if committed_state is not None:
             finish_deferred_recovery_aborts(committed_state.membership_epoch)
+            if recovery_result.retired_storages is not None:
+                report_release(iteration, args.rank, model, optimizer,
+                               recovery_result.retired_storages, release_allocator)
+                recovery_result.retired_storages.clear()
         if trace_memory and committed_state is not None:
             peak_role = committed_state.role.value
             memory_snapshot("after_commit", iteration, args.rank, get_active_nonuniform_parallel_runtime(),

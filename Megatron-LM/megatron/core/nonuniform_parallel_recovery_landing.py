@@ -52,7 +52,7 @@ from megatron.core.optimizer.optimizer import (
     copy_optimizer_param_metadata,
 )
 
-__all__ = ["DDPBuildSpec", "land_recovered_model_optimizer", "prepare_recovery_transfer"]
+__all__ = ["DDPBuildSpec", "land_recovered_model_optimizer", "prepare_recovery_transfer", "release_retired_state"]
 
 
 @dataclass(frozen=True)
@@ -292,6 +292,42 @@ def _unwrap_ddp_wrapped_model_chunk(model_chunk: torch.nn.Module) -> torch.nn.Mo
     if _is_ddp_like_wrapper(model_chunk):
         return model_chunk.module
     return model_chunk
+
+
+def release_retired_state(
+    retired: Sequence[torch.nn.Module],
+    live: Sequence[torch.nn.Module],
+    source_optimizer: Any,
+    target_optimizer: Any,
+) -> None:
+    """Release a replaced replica after all transfers and target validation.
+
+    Clear owning references only. Never resize a storage, since a live view
+    may still own it. An unchanged replica must not enter this path.
+    """
+    old = _resolve_float16_optimizer(source_optimizer)
+    new = _resolve_float16_optimizer(target_optimizer)
+    if (old is new or old.optimizer is new.optimizer
+            or old.optimizer.state is new.optimizer.state
+            or old.optimizer.param_groups is new.optimizer.param_groups):
+        raise RuntimeError("refusing to release the active optimizer")
+    live_ids = {id(p) for chunk in live for p in chunk.parameters()}
+    if any(id(p) in live_ids for chunk in retired for p in chunk.parameters()):
+        raise RuntimeError("refusing to release active model parameters")
+
+    _clear_old_wrapper_references(retired)
+    for chunk in retired:
+        for param in chunk.parameters():
+            _clear_stale_parameter_references(param)
+    old.optimizer.state.clear()
+    old.optimizer.param_groups.clear()
+    old.float16_groups.clear()
+    old.fp32_from_float16_groups.clear()
+    old.fp32_from_fp32_groups.clear()
+    for owner in (source_optimizer, old):
+        if hasattr(owner, "model_chunks"):
+            # Some optimizers point at the same list updated by train in place.
+            owner.model_chunks = []
 
 
 def _clear_old_wrapper_references(model_chunks: Sequence[torch.nn.Module]) -> None:

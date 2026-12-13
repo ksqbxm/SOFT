@@ -67,7 +67,7 @@
     "p2p_idle_bytes_per_s": 40000000000.0
   },
   "memory": {
-    "resident_fraction": 1.0
+    "resident_fraction": 0.0
   },
   "pipeline": {},
   "recovery": {

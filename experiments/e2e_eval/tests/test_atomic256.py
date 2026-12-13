@@ -460,7 +460,8 @@ def test_pg_rebuild_drains_retired_groups_before_allocation(timed_out):
         _abort_retired_process_groups_async=lambda: calls.append("abort"),
         _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK=Lock(),
         _NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS=[thread],
-        time=SimpleNamespace(monotonic=lambda: 0),
+        time=SimpleNamespace(monotonic=lambda: 0, perf_counter_ns=lambda: 0),
+        json=json,
         torch=SimpleNamespace(
             cuda=SimpleNamespace(is_available=lambda: True, empty_cache=lambda: calls.append("empty"))
         ),

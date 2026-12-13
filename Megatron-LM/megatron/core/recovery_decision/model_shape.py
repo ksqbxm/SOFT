@@ -114,7 +114,7 @@ class ReplicaStageMemoryEstimator:
 
     def __init__(
         self, model, num_layers, *, seq_length=2048, micro_batch_size=1,
-        source=None, resident_fraction=None,
+        source=None, resident_fraction=0.0,
     ):
         self.model = model
         self.num_layers = num_layers
@@ -126,8 +126,6 @@ class ReplicaStageMemoryEstimator:
         self.b7 = (source is not None and model == QWEN3_8B_SHAPE and num_layers == 36
                    and seq_length == 2048 and micro_batch_size == 1)
         self.hbm_budget_fraction = 0.85 if self.b7 else 1.0
-        if resident_fraction is None:
-            resident_fraction = 1.0 if self.b7 else 0.0
         if not 0 <= resident_fraction <= 1:
             raise ValueError("resident_fraction must be in [0, 1]")
         if source is not None and resident_fraction:
@@ -160,12 +158,12 @@ class ReplicaStageMemoryEstimator:
                           stage.layer_end == self.num_layers, inflight, resident)
 
     def _peak(self, layers, tp, first, last, inflight, resident):
-        # B7 residual fit in MiB: +160 per TP2 layer in flight (+80 at TP4),
-        # plus runtime workspace. These are aggregate costs, not named buffers.
+        # B7 least-squares residuals after subtracting old-only storage;
+        # see test_b7_memory.py. Live migration buffers are a separate phase.
         extra = 0
         if self.b7:
-            workspace_mib = 2816 if first or last else 1536
-            extra = (workspace_mib + 320 * layers * inflight / tp) * 2**20
+            workspace_mib = 2926 if first or last else 1701
+            extra = (workspace_mib + 292 * layers * inflight / tp) * 2**20
         return extra + stage_memory_bytes(
             layers, tp, first=first, last=last, model=self.model,
             seq_length=self.seq_length, micro_batch_size=self.micro_batch_size,

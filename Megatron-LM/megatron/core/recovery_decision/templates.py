@@ -341,6 +341,18 @@ def shrink_idle(source, failed, legal_tps, ranks_per_node):
     yield canonical_spec(base)
 
 
+def proportional_shrink_idle(source, failed, legal_tps, ranks_per_node):
+    """Rebalance each damaged replica in proportion to its surviving TP widths."""
+    for spec in shrink_idle(source, failed, legal_tps, ranks_per_node):
+        changed = _clone(spec)
+        for replica, row in zip(source.replicas, changed):
+            if not failed.isdisjoint(replica.ranks):
+                groups = [stage[3] for stage in row[2]]
+                layers = _layer_split([len(group) for group in groups], source.num_layers)
+                row[2] = _stages_for_groups(groups, layers)
+        yield canonical_spec(changed)
+
+
 def cost_repartitions(source, failed, legal_tps, ranks_per_node, stage_cost, stop, keep=8, layer_caps=None):
     """Rank bounded layer/width orderings by their service-time bottleneck."""
     damaged_ids = {r.replica_id for r in source.replicas if not failed.isdisjoint(r.ranks)}

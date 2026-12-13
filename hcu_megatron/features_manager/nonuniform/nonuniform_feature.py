@@ -70,7 +70,7 @@ class NonuniformParallelFeature(AbstractFeature):
             '--nonuniform-overlap-grad-reduce',
             choices=('on', 'off'),
             default='on',
-            help='Overlap nonuniform gradient reduction with backward. Use off for no-fault A/B only.',
+            help='Overlap nonuniform gradient reduction with backward. With off, synchronize during gradient finalization.',
         )
         group.add_argument(
             '--nonuniform-parallel-profile-timers',
@@ -254,8 +254,6 @@ class NonuniformParallelFeature(AbstractFeature):
             not args.decrease_batch_size_if_needed
         ), '--nonuniform-parallel-layout does not support decrease_batch_size_if_needed'
         args.overlap_grad_reduce = getattr(args, 'nonuniform_overlap_grad_reduce', 'on') == 'on'
-        if not args.overlap_grad_reduce and getattr(args, 'nonuniform_parallel_prototype_elastic_config', None):
-            raise ValueError("zero-gradient recovery requires nonuniform gradient overlap")
         assert (
             args.transformer_impl != 'transformer_engine'
         ), (

@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 from megatron.core.distributed import param_and_grad_buffer as mcore
+from megatron.core.distributed.distributed_data_parallel import \
+    DistributedDataParallel as DDP
 from megatron.core.nonuniform_parallel_p2p import \
     NonuniformPipelineCommunicator
 from megatron.core.timers import Timers
@@ -38,13 +40,32 @@ def test_grad_overlap_keeps_p2p_overlap(monkeypatch, choice, enabled):
         num_layers_per_virtual_pipeline_stage=None, num_virtual_stages_per_pipeline_rank=None,
         cuda_graph_impl="none", optimizer_cuda_graph=False,
     )
+    if not enabled:
+        args.nonuniform_parallel_prototype_elastic_config = "elastic.yaml"
     feature._validate_nonuniform_parallel_args(args)
     assert args.overlap_grad_reduce is enabled
     assert args.overlap_p2p_comm is True
-    if not enabled:
-        args.nonuniform_parallel_prototype_elastic_config = "elastic.yaml"
-        with pytest.raises(ValueError, match="zero-gradient recovery"):
-            feature.pre_validate_args(args)
+
+
+def test_sync_recovery_drains_zero_buckets_once_at_finalize():
+    launches = []
+    group = SimpleNamespace(grad_reduce_handle=None, reset=lambda: None,
+                            finish_grad_sync=lambda **kw: launches.append(kw))
+    model = SimpleNamespace(config=SimpleNamespace(), ddp_config=SimpleNamespace(overlap_grad_reduce=False),
+                            bucket_groups=[group], expert_parallel_bucket_groups=[],
+                            buffers=[], expert_parallel_buffers=[], params_with_grad=[])
+    for _ in range(2):
+        DDP.zero_grad_buffer(model)
+        assert not DDP.has_valid_grad_ready_count_baseline(model)
+        DDP.start_zero_grad_sync(model)
+        assert not DDP.has_valid_grad_ready_count_baseline(model)
+        with pytest.raises(RuntimeError, match="immediately before"):
+            DDP.start_zero_grad_sync(model)
+        DDP.finish_grad_sync(model)
+        assert DDP.has_valid_grad_ready_count_baseline(model)
+    assert launches == [{"force_all_reduce": False}] * 2
+    DDP.finish_grad_sync(model)
+    assert not DDP.has_valid_grad_ready_count_baseline(model)
 
 
 @pytest.mark.parametrize("module", [mcore, hcu])

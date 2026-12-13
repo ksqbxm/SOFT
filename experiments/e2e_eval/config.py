@@ -211,9 +211,20 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
         raise ValueError("unsupported world size or method")
     if m != model_preset(spec["model_name"], world, spec["mode"]):
         raise ValueError("model differs from the reference topology or dimensions")
+    comparison = "comparison_overlap" in spec
+    if comparison or "pin_resihp" in spec or "recovery_calibration_root" in spec:
+        if (spec.get("comparison_overlap") not in ("off", "on") or not atomic
+                or world not in (32, 64) or spec["method"] != "soft"
+                or spec["model_name"] != "8b" or spec["case_id"] not in ("no_fault", "single_gpu")
+                or spec.get("diagnostic") or not Path(spec.get("recovery_calibration_root", "")).is_absolute()
+                or spec.get("reference_mtti_s") != 1800):
+            raise ValueError("invalid ResiHP comparison configuration")
+        if "pin_resihp" in spec and (world != 32 or spec["case_id"] != "single_gpu"
+                                     or spec["pin_resihp"] not in ("equal", "optimal", "top1")):
+            raise ValueError("invalid ResiHP layout pin")
     if spec.get("index_cache_policy", "require") != "require" and not (
-            spec["index_cache_policy"] == "build" and spec.get("diagnostic") and spec["mode"] == "smoke"):
-        raise ValueError("building missing indices requires an explicit smoke diagnostic")
+            spec["index_cache_policy"] == "build" and (comparison or (spec.get("diagnostic") and spec["mode"] == "smoke"))):
+        raise ValueError("building missing indices requires an explicit smoke diagnostic or ResiHP comparison")
     legacy = historical and "reference_mtti_s" not in spec
     expected_env = dict(ENV)
     if spec.get("diagnostic") and not legacy and spec["mode"] == "smoke" and spec["method"] == "soft":
@@ -316,7 +327,8 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
              models: tuple = tuple(MODELS), methods: tuple = METHODS, cases: tuple = CASES,
              seed: int = 1234, fault_seed: int = 1234, reference_mtti_s: int = 1800,
              calibration_mode: str = "require", diagnostic: bool = False, s15_overlap=None,
-             index_cache_policy: str = "require") -> Path:
+             index_cache_policy: str = "require", comparison_library: Path | None = None,
+             comparison_overlap: str | None = None, pin_resihp: str | None = None) -> Path:
     """Generate a de-duplicated matrix; JSON files are also valid YAML."""
     output = external_dir(output)
     if world not in WORLD_SIZES or repeats < 1 or mode not in ("formal", "smoke", ATOMIC):
@@ -355,6 +367,10 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                                 reference_mtti_s=reference_mtti_s, recovery_mtti_seconds=reference_mtti_s * (256 // world),
                                 recovery_calibration_mode=calibration_mode, diagnostic=diagnostic,
                                 index_cache_policy=index_cache_policy)
+                    if comparison_library is not None:
+                        spec.update(comparison_overlap=comparison_overlap, recovery_calibration_root=str(comparison_library))
+                    if pin_resihp is not None:
+                        spec["pin_resihp"] = pin_resihp
                     if s15_overlap is not None:
                         spec["s15_overlap"] = s15_overlap
                     spec["initial_layer_ranges"] = spec_ranges(spec)
@@ -406,7 +422,8 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
         args += ["--lr-decay-iters", "18"]
     if spec["method"] == "soft":
         args += ["--nonuniform-parallel-layout", str(config_dir / "layout.json"),
-                 "--recovery-engine", "planner", "--recovery-calibration-root", str(CALIBRATION_ROOT),
+                 "--recovery-engine", "planner",
+                 "--recovery-calibration-root", str(spec.get("recovery_calibration_root", CALIBRATION_ROOT)),
                  "--recovery-calibration-mode", spec["recovery_calibration_mode"],
                  "--recovery-mtti-seconds", str(spec["recovery_mtti_seconds"])]
         if spec.get("diagnostic"):
@@ -414,8 +431,8 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
             args += ["--timing-log-level", "2", "--timing-log-option", "all",
                      "--nonuniform-parallel-profile-timers",
                      "--nonuniform-parallel-profile-timers-output", str(output)]
-            if spec.get("env", {}).get("NU_DISABLE_GRAD_OVERLAP") == "1":
-                args += ["--nonuniform-overlap-grad-reduce", "off"]
+        if spec.get("comparison_overlap") == "off" or spec.get("env", {}).get("NU_DISABLE_GRAD_OVERLAP") == "1":
+            args += ["--nonuniform-overlap-grad-reduce", "off"]
         if spec["faults"]:
             args += ["--nonuniform-parallel-prototype-elastic-config", str(config_dir / "faults.json")]
     elif "s15_overlap" in spec:
@@ -450,13 +467,14 @@ def validate_train_argv(spec: dict, args: list[str]) -> None:
         return
     options = [token.partition("=")[0] for token in args]
     overlap_option = "--nonuniform-overlap-grad-reduce"
-    disabled = spec.get("env", {}).get("NU_DISABLE_GRAD_OVERLAP") == "1"
+    disabled = spec.get("comparison_overlap") == "off" or spec.get("env", {}).get("NU_DISABLE_GRAD_OVERLAP") == "1"
     if options.count(overlap_option) != int(disabled):
         raise ValueError("gradient overlap option conflicts with spec")
     if disabled:
         i = args.index(overlap_option)
-        if args[i+1:i+2] != ["off"] or not spec.get("diagnostic") or spec.get("faults"):
-            raise ValueError("invalid no-fault gradient overlap diagnostic")
+        if args[i+1:i+2] != ["off"] or "--overlap-grad-reduce" in options or (
+                "comparison_overlap" not in spec and (not spec.get("diagnostic") or spec.get("faults"))):
+            raise ValueError("invalid gradient overlap diagnostic")
     if "--disable-jit-fuser" in options:
         raise ValueError("unsupported --disable-jit-fuser")
     if spec["mode"] != "smoke" and any(
@@ -466,7 +484,7 @@ def validate_train_argv(spec: dict, args: list[str]) -> None:
         raise ValueError("diagnostic flags are forbidden during formal evaluation")
     for key, expected in (("--recovery-calibration-mode", spec["recovery_calibration_mode"]),
                           ("--recovery-mtti-seconds", str(spec["recovery_mtti_seconds"])),
-                          ("--recovery-calibration-root", str(CALIBRATION_ROOT))):
+                          ("--recovery-calibration-root", str(spec.get("recovery_calibration_root", CALIBRATION_ROOT)))):
         if options.count(key) != 1:
             raise ValueError(f"expected one {key}")
         i = options.index(key)

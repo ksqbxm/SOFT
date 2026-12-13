@@ -12,10 +12,55 @@ sys.path[:0] = [str(ROOT), str(ROOT / "Megatron-LM")]
 
 from megatron.core.recovery_decision.calibration import hw_digest
 from megatron.core.recovery_decision.layout_gen import (
-    GRID_LAYER_CHOICES, generate_e1_grid_layouts)
-from megatron.core.recovery_decision.model_shape import qwen3_8b_shape
+    GRID_LAYER_CHOICES, generate_e1_grid_layouts, layout_from_spec)
+from megatron.core.recovery_decision.model_shape import (
+    qwen3_8b_shape, replica_stage_memory_estimator)
 
-from experiments.e2e_eval.config import ENV, MODELS, train_argv
+from experiments.e2e_eval.config import ENV, IMAGE, MODELS, train_argv
+from experiments.e2e_eval.dataset_helpers import check
+
+# Nodes and segment order from the reduced plan. Keep the wider groups
+# contiguous within a node, independent of pipeline order.
+REDUCED = {
+    "fitting-1n-A": [(1, 2), (1, 4), (2, 9), (4, 21)],
+    "fitting-2n-B": [(2, 5), (1, 2), (1, 3), (2, 5), (8, 16), (2, 5)],
+    "fitting-2n-C": [(8, 12), (8, 24)],
+    "holdout-2n-D": [(1, 2), (1, 3), (2, 6), (4, 9), (8, 16)],
+}
+
+
+def reduced_layout(name):
+    """Pack a single 36-layer replica with no cross-node TP groups."""
+    stages = REDUCED[name]
+    ranks = {}
+    start = 0
+    for i, (tp, _) in sorted(enumerate(stages), key=lambda r: -r[1][0]):
+        ranks[i] = range(start, start + tp)
+        start += tp
+    spec = []
+    start = 0
+    for i, (tp, count) in enumerate(stages):
+        spec.append((start, start + count, tp, ranks[i]))
+        start += count
+    return layout_from_spec([(0, 32, spec)])
+
+
+def generate_reduced(root, hbm_gib):
+    """Check the B7 activation envelope with zero prior-state residency."""
+    paths = []
+    for name in REDUCED:
+        layout = reduced_layout(name)
+        replica, = layout.replicas
+        estimator = replica_stage_memory_estimator(qwen3_8b_shape(), 36, source=layout, resident_fraction=0)
+        peak = max(estimator.for_replica_stage(s, replica) for s in replica.stages)
+        if peak > hbm_gib * 2**30:
+            raise ValueError(f"{name}: estimated {peak / 2**30:.3f} GiB exceeds {hbm_gib} GiB")
+        print(f"{name} estimated {peak / 2**30:.3f} GiB", flush=True)
+        path = root / name / "layout.json"
+        path.parent.mkdir(parents=True, exist_ok=False)
+        path.write_text(json.dumps(layout.to_dict(), indent=2), encoding="utf-8")
+        paths.append(str(path))
+    return paths
 
 
 def generate(root, hbm_gib):
@@ -50,7 +95,14 @@ def worker(layout, run, iters):
                 recompute=False, mode="smoke", diagnostic=True, seed=1234, faults=[],
                 train_iters=iters, recovery_calibration_mode="build",
                 recovery_mtti_seconds=1800 * 256 // (8 * nodes))
+    if layout.parent.name in REDUCED:
+        check()
+        if raw != reduced_layout(layout.parent.name).to_dict() or iters != 10:
+            raise ValueError("reduced E1 requires the designated layout and ten iterations")
+        spec["index_cache_policy"] = os.environ.setdefault("SOFT_INDEX_CACHE_POLICY", "require")
     args = train_argv(spec, layout.parent, run)
+    if layout.parent.name in REDUCED:
+        args += ["--nonuniform-overlap-grad-reduce", "on", "--nonuniform-parallel-profile-timers-warmup", "3"]
     # The normal tokenizer pads to the layout's TP LCM. Keep the 8b anchor
     # fixed even when calibration deliberately varies that LCM.
     args += ["--padded-vocab-size", "152064"]
@@ -60,10 +112,12 @@ def worker(layout, run, iters):
     if rank == 0:
         context = dict(hw_digest=hw_digest(seq_length=2048, micro_batch_size=1),
                        compile_disable=os.environ["TORCH_COMPILE_DISABLE"], nodes=nodes,
-                       layout=layout.parent.name, argv=args)
+                       layout=layout.parent.name, argv=args, image=IMAGE)
+        if layout.parent.name in REDUCED:
+            context["stages"] = raw["replicas"][0]["stages"]
         (run / "context.json").write_text(json.dumps(context, indent=2), encoding="utf-8")
     subprocess.run([sys.executable, "-m", "torch.distributed.run",
-                    "--nproc-per-node", "8", "--nnodes", str(nodes), "--node-rank", str(rank),
+                    "--max-restarts", "0", "--nproc-per-node", "8", "--nnodes", str(nodes), "--node-rank", str(rank),
                     "--master-addr", os.environ["MASTER_ADDR"],
                     "--master-port", os.environ.get("MASTER_PORT", "29639"),
                     str(ROOT / "pretrain_gpt_nu.py"), *args], cwd=ROOT, check=True)
@@ -75,13 +129,14 @@ if __name__ == "__main__":
     grid = sub.add_parser("generate")
     grid.add_argument("root", type=Path)
     grid.add_argument("--hbm-gib", type=float, required=True)
+    grid.add_argument("--reduced", action="store_true")
     launch = sub.add_parser("worker")
     launch.add_argument("layout", type=Path)
     launch.add_argument("run", type=Path)
     launch.add_argument("--iters", type=int, default=10)
     opts = parser.parse_args()
     if opts.cmd == "generate":
-        paths = generate(opts.root.resolve(), opts.hbm_gib)
+        paths = (generate_reduced if opts.reduced else generate)(opts.root.resolve(), opts.hbm_gib)
         (opts.root.parent / "layouts.txt").write_text("\n".join(paths) + "\n", encoding="utf-8")
     else:
         worker(opts.layout.resolve(), opts.run.resolve(), opts.iters)

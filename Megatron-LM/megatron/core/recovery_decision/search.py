@@ -8,7 +8,7 @@ The cap-check allocator determines microbatches for every evaluated structure.
 
 import itertools
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from megatron.core.nonuniform_parallel_layout import (
     NonuniformParallelLayout,
@@ -34,6 +34,7 @@ from megatron.core.recovery_decision.templates import (
     canonical_spec,
     cost_repartitions,
     drop_damaged,
+    proportional_shrink_idle,
     shrink_idle,
     surgical_candidates,
 )
@@ -337,7 +338,7 @@ class RecoverySearch:
             models.append(replica_time_linear(taus))
         return models
 
-    def evaluate(self, spec, *, full: bool = True) -> CandidateEval | None:
+    def evaluate(self, spec, *, full: bool = True, microbatches=None) -> CandidateEval | None:
         """Exact evaluation: cap-check {b_i}, simulator Q, credited R."""
         num_replicas = len(spec)
         total = self.gbs // self.mbs
@@ -347,7 +348,9 @@ class RecoverySearch:
             [(rid, 1, stages) for rid, _mb, stages in spec]
         )
         models = self._linear_models(skeleton)
-        alloc = allocate_microbatches(models, total)
+        alloc = allocate_microbatches(models, total) if microbatches is None else microbatches
+        if len(alloc) != num_replicas:
+            raise ValueError("expected one microbatch count per replica")
         layout = layout_from_spec(
             [
                 (spec[idx][0], alloc[idx], spec[idx][2])
@@ -362,28 +365,21 @@ class RecoverySearch:
             return None
         plan, weights = planned
         healthy = self._healthy_ids(layout)
-        healthy_models = [
-            models[idx]
-            for idx, replica in enumerate(layout.replicas)
-            if replica.replica_id in healthy
-        ]
-        recovery_alloc = ()
-        if healthy_models:
-            recovery_alloc, t_rec = t_rec_capcheck(healthy_models, total)
-            if self.rmodel.recovery_step_s is not None:
-                t_rec = self.rmodel.recovery_step_s
-        else:
-            t_rec = 0.0
-        t_tr = self.rmodel.transfer_s(plan, weights, fallback_track=self.bw_lb)
         q_components = self.qmodel.step_components(layout)
-        q = self.gbs / sum(q_components.values())
-        parts = self.rmodel.group_components(self.source, layout)
-        r = self.rmodel.credited_r(
+        step = sum(q_components.values())
+        q = self.gbs / step
+        # Migration precedes a normal window on all target replicas. Charge
+        # that window once and credit it once. Old donor-only measurements
+        # and overlap coefficients do not describe this execution path.
+        rmodel = replace(self.rmodel, rho_overlap=0.0)
+        t_tr = self.rmodel.transfer_s(plan, weights, fallback_track=self.bw_lb)
+        parts = rmodel.group_components(self.source, layout)
+        r = rmodel.credited_r(
             world_s=parts["world_s"], w_var_s=parts["init_s"] + parts["abort_s"],
-            t_rec=t_rec, t_tr=t_tr, gbs=self.gbs, q=q if healthy else None,
+            t_rec=step, t_tr=t_tr, gbs=self.gbs, q=q,
         )
-        parts.update(transfer_s=t_tr, recovery_step_s=t_rec, overlap_s=self.rmodel.rho_overlap * min(t_rec, t_tr),
-                     extra_s=self.rmodel.z_i_s, credit_s=self.gbs / q if healthy else 0.)
+        parts.update(transfer_s=t_tr, recovery_step_s=step, overlap_s=0.,
+                     extra_s=rmodel.z_i_s, credit_s=step, normal_recovery=True)
         j = q * self.hazard.h(r)
         return CandidateEval(
             spec=spec,
@@ -391,11 +387,11 @@ class RecoverySearch:
             q=q,
             r=r,
             j=j,
-            t_rec=t_rec,
+            t_rec=step,
             t_tr=t_tr,
             microbatches=tuple(alloc),
             healthy_ids=frozenset(healthy),
-            recovery_microbatches=tuple(recovery_alloc),
+            recovery_microbatches=tuple(alloc),
             migration_plan=plan, q_components=q_components, r_components=parts,
         )
 
@@ -414,7 +410,7 @@ class RecoverySearch:
             return None
         plan, weights = planned
         healthy = self._healthy_ids(skeleton)
-        # T_rec lower bound: stage lower bounds linearized, optimistic cap-check.
+        # Stage lower bounds for the zero-fill throughput cap below.
         models_lb = []
         for replica in skeleton.replicas:
             taus_lb = []
@@ -428,17 +424,7 @@ class RecoverySearch:
                 )
                 taus_lb.append((lb, lb))
             models_lb.append(replica_time_linear(taus_lb))
-        healthy_lb = [
-            models_lb[idx]
-            for idx, replica in enumerate(skeleton.replicas)
-            if replica.replica_id in healthy
-        ]
-        if healthy_lb:
-            _alloc, t_rec_lb = t_rec_capcheck(healthy_lb, self.gbs // self.mbs)
-            if self.rmodel.recovery_step_s is not None:
-                t_rec_lb = self.rmodel.recovery_step_s
-        else:
-            t_rec_lb = 0.0
+        t_rec_lb = 0.0  # The normal step is fully credited.
         t_tr_lb = min(
             t_tr_cut(plan, self.bw_lb, weights),
             self.rmodel.transfer_s(plan, weights, fallback_track=self.bw_lb),
@@ -539,6 +525,8 @@ class RecoverySearch:
         classes.extend([
             ("drop_replica", drop_damaged(self.source, self.failed_ranks), 1),
             ("shrink_idle", shrink_idle(self.source, self.failed_ranks, self.legal_tps, node_size), 1),
+            ("proportional_shrink_idle", proportional_shrink_idle(
+                self.source, self.failed_ranks, self.legal_tps, node_size), 1),
             ("cost_repartition", cost_repartitions(self.source, self.failed_ranks, self.legal_tps,
                                                    node_size, self._stage_cost, stop, layer_caps=layer_caps), 8),
         ])

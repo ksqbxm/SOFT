@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -424,6 +425,7 @@ def reconfigure_nonuniform_parallel_process_groups(
                         _NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS.remove(handle)
         _REUSABLE_GROUPS.clear()
     if force_recreate and not _env_flag("NU_RECOVERY_DEFER_ABORT"):
+        abort_start = time.perf_counter_ns()
         _abort_retired_process_groups_async()
         with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
             threads = tuple(_NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS)
@@ -432,6 +434,8 @@ def reconfigure_nonuniform_parallel_process_groups(
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
             if thread.is_alive():
                 raise RuntimeError("retired process group abort exceeded 25s before rebuild")
+        print(json.dumps(dict(event="recovery_abort_join", start_ns=abort_start,
+                              end_ns=time.perf_counter_ns())), flush=True)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
     # Match the parallel-used probe on an unbound RCCL WORLD. A bound
@@ -1859,9 +1863,11 @@ class NonuniformParallelRuntime:
                     self._nonuniform_parallel_postsync_bucket_group,
                 )
 
-    def _build_static_interval_shard_plan(
-        self, model: list[torch.nn.Module], *, verify_sequence_hash: bool = True
-    ) -> None:
+    def release_grad_sync_plan(self) -> None:
+        """Drop parameter, slot and bucket references only at a quiescent boundary."""
+        self._assert_bucket_membership_mutable()
+        if self._bucket_sync_epoch is not None or self._has_pending_bucket_dispatch_state():
+            raise RuntimeError("cannot release gradient plans with unfinished bucket work")
         self._param_to_shard_plan = {}
         self._param_to_name = {}
         self._plan_to_param = {}
@@ -1874,6 +1880,11 @@ class NonuniformParallelRuntime:
         self._bucket_ready_seq_counter = 0
         self._next_grad_exchange_window_idx = 0
         self._dispatched_sync_plan_count = 0
+
+    def _build_static_interval_shard_plan(
+        self, model: list[torch.nn.Module], *, verify_sequence_hash: bool = True
+    ) -> None:
+        self.release_grad_sync_plan()
         for model_chunk in model:
             named_parameters = get_attr_wrapped_model(model_chunk, "named_parameters")
             for name, param in named_parameters():

@@ -5,15 +5,27 @@
 - 第一阶段四个包的本地 SHA-256 均与校验文件一致。groups 为 `1e65fb7b2a5fc03d9955c6e414ef0696155722acaa55bf067661791d5e6c1fe7`，c5 为 `1c263b8592fc367891febfbff43fb7d13d887d1eaf432c7787cb13e8ec29f6a1`，s15 为 `3a74d4b82a4aee834faba634d2c998f068298665deeadf9462716939f3ce944f`，b7 为 `1498f20dcd3274b5ec052fa1aad1a9aaa91e57cfdf3b9d23d98a9f3948ab522b`。
 - [6c434ec 补跑](soft_eval_v2_retry.md)固定旧建组路径、SOFT 32 卡 S15 on/off 和 32/64 卡 C5，均为诊断。补跑结果可验证开关及提交间隙。需要另行在新生产路径做端到端验证。新版本正式控制器也在训练镜像的 node rank 0 上复查 helpers_cpp，并验证实际缓存参数。
 - [逐卡时间与 A/B](soft_eval_v2_batch5_timing.md)、[建组与 C1](soft_eval_v2_batch5_groups.md)、[逐卡显存](soft_eval_v2_batch5_memory.md)、[Q 留出与 B9](soft_eval_v2_batch5_q.md)分别记录原始结果、修正和待验证项。旧文档的候选是各批次的历史快照。
-- 正式无故障和恢复指标需要关 timer、关 profile、命中真实 8b 校准库、使用实际 Δ 和在该 Δ 下搜索到的候选。下表未测项留空。32 卡目标为无故障 ≤2.32 s、故障后 ≤2.43 s、net ≤24 s、建组 ≤10 s。64 卡对应 ≤2.51、≤2.63、≤28、≤12 s。未归属时间均要求 ≤5 s。Q、R、显存的独立验证门限分别为 ±10%、±25%、±15%。
-- SOFT 重叠开关维持现状。按[跨仓检查](soft_eval_v2_handoff.md)验证关重叠时的恢复零梯度路径、样本连续性和数值，再与其他系统统一。没有为 SOFT 单独改变正式计时或收发设置。
+- 与 ResiHP 比较只用[本轮正式配置](soft_eval_v2_resihp_holdout.md)，包括同设置的 baseline32。要求 timing level 0、profile 关闭、命中实际 8b 校准库、实测 S15 决定同一重叠开关。T1 约 3.45 s 和 B7 约 3.20 s 都开了 level 2 和梯度重叠，仅作历史诊断。精简校准的 profile 也不充当正式 step。
+- [与 ResiHP 的实现差异及状态回收](soft_eval_v2_resihp_recovery.md)和[释放后候选及 H(R)](soft_eval_v2_pinresihp.md)给出 CPU 夹具重算。两个固定布局单独留出，只检查模型误差及相同布局下的运行差异。生产验收使用按实际 Δ 自由搜索的 prod32、prod64，未测项留空。
+
+## 目标表
+
+| 对象 | 无故障 s | 故障后 s | 退化倍数 | wall s | net s | 建组 s | 未归属 s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ResiHP 复现版 8a7397d，32 卡，用户提供 | 2.839 | 3.419 | 约 1.20 | 19.31 | 15.89 | 12.94（训练组） | |
+| SOFT 32 卡目标 | ≤2.32 | ≤2.43 | ≤1.20 | ≤19.30 | ≤15.89 | ≤10 | ≤5 |
+| SOFT 64 卡目标 | ≤2.51 | ≤2.63 | | | ≤28 | ≤12 | ≤5 |
+| SOFT prod32 实测 | | | | | | | |
+| SOFT prod64 实测 | | | | | | | |
+
+32 卡以 ResiHP wall 19.31 s、net 15.89 s 作对照。按先前指定的 19.3 s 作为 SOFT 的更严 wall 目标。旧 net ≤24 s 仅作历史参考。两者都从故障计至下一次有效提交，net 扣一次故障后稳态 step，19.31 − 3.419 = 15.891 s。退化以未舍入值判定，ResiHP 两个已公布 step 相除约 1.2043。Q、R、显存的独立验证门限分别为 ±10%、±25%、±15%。分组阶段需区分 WORLD、abort 与训练子组。
 
 ## 需要补齐的证据
 
 1. 从补跑 s15.tar.gz 对照相同窗口和实际参数。对 c5.tar.gz 的两个 run 运行 `python3 scripts/batch4_measurements.py 运行目录`。检查两端预连接、真实传输、恢复步与普通步、restore 返回至 log 入口，以及 log 内嵌计时。对日志汇总和懒初始化分别核验，未定位前不做迁移。
-2. [精简校准](soft_eval_v2_calibration_plan.md)仍待确定。该提案的无故障单副本布局不使用恢复预算的附加驻留。优先确认 TP1 首段代价、TP8 及边界广播。重建包含 rendezvous_accounted 的计时残差，记录梯度带宽来源。不得用旧的非握手残差重复抵扣。取独立 Q 留出和同布局净恢复误差验收。
+2. [精简校准](soft_eval_v2_calibration_plan.md)用 A/B/C 各两次、D 留出一次，先于正式对照采集。优先确认 TP1 首段代价、TP8 及边界广播。重建包含 rendezvous_accounted 的计时残差，记录梯度带宽来源。不得用旧的非握手残差重复抵扣。取独立 Q 留出和同布局净恢复误差验收。
 3. 在新建组默认路径上检查每次恢复的 abort、建组、首步、重试和实际分配，复测 B7 的 reserved 及首个普通步的旧存储。建组探针只提供估计。调试回退的环境变量用于直接生成诊断 spec，正式配置不放开诊断环境变量。
-4. 正式使用[原 runbook](soft_eval_v2_runbook.md) 的 atomic256 入口，仍仅 8b、32/64 卡、no_fault 和 single_gpu。核对共享索引对应的实际样本数，确认校准指纹和候选日志，去掉所有诊断参数。逐 D 对应 --reference-mtti-seconds，首轮用 1800。重算每个 D 的实际候选，发生变化必须补对应的独立实测，不能复制另一 D 的测量。对未命中校准、丢提交或报错的行不填绝对吞吐。
+4. [第 5 批控制器](soft_eval_v2_resihp_holdout.md)使用原有 atomic256 窗口，仍仅 8b、32/64 卡、no_fault 和 single_gpu。核对共享索引对应的实际样本数，确认校准指纹和候选日志，去掉所有诊断参数。逐 D 对应 --reference-mtti-seconds，首轮用 1800。重算每个 D 的实际候选，发生变化必须补对应的独立实测，不能复制另一 D 的测量。对未命中校准、丢提交或报错的行不填绝对吞吐。
 
 ### D = 600 s
 
@@ -36,7 +48,18 @@
 | 32 | 57600 | | | | | | | | | | | | |
 | 64 | 28800 | | | | | | | | | | | | |
 
-## CPU 回归
+## 本轮 CPU 验收
+
+在独立工作树关闭 pytest 插件自动加载，统一使用 `python -m pytest --noconftest -q -o addopts='' --disable-warnings --tb=short`，每组一次计数。两组无重叠，合计 515 通过。首轮调试时新增 abort 时钟所需的两个测试替身缺失 perf_counter_ns，补全测试时钟后按完整分组复测。没有把单独复测重复累计。
+
+| 测试范围 | 通过 | 失败 |
+|---|---:|---:|
+| tests/unit_tests/recovery_decision | 187 | 0 |
+| experiments/e2e_eval/tests、tests/unit_tests/recovery_semantics、tests/unit_tests/nonuniform/test_recovery_group_defaults.py | 328 | 0 |
+
+本轮包含 7 次合成校准到 require 加载、留出防污染、同步和异步梯度路径、空闲卡、正常恢复步样本与 Adam 更新、旧存储弱引用和相同 wall 的分段合计。已另在 CPU 上执行精简网格生成和校准、正式对照的两次独立预演。没有用这些结果替代集群真值，也未重跑下方完整十文件协议。
+
+## CPU 回归（21eef9e 历史基线）
 
 基线为补跑提交 6c434ec，候选为本次第 5 批工作树。按[十文件协议](soft_eval_v2_batch2_review.md)依次整组执行，禁自动加载插件，`--noconftest -o junit_family=xunit1`。两份 XML 的 260 个用例 ID 完全相同。定向复测不并入整组统计。
 

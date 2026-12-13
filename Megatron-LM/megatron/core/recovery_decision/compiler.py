@@ -2,8 +2,7 @@
 
 ``decide(...)`` runs the search and returns the four-part output plus the
 mode label: the new layout (with the cap-check steady-state microbatch
-split), the per-healthy-replica ``recovery_microbatch_plan`` (the
-same-global-window contract of fact A), the exact ``MigrationPlan``, the
+split used immediately on recovery), the empty legacy donor plan, the exact ``MigrationPlan``, the
 derived ``rebuild_target_replica_ids``, and the provenance label
 ``certified | calibrated-Q | no-floor``.
 """
@@ -14,7 +13,6 @@ import time
 from dataclasses import dataclass
 
 from megatron.core.nonuniform_parallel_layout import (
-    ReplicaMicrobatchPlan,
     rebuild_target_replica_ids,
 )
 from megatron.core.nonuniform_parallel_migration import build_migration_plan
@@ -115,16 +113,6 @@ def decide(
             )
         raise RuntimeError("search found no feasible candidate")
     best = outcome.best
-    plans = {}
-    offset = 0
-    donors = (r for r in best.layout.replicas if r.replica_id in best.healthy_ids)
-    for replica, count in zip(donors, best.recovery_microbatches, strict=True):
-        samples = mbs * count
-        plans[replica.replica_id] = ReplicaMicrobatchPlan(
-            local_num_microbatches=count, local_num_samples=samples,
-            global_num_samples=gbs, global_sample_offset=offset,
-        )
-        offset += samples
     unavailable = frozenset(source.active_ranks) - frozenset(best.layout.active_ranks)
     migration_plan = (
         build_migration_plan(source, best.layout, param_schema, unavailable)
@@ -132,7 +120,7 @@ def decide(
     )
     return RecoveryDecision(
         new_layout=best.layout,
-        recovery_microbatch_plans=plans,
+        recovery_microbatch_plans={},
         migration_plan=migration_plan,
         rebuild_target_replica_ids=rebuild_target_replica_ids(source, best.layout),
         mode_label=label,

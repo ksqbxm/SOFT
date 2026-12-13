@@ -374,21 +374,10 @@ class TestCompilerContract:
         assert decision.ok
         checker = search_probe.checker
         assert checker.check(decision.new_layout).ok
-        # Same-global-window contract: every healthy replica's recovery plan
-        # carries the full window (fact A).
-        window = None
-        for plan in decision.recovery_microbatch_plans.values():
-            if window is None:
-                window = plan.global_num_samples
-            assert plan.global_num_samples == window
-        assert window == 8
-        plans = list(decision.recovery_microbatch_plans.values())
-        assert tuple(p.local_num_microbatches for p in plans) == decision.outcome.best.recovery_microbatches
-        offset = 0
-        for plan in plans:
-            assert plan.global_sample_offset == offset
-            offset += plan.local_num_samples
-        assert offset == window
+        # Every target replica participates immediately, with no donor-only override.
+        assert decision.recovery_microbatch_plans == {}
+        assert decision.outcome.best.recovery_microbatches == decision.outcome.best.microbatches
+        assert sum(decision.outcome.best.recovery_microbatches) == 8
         # Rebuild ids derive from the ownership diff.
         healthy = search_probe._healthy_ids(decision.new_layout)
         expected_rebuild = frozenset(

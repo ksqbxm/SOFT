@@ -328,11 +328,17 @@ def _memory_estimator(args, layout, library):
     from megatron.core.recovery_decision.model_shape import \
         replica_stage_memory_estimator
 
+    # Untagged historical values describe storage before old-state release.
+    memory = library.get("memory") or {}
+    resident = 0.0
+    if memory.get("resident_fraction_basis") == "post_install_release":
+        resident = memory.get("resident_fraction")
+        if isinstance(resident, bool) or not isinstance(resident, (int, float)):
+            raise ValueError("post_install_release requires a numeric resident_fraction")
     return replica_stage_memory_estimator(
         _gpt_model_shape(args), layout.num_layers,
         seq_length=getattr(args, "decoder_seq_length", None) or args.seq_length,
-        micro_batch_size=args.micro_batch_size, source=layout,
-        resident_fraction=library.get("memory", {}).get("resident_fraction"),
+        micro_batch_size=args.micro_batch_size, source=layout, resident_fraction=resident,
     )
 
 
@@ -610,10 +616,8 @@ def decide_recovery(
     return message[0]
 
 
-def _planner_decision(source_layout, failed, args, param_schema, budget_ms):
-    from megatron.core.recovery_decision.compiler import decide
-    from megatron.core.recovery_decision.search import SearchConfig
-
+def _planner_inputs(source_layout, failed, args):
+    """Resolve the same cost coefficients for online search and fixed-layout diagnostics."""
     stack = _cold_start_stack(args, survivors=len(source_layout.active_ranks) - len(failed))
     lib_path = calibration_library_path_for_args(args)
     try:
@@ -636,6 +640,14 @@ def _planner_decision(source_layout, failed, args, param_schema, budget_ms):
             for section, source in sorted(provenance.items())
         )
 
+    return stack, library_data, calibration_note
+
+
+def _planner_decision(source_layout, failed, args, param_schema, budget_ms):
+    from megatron.core.recovery_decision.compiler import decide
+    from megatron.core.recovery_decision.search import SearchConfig
+
+    stack, library_data, calibration_note = _planner_inputs(source_layout, failed, args)
     decision = decide(
         source=source_layout,
         failed_ranks=failed,
@@ -657,8 +669,13 @@ def _planner_decision(source_layout, failed, args, param_schema, budget_ms):
     )
     for row in decision.outcome.candidates:
         print(json.dumps(dict(row, event="recovery_candidate"), sort_keys=True), flush=True)
+    selected = next(row for row in decision.outcome.candidates
+                    if row["layout"] == decision.new_layout.to_dict() and row["J"] == decision.outcome.best.j)
     print(json.dumps(dict(
         event="recovery_search", truncated=decision.outcome.truncated,
+        selected=dict(target=selected["layout"], **{k: selected[k] for k in (
+            "predicted_peak_bytes", "predicted_step_s", "microbatches", "Q", "R", "J", "MTTI", "calibration",
+        )}),
         evaluated=decision.outcome.evaluated, counts_by_class=decision.outcome.counts_by_class,
         remaining_classes=decision.outcome.remaining_classes,
         elapsed_ms=decision.outcome.elapsed_ms, selected_layout=decision.new_layout.to_dict(),

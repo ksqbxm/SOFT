@@ -9,6 +9,7 @@ import ast
 import copy
 import dataclasses
 import enum
+import gc
 import json
 import math
 import os
@@ -204,7 +205,105 @@ def test_builder_config_changes_pp_scope(modules, monkeypatch, rank, container):
             helpers._refresh_nonuniform_parallel_model_config_after_recovery(cfg, runtime)
 
 
-@pytest.mark.parametrize("kind", ["full", "partial", "retire", "identity"])
+def test_retired_references_release_without_touching_active_state(capsys):
+    landing = load_source(
+        CORE / "nonuniform_parallel_recovery_landing.py",
+        {"_resolve_float16_optimizer": lambda opt: opt},
+        {"release_retired_state", "_clear_old_wrapper_references", "_is_ddp_like_wrapper",
+         "_clear_ddp_like_wrapper", "_clear_bucket_group_references", "_clear_stale_parameter_references"},
+    )
+    methods = load_source(
+        CORE / "nonuniform_parallel.py", {},
+        {"release_grad_sync_plan", "_assert_bucket_membership_mutable", "_has_pending_bucket_dispatch_state"},
+    )
+    memory = runpy.run_path(str(TRAINING.with_name("recovery_memory.py")))
+
+    def installed():
+        ddp = torch.nn.Module()
+        ddp.module = torch.nn.Linear(3, 2, bias=False, dtype=torch.bfloat16)
+        param = ddp.module.weight
+        master = param.detach().float()
+        param.main_param = master
+        param.main_grad = torch.ones_like(master)
+        ddp.bucket_groups = [NS(buckets=[NS(params_list=[param])])]
+        ddp.buffers = [param.main_grad]
+        ddp.param_to_bucket_group = {param: ddp.bucket_groups[0]}
+        state = {master: dict(exp_avg=torch.zeros_like(master), exp_avg_sq=torch.zeros_like(master))}
+        optimizer = NS(optimizer=NS(state=state, param_groups=[dict(params=[master])]),
+                       float16_groups=[[param]], fp32_from_float16_groups=[[master]],
+                       fp32_from_fp32_groups=[], model_chunks=[ddp])
+        return [ddp], optimizer
+
+    model, old = installed()
+    runtime_cls = type("Runtime", (), {k: v for k, v in vars(methods).items() if callable(v)})
+    runtime = runtime_cls()
+    runtime._bucket_sync_started = False
+    runtime._bucket_sync_epoch = None
+    runtime._next_grad_exchange_window_idx = 0
+    runtime._plan_to_param = {"p": model[0].module.weight}
+    runtime._plan_dispatch = {"p": object()}
+    with pytest.raises(RuntimeError, match="unfinished"):
+        runtime.release_grad_sync_plan()
+    runtime._plan_dispatch.clear()
+    runtime._bucket_group_to_plans = {id(model[0]): model[0].bucket_groups}
+    new_model, active = installed()
+    retired = tuple(model)
+    logical, weak = memory["local_state"](retired, old)
+    assert all(logical.values())
+    model[:] = new_model
+    with pytest.raises(RuntimeError, match="active optimizer"):
+        landing.release_retired_state(retired, model, active, active)
+    with pytest.raises(RuntimeError, match="active model parameters"):
+        landing.release_retired_state(model, model, old, active)
+    runtime.release_grad_sync_plan()
+    landing.release_retired_state(retired, model, old, active)
+    assert not old.optimizer.state and not old.model_chunks
+    assert not retired[0].buffers and not retired[0].param_to_bucket_group
+    del retired
+    gc.collect()
+    assert all(ref.expired() for ref, _, _ in weak.values())
+    assert memory["local_state"](model, active)[0] == logical
+    memory["report_release"](4, 0, model, active, weak, dict(allocated_before_gc=120))
+    row = json.loads(capsys.readouterr().out)
+    assert row["event"] == "recovery_state_release"
+    assert row["allocated_before_gc"] == 120
+    assert row["live_old_only_storage_bytes"] == dict.fromkeys(logical, 0)
+
+
+def rank13_layouts(modules, first_mb, world=32):
+    """Keep the healthy replica, retire rank 15 and rebuild around failed rank 13."""
+    make = modules.layout.NonuniformParallelLayout.from_dict
+
+    def replica(replica_id, mb, groups, cuts):
+        stages = [
+            dict(layers=[lo, hi], tp_size=len(ranks), ranks=ranks)
+            for lo, hi, ranks in zip(cuts, cuts[1:], groups)
+        ]
+        return dict(replica_id=replica_id, num_microbatches=mb, stages=stages)
+
+    groups = [list(range(i, i + 4)) for i in range(0, world, 4)]
+    cuts = (0, 10, 20, 30, 36)
+    initial = [replica(i, 16, groups[4 * i:4 * (i + 1)], cuts) for i in range(world // 16)]
+    source = make(dict(version=2, replicas=initial))
+    target = make(dict(version=2, replicas=[
+        replica(0, first_mb, [*groups[:3], [12, 14]], (0, 11, 21, 31, 36)),
+        replica(1, 32 - first_mb, groups[4:8], cuts),
+        *initial[2:],
+    ]))
+    return source, target
+
+
+def test_normal_recovery_guards_and_idle_source(modules):
+    source, target = rank13_layouts(modules, 16)
+    policy = modules.policy
+    decision = policy.RecoveryDecision(policy.RecoveryAction.RECONFIGURE, source, target, {13}, (), "pin")
+    assert policy.unavailable_source_ranks(decision) == {13, 15}
+    assert set(target.active_ranks) == set(range(32)) - {13, 15}
+    assert target.microbatch_plan(0, 1).global_sample_offset == 0
+    assert target.microbatch_plan(1, 1).global_sample_offset == 16
+
+
+@pytest.mark.parametrize("kind", ["full", "partial", "retire", "identity", "rank13"])
 @pytest.mark.parametrize("sync_waves", [False, True])
 def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind, sync_waves):
     monkeypatch.setenv("NU_RECOVERY_SYNC_WAVES", "1" if sync_waves else "0")
@@ -213,7 +312,10 @@ def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind, s
     get_store = Mock(return_value=NS(clone=clone))
     monkeypatch.setattr(torch.distributed.distributed_c10d, "_get_default_store", get_store)
     source, full = source_and_target(modules)
-    if kind == "full":
+    if kind == "rank13":
+        source, target = rank13_layouts(modules, 16)
+        action = modules.policy.RecoveryAction.RECONFIGURE
+    elif kind == "full":
         target = full
         action = modules.policy.RecoveryAction.RECONFIGURE
     else:
@@ -230,11 +332,11 @@ def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind, s
         target, action = decision.target_layout, decision.action
         if kind == "identity":
             action = modules.policy.RecoveryAction.RECONFIGURE
+    victim = 13 if kind == "rank13" else 0
     decision = modules.policy.RecoveryDecision(
-        action, source, target, frozenset({0}), (), "cpu-test"
+        action, source, target, frozenset({victim}), (), "cpu-test"
     )
     rebuilt = modules.layout.rebuild_target_replica_ids(source, target)
-    plans = modules.policy.build_recovery_microbatch_plans(decision, 1) if rebuilt else {}
     old_pg, new_pg = object(), object()
     states = modules.states
     rng = types.ModuleType("megatron.core.tensor_parallel.random")
@@ -270,10 +372,12 @@ def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind, s
         old_runtime = NS(
             topology=NS(layout=source),
             membership_epoch=NS(epoch_id=0),
+            release_grad_sync_plan=Mock(),
             metadata=NS(stage_rank=source.stage_rank(rank)),
         )
         scheduler = NS(state_dict=lambda: {"num_steps": 6}, load_state_dict=Mock())
-        config = NS(finalize_model_grads_func=None)
+        config = NS(finalize_model_grads_func=None, no_sync_func=Mock(), grad_scale_func=Mock())
+        target_config = NS() if target.stage_rank(rank).replica_id in rebuilt else config
         model = [object()]
         optimizer = NS(scale_loss=Mock(), step=Mock())
         calls = Mock()
@@ -320,6 +424,8 @@ def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind, s
                 "_refresh_nonuniform_parallel_args_after_recovery": Mock(),
                 "_refresh_nonuniform_parallel_model_config_after_recovery": Mock(),
                 "prepare_recovery_transfer": lambda *a, **k: transfer,
+                "release_retired_state": Mock(),
+                "local_state": lambda model, optimizer: ({}, {}),
                 "launch_async_segments": calls.launch,
                 "DONOR": "donor",
                 "SELF": "self",
@@ -330,7 +436,7 @@ def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind, s
                     transfer.report,
                 ),
                 "_rebind_nonuniform_parallel_model_process_groups": Mock(),
-                "get_model_config": lambda m: config,
+                "get_model_config": lambda m: target_config,
                 "_refresh_train_step_model_hooks": Mock(),
                 "nonuniform_parallel_boundary_logical_shape": Mock(),
                 "_rebuild_forward_backward_func_after_nonuniform_parallel_recovery": Mock(),
@@ -351,7 +457,7 @@ def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind, s
         before = torch.get_rng_state().clone()
         result = executor._run_nonuniform_parallel_prototype_elastic_recovery(
             args=args,
-            fault_event=NS(kill_ranks=[0]),
+            fault_event=NS(kill_ranks=[victim]),
             iteration=6,
             model=model,
             optimizer=optimizer,
@@ -393,28 +499,30 @@ def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind, s
         else:
             get_store.assert_not_called()
             clone.assert_not_called()
-        if not plans:
-            assert result.recovery_step_state.role is states.RecoveryStepRole.NORMAL
-            rerun.set_reduction_group.assert_called_once_with(new_pg)
-            timers.set_barrier_group.assert_called_once_with(new_pg)
-        else:
-            expected = (
-                states.RecoveryStepRole.ZERO_GRADIENT_PARTICIPANT
-                if target.stage_rank(rank).replica_id in rebuilt
-                else states.RecoveryStepRole.HEALTHY_CONTRIBUTOR
-            )
-            assert result.recovery_step_state.role is expected
-            rerun.set_reduction_group.assert_not_called()
-        runtime.rebuild_grad_sync_plan_after_recovery.assert_called_once_with(
-            model, defer_sequence_hash=bool(plans)
+        assert result.recovery_step_state.role is states.RecoveryStepRole.NORMAL
+        assert result.recovery_step_state.normal_microbatch_plan == target.microbatch_plan(
+            target.stage_rank(rank).replica_id, 1
         )
+        assert result.recovery_step_state.recovery_microbatch_plan is None
+        executor._nonuniform_parallel_recovery_barrier.assert_called_once_with(target.active_ranks, new_pg)
+        rerun.set_reduction_group.assert_called_once_with(new_pg)
+        timers.set_barrier_group.assert_called_once_with(new_pg)
+        runtime.rebuild_grad_sync_plan_after_recovery.assert_called_once_with(model, defer_sequence_hash=False)
+        old_runtime.release_grad_sync_plan.assert_called_once_with()
+        if target.stage_rank(rank).replica_id in rebuilt:
+            executor.release_retired_state.assert_called_once()
+        else:
+            executor.release_retired_state.assert_not_called()
         assert args.load == "checkpoint" and args.iteration == 6
         assert args.consumed_train_samples == 48
         result.optimizer.step.assert_not_called()
-        assert config.grad_scale_func is result.optimizer.scale_loss
+        assert result.config.grad_scale_func is result.optimizer.scale_loss
         if target.stage_rank(rank).replica_id in rebuilt:
+            assert config.no_sync_func is config.grad_scale_func is None
+            assert result.retired_storages == {}
             scheduler.load_state_dict.assert_called_once_with({"num_steps": 6})
         else:
+            assert config.no_sync_func is not None and result.retired_storages is None
             scheduler.load_state_dict.assert_not_called()
 
 
@@ -438,11 +546,12 @@ def test_retire_and_repeated_faults_preserve_batch(modules):
 
 
 @pytest.mark.parametrize("cyclic", [False, True])
-@pytest.mark.parametrize("kind", ["full", "partial", "retire"])
+@pytest.mark.parametrize("kind", ["full", "partial", "retire", "equal32", "unequal32", "equal64"])
 def test_sample_windows_and_adam_updates_match_baseline(modules, cyclic, kind):
     source, target = source_and_target(modules)
-    recovery_plans = {}
-    if kind != "full":
+    if kind in ("equal32", "unequal32", "equal64"):
+        source, target = rank13_layouts(modules, 15 if kind == "unequal32" else 16, int(kind[-2:]))
+    elif kind != "full":
         action = (
             modules.policy.RecoveryAction.RETIRE_REPLICA
             if kind == "retire"
@@ -453,18 +562,13 @@ def test_sample_windows_and_adam_updates_match_baseline(modules, cyclic, kind):
         )
         decision = engine.decide(source, [0])
         target = decision.target_layout
-        if kind == "partial":
-            recovery_plans = modules.policy.build_recovery_microbatch_plans(decision, 1)
     # A non-divisible dataset tests epoch-tail handling in the cyclic sampler.
-    dataset = list(range(83))
+    batch = source.total_num_microbatches
+    dataset = list(range(batch * 10 + 3))
 
-    def windows(layout, consumed, override=None):
+    def windows(layout, consumed):
         result = []
-        plans = (
-            list(override.values())
-            if override
-            else [layout.microbatch_plan(r.replica_id, 1) for r in layout.replicas]
-        )
+        plans = [layout.microbatch_plan(r.replica_id, 1) for r in layout.replicas]
         for plan in plans:
             sampler = modules.samplers.build_nonuniform_pretraining_batch_sampler(
                 dataset,
@@ -472,7 +576,7 @@ def test_sample_windows_and_adam_updates_match_baseline(modules, cyclic, kind):
                 microbatch_plan=plan,
                 dataloader_type="cyclic" if cyclic else "single",
                 data_sharding=False,
-                global_batch_size=8,
+                global_batch_size=batch,
             )
             it = iter(sampler)
             result.append([next(it)[0] for _ in range(plan.local_num_microbatches)])
@@ -490,12 +594,12 @@ def test_sample_windows_and_adam_updates_match_baseline(modules, cyclic, kind):
     recovered = copy.deepcopy(baseline)
     base_opt = torch.optim.AdamW(baseline.parameters(), lr=0.001)
     rec_opt = torch.optim.AdamW(recovered.parameters(), lr=0.001)
-    for consumed in range(0, 64, 8):
+    for consumed in range(0, 8 * batch, batch):
         base_ids = sum(windows(source, consumed), [])
-        layout = source if consumed < 24 else target
-        rec_windows = windows(layout, consumed, recovery_plans if consumed == 24 else None)
+        layout = source if consumed < 3 * batch else target
+        rec_windows = windows(layout, consumed)
         assert sum(rec_windows, []) == base_ids
-        x = torch.tensor([[i / 83, (i % 5) / 5] for i in base_ids], dtype=torch.float64)
+        x = torch.tensor([[i / len(dataset), (i % 5) / 5] for i in base_ids], dtype=torch.float64)
         loss = (baseline(x) - x[:, :1]).square().mean()
         base_opt.zero_grad()
         loss.backward()
@@ -504,10 +608,10 @@ def test_sample_windows_and_adam_updates_match_baseline(modules, cyclic, kind):
         rec_opt.zero_grad()
         rec_loss = 0.0
         for ids in rec_windows:
-            x = torch.tensor([[i / 83, (i % 5) / 5] for i in ids], dtype=torch.float64)
+            x = torch.tensor([[i / len(dataset), (i % 5) / 5] for i in ids], dtype=torch.float64)
             contribution = (recovered(x) - x[:, :1]).square().sum()
             contribution.backward()
-            rec_loss += contribution.item() / 8
+            rec_loss += contribution.item() / batch
 
         def scale(factor):
             for p in recovered.parameters():

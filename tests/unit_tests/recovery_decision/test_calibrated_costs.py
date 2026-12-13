@@ -9,20 +9,22 @@ from statistics import mean
 from types import SimpleNamespace
 
 import pytest
-from megatron.core.nonuniform_parallel_layout import (NonuniformParallelLayout,
-                                                      ParameterSemanticId)
+from experiments.e2e_eval.config import INTERVALS, MODELS, layout
+from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import (
+    _apply_calibration_overrides,
+    _cold_start_stack,
+)
+
+from megatron.core.nonuniform_parallel_layout import NonuniformParallelLayout, ParameterSemanticId
 from megatron.core.nonuniform_parallel_migration import ParameterSpec
 from megatron.core.recovery_decision.compiler import decide
 from megatron.core.recovery_decision.model_shape import (
-    QWEN3_8B_SHAPE, replica_stage_memory_estimator)
+    QWEN3_8B_SHAPE,
+    replica_stage_memory_estimator,
+)
 from megatron.core.recovery_decision.objective import ExponentialHazard
-from megatron.core.recovery_decision.rmodel import (BwTrack, RModel,
-                                                    segment_bytes, t_tr_cut)
+from megatron.core.recovery_decision.rmodel import BwTrack, RModel, segment_bytes, t_tr_cut
 from megatron.core.recovery_decision.search import SearchConfig
-
-from experiments.e2e_eval.config import MODELS, layout
-from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import (
-    _apply_calibration_overrides, _cold_start_stack)
 from scripts.sweep_recovery_mtti import read_candidates, sweep
 
 DEFAULT_MTTI = 1800 * 256 / 32
@@ -44,6 +46,19 @@ def fixture_stack(mtti, *, head_layers=1.5, tp_efficiency=None, timing_log_level
     return stack, fixture
 
 
+def fixture_schema(shape):
+    # Compress the decoder's sharded weights to one representative tensor
+    # per layer for CPU search; the fixture is intentionally topology-shaped.
+    schema = {
+        ParameterSemanticId(component, None, "weight"): ParameterSpec(0, 1, (152064, 4096))
+        for component in ("embedding", "output")
+    }
+    for layer in range(36):
+        semantic = ParameterSemanticId("decoder", layer, f"layers.{layer}.weight")
+        schema[semantic] = ParameterSpec(0, 1, (int(shape.decoder_params_per_layer),))
+    return schema
+
+
 def fixture_decision(mtti=DEFAULT_MTTI, *, universe=None, head_layers=1.5, tp_efficiency=None,
                      boundary_ms=None, hbm_gib=36):
     stack, fixture = fixture_stack(mtti, head_layers=head_layers, tp_efficiency=tp_efficiency)
@@ -54,17 +69,8 @@ def fixture_decision(mtti=DEFAULT_MTTI, *, universe=None, head_layers=1.5, tp_ef
         stack.qmodel.link_latency_us = stack.qmodel.inter_node_link_latency_us = boundary_ms * 1000
         stack.qmodel.boundary_transport = None
     shape = stack.workload.model_shape
-    # Compress the decoder's sharded weights to one representative tensor
-    # per layer for CPU search; the fixture is intentionally topology-shaped.
-    schema = {
-        ParameterSemanticId(component, None, "weight"): ParameterSpec(0, 1, (152064, 4096))
-        for component in ("embedding", "output")
-    }
-    for layer in range(36):
-        semantic = ParameterSemanticId("decoder", layer, f"layers.{layer}.weight")
-        schema[semantic] = ParameterSpec(0, 1, (int(shape.decoder_params_per_layer),))
     return decide(
-        source=source, failed_ranks={13}, param_schema=schema, model_dims=stack.model_dims,
+        source=source, failed_ranks={13}, param_schema=fixture_schema(shape), model_dims=stack.model_dims,
         gbs=32, mbs=1, qmodel=stack.qmodel, rmodel=stack.rmodel, hazard=stack.hazard,
         legal_tps=stack.legal_tps, bw_lb=stack.bw_lb, materialize_plan=False,
         stage_memory_bytes=replica_stage_memory_estimator(
@@ -125,13 +131,14 @@ def test_live_search_flips_at_analytic_mtti_and_log_replay_agrees(tmp_path):
         assert replay["J"] == pytest.approx(direct.outcome.best.j)
 
 
-@pytest.mark.parametrize("reference_d", [600, 1800, 7200])
+@pytest.mark.parametrize("reference_d", INTERVALS)
 def test_live_8b_fixture_at_reference_intervals(reference_d):
     mtti = reference_d * 256 / 32
     decision = fixture_decision(mtti)
     rows = decision.outcome.candidates
     actual = max(rows, key=lambda row: row["J"])
     assert actual["MTTI"] == pytest.approx(mtti)
+    assert actual["Q"] == pytest.approx(max(row["Q"] for row in rows))
     assert actual["kind"] == "cost_repartition"
     assert actual["predicted_peak_bytes"] <= 36 * 0.85 * 2**30
     assert actual["Q_components"]["cross_layout_sync_s"] > 0

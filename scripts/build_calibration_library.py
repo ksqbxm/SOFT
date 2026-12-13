@@ -10,6 +10,7 @@ import sys
 import tempfile
 from collections import defaultdict
 from pathlib import Path
+from types import SimpleNamespace
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "Megatron-LM")]
@@ -17,8 +18,8 @@ sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "Megatron-LM")]
 from megatron.core.recovery_decision.calibration import (
     CALIBRATION_LIBRARY_VERSION, hw_digest)
 
-from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import \
-    _model_fingerprint
+from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import (
+    _apply_calibration_overrides, _cold_start_stack, _model_fingerprint)
 
 
 def section_comm(p2p):
@@ -111,6 +112,8 @@ def build(args):
     for path in args.recovery_measurement:
         m = read_json(path)
         spec = read_json(path.parent.parent / "spec.json")
+        if spec.get("pin_resihp") or m.get("pin_resihp"):
+            raise ValueError(f"fixed-layout pin_resihp is an independent holdout: {path}")
         env = spec["env"]
         if (m["status"] != "ok" or m["method"] != "soft" or m["model_name"] != "8b"
                 or m.get("case_id") != "single_gpu" or len(m["recoveries"]) != 1 or m["case_id"] != "single_gpu"
@@ -132,6 +135,14 @@ def build(args):
     if len(steps) == 1:
         n, seconds = next(iter(rec["recovery_step_s_by_size"].items()))
         rec.update(recovery_step_world_size=int(n), recovery_step_s=seconds)
+    if fit.get("reduced"):
+        from e1_grid import REDUCED, reduced_layout
+
+        expected = {f"raw/{name}/r{i}" for name in REDUCED if name.startswith("fitting-") for i in (1, 2)}
+        holdout = timer.pop("raw/holdout-2n-D/r1")
+        if set(timer) != expected or p2p.get("boundary_payload_bytes") != 2**24 or set(
+                p2p.get("boundary_broadcast_us", {})) != {"2", "4", "8"}:
+            raise ValueError("missing reduced E1 fit run or TP2/4/8 activation broadcasts")
     data = dict(version=CALIBRATION_LIBRARY_VERSION, hw_digest=hw, model_fingerprint=fingerprint,
                 compute=fit["compute"], comm=section_comm(p2p), recovery=rec, bounds={},
                 pipeline=dict(boundary_transport_accounted=True, gradient_sync_accounted=True,
@@ -141,6 +152,20 @@ def build(args):
                 holdout_stage_max_relative_error=fit["holdout_stage_max_relative_error"],
                 sources=[str(p) for p in (args.e1_fit_json, args.timer_diff_json, args.p2p_bw_json,
                                          args.pg_cost_log, *args.world_probe_json, *args.recovery_measurement)])
+    if fit.get("reduced"):
+        # Score the unseen pipeline with the actual planner and frozen A/B/C
+        # residual. Training timers exclude optimizer and the commit barrier.
+        context = SimpleNamespace(**dict(vars(args), global_batch_size=32, bf16=True,
+                                         timing_log_level=2, overlap_grad_reduce=True))
+        cold = _cold_start_stack(context, survivors=16)
+        calibrated, _ = _apply_calibration_overrides(cold, data)
+        layout = reduced_layout("holdout-2n-D")
+        measured = holdout["median_wall_us"] * 1e-6
+        predicted = calibrated.qmodel.t_hat(layout)
+        data.update(diagnostic_priors=fit["diagnostic_priors"],
+                    reduced_holdout=dict(layout="holdout-2n-D", observed_profile_s=measured,
+                                         cold_s=cold.qmodel.t_hat(layout), predicted_s=predicted,
+                                         relative_q_error=measured / predicted - 1))
     args.root.mkdir(exist_ok=True, parents=True)
     path = args.root / f"calibration_{fingerprint}_{hw}.json"
     with tempfile.NamedTemporaryFile("w", dir=args.root, delete=False, encoding="utf-8") as tmp:

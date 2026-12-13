@@ -12,6 +12,35 @@ from scipy.optimize import nnls
 COEFFICIENTS = ("theta_us_per_layer", "delta_us", "delta_F_us", "delta_L_us")
 
 
+def validate_reduced_steps(path, rows_by_step, context):
+    """Check rank identity, every service pair and the exact source of missing windows."""
+    rank = int(path.stem.split("rank")[-1])
+    stages = context["stages"]
+    i, stage = next((i, s) for i, s in enumerate(stages) if rank in s["ranks"])
+    expected = {(phase, j) for phase in ("fwd", "bwd") for j in range(32)}
+    if set(rows_by_step) != set(range(3, 10)):
+        raise ValueError(f"{path}: expected profile iterations 3..9")
+    for iteration, rows in rows_by_step.items():
+        for row in rows:
+            if (row["rank"], row["replica_id"], row["stage_id"], row["local_pp_size"],
+                    row["layer_start"], row["layer_end"], row["tp"], row["num_microbatches"],
+                    row["first_stage"], row["last_stage"]) != (
+                    rank, 0, i, len(stages), *stage["layers"], stage["tp_size"], 32,
+                    int(i == 0), int(i == len(stages) - 1)):
+                raise ValueError(f"{path}: profile layout mismatch at step {iteration}")
+        step, = (r for r in rows if r["kind"] == "step")
+        service = [r for r in rows if r["kind"] == "stage_service"]
+        if (step["stage_pairs"] != len(service) or len(service) != len(expected)
+                or {(r["phase"], r["microbatch"]) for r in service} != expected
+                or any(not 0 < r["duration_us"] < float("inf") for r in service)
+                or not 0 < step["wall_us"] < float("inf")
+                or step["sync_windows"] != sum(r["kind"] == "sync_window" for r in rows)
+                or step["reshard_windows"] != step["dropped_incomplete"] + sum(
+                    r["kind"] == "reshard_window" for r in rows)):
+            raise ValueError(f"{path}: incomplete service at step {iteration}")
+        yield from rows
+
+
 def records(run, context):
     files = sorted(run.glob("profile_rank*.jsonl"))
     expected = {f"profile_rank{i}.jsonl" for i in range(context["nodes"] * 8)}
@@ -19,6 +48,13 @@ def records(run, context):
         raise ValueError(f"{run}: missing or unexpected rank profiles")
     for p in files:
         with p.open(encoding="utf-8") as stream:
+            if "stages" in context:
+                rows_by_step = defaultdict(list)
+                for line in stream:
+                    row = json.loads(line)
+                    rows_by_step[row["iter"]].append(row)
+                yield from validate_reduced_steps(p, rows_by_step, context)
+                continue
             seen_step = False
             for line in stream:
                 row = json.loads(line)
@@ -57,9 +93,28 @@ def fit_grid(root):
     train = defaultdict(list)
     holdout = defaultdict(list)
     layout_paths = (root / "layouts.txt").read_text(encoding="utf-8").splitlines()
+    reduced = any(name.endswith(("-A", "-B", "-C", "-D"))
+                  for name in (Path(p).parent.name for p in layout_paths))
+    repeats = {}
+    if reduced:
+        from e1_grid import REDUCED, reduced_layout
+
+        if [Path(p).parent.name for p in layout_paths] != list(REDUCED):
+            raise ValueError("expected the complete reduced E1 grid")
+        priors = json.loads(Path(__file__).with_name("e1_priors_v1.json").read_text(encoding="utf-8"))
+        if priors["version"] != 1 or len(priors["samples"]) != 7:
+            raise ValueError("unexpected diagnostic prior schema")
+        for point in priors["samples"]:
+            role = point["layers"], point["first"], point["last"]
+            for phase in ("fwd", "bwd"):
+                train[phase, point["tp"], role].append(point[f"{phase}_us"])
     for layout_path in map(Path, layout_paths):
         layout = layout_path.parent.name
         runs = sorted((root / "raw" / layout).glob("*/done"))
+        if reduced:
+            expected = ["r1", "r2"] if layout.startswith("fitting-") else ["r1"]
+            if [p.parent.name for p in runs] != expected:
+                raise ValueError(f"{layout}: expected completed repeats {expected}")
         if not runs:
             raise ValueError(f"{layout}: no completed repeats")
         for marker in runs:
@@ -69,8 +124,15 @@ def fit_grid(root):
             # validate_recovery_startup emits the resolved model/hw pair after
             # tokenizer initialization. Require live evidence for every repeat.
             with (marker.parent / "train.log").open(encoding="utf-8", errors="replace") as log:
-                identities = {match.groups() for line in log if "recovery calibration " in line
-                              for match in re.finditer(r"calibration_([a-f0-9]{16})_([a-f0-9]{16})\.json", line)}
+                identities = set()
+                flags = set()
+                for line in log:
+                    if "recovery calibration " in line:
+                        identities.update(re.findall(r"calibration_([a-f0-9]{16})_([a-f0-9]{16})\.json", line))
+                    if reduced:
+                        flags.update(re.findall(r"\b(overlap_grad_reduce|timing_log_level)\s+\.+\s+(\w+)", line))
+            if reduced and flags != {("overlap_grad_reduce", "True"), ("timing_log_level", "2")}:
+                raise ValueError(f"{marker.parent}: incompatible diagnostic flags {flags}")
             if len(identities) != 1:
                 raise ValueError(f"{marker.parent}: no unique post-tokenizer calibration fingerprint")
             model, actual_hw = identities.pop()
@@ -78,11 +140,38 @@ def fit_grid(root):
                 raise ValueError(f"{marker.parent}: runtime hardware fingerprint differs from launcher")
             fingerprints.add(model)
             digests.add(actual_hw)
+            if reduced:
+                if ((model, actual_hw, context["image"]) !=
+                        (priors["required_b7_model"], priors["required_b7_hw"], priors["image"])):
+                    raise ValueError(f"{marker.parent}: incompatible diagnostic priors")
+                actual = json.loads(layout_path.read_text(encoding="utf-8"))
+                stages = reduced_layout(layout).to_dict()["replicas"][0]["stages"]
+                if (actual["replicas"][0]["stages"] != stages or context.get("stages") != stages
+                        or context["nodes"] * 8 != sum(s["tp_size"] for s in stages)):
+                    raise ValueError(f"{layout}: unexpected collection layout")
+                services = defaultdict(list)
             dest = train if layout.startswith("fitting-") else holdout
             for row in records(marker.parent, context):
                 if row["kind"] == "stage_service":
                     role = (row["layer_end"] - row["layer_start"], row["first_stage"], row["last_stage"])
-                    dest[row["phase"], row["tp"], role].append(row["duration_us"])
+                    key = row["phase"], row["tp"], role
+                    if reduced:
+                        if row["microbatch"] != 31:
+                            services[key].append(row["duration_us"])
+                    else:
+                        dest[key].append(row["duration_us"])
+            if reduced:
+                label = f"{layout}/{marker.parent.name}"
+                repeats[label] = {}
+                for (phase, width, role), values in services.items():
+                    # Additional filler segments are checks, not fitting points.
+                    used = dest is holdout or (width, role) not in {
+                        (4, (21, 0, 1)), (1, (3, 0, 0)), (2, (5, 0, 0))}
+                    value = median(values)
+                    purpose = "holdout" if dest is holdout else ("fit" if used else "check")
+                    repeats[label][f"{phase}/{width}/{role}"] = dict(median_us=value, purpose=purpose)
+                    if used:
+                        dest[phase, width, role].append(value)
     if len(digests) != 1 or len(fingerprints) != 1 or not holdout:
         raise ValueError("expected a single hardware fingerprint and independent holdout measurements")
     compute = fit(train)
@@ -92,7 +181,11 @@ def fit_grid(root):
         predicted = np.dot(coeff, [layers, 1, first, last])
         observed = median(values)
         errors.append(float(abs(predicted - observed) / observed))
-    return dict(hw_digest=digests.pop(), model_fingerprint=fingerprints.pop(), compute=compute,
+    extra = {}
+    if reduced:
+        extra = dict(reduced=True, diagnostic_priors=priors, repeat_services=repeats,
+                     timing_log_level=2, overlap_grad_reduce=True)
+    return dict(hw_digest=digests.pop(), model_fingerprint=fingerprints.pop(), compute=compute, **extra,
                 holdout_stage_median_relative_error=median(errors),
                 holdout_stage_max_relative_error=max(errors))
 

@@ -1,5 +1,7 @@
 # 第 5 批 · Q 的 B7 留出、预算过滤与 B9 扫描
 
+这份报告保留释放旧状态前的结果。当前生产路径采用目标副本正常训练和释放后的显存估计，最新排名、固定布局与各档 H(R) 贡献见[释放后复算](soft_eval_v2_pinresihp.md)。
+
 ## 先校正 Δ₃₂
 
 32 卡的合同是 Δ₃₂ = D × 256 / 32。B7 的 spec 和 rank 0 均给出 14,400 s，符合 D=1,800 s。B7 固定重放旧布局，不经过候选选择。早期 CPU 夹具默认直接传入 1,800 s，相当于 D=225 s。第 4 批 TP8 表头也误将该值标成参考 D。修正了夹具函数和命令行默认值，默认预算改为 36 GiB。下表在原始 Q、R 不变时用 J=QΔ exp(−R/Δ) 重排，旧报告保留作历史快照。
@@ -49,7 +51,7 @@ T5-32 与 T1-64 rank 0 原始日志均为 overlap_grad_reduce=True、timing_log_
 
 ¹ T5 冷启动行与第 4 批一致，按 iter 4–6 计算，实测 3.3571 s。两者计时范围不同，冷启动仍然低估。旧 T1-64 的一半 profile 被覆盖，仅用 step_end 做完整步对比。
 
-## 第 5 批候选排名
+## 第 5 批旧状态释放前的候选排名（历史）
 
 8b、32 卡、故障 rank 13，GBS 32、MBS 1、默认 D=1800 s。使用 [T1–T5 合成夹具](../tests/unit_tests/recovery_decision/fixtures/t1_t5_8b.json)，关诊断 timer，按实际并发建组和并发 abort 的成本先验。原始 36 GiB 预算留 15% 安全余量，允许的预测峰值至多 30.6 GiB。健康副本固定 TP4/4/4/4 和层末端 10/20/30/36。下表给出受损副本。所有段从 0 开始，按所列右端点依次切分。Q 是全局 samples/s，J 是 samples。14 个评估项中有 8 个候选记录，搜索未超时。
 
@@ -66,9 +68,9 @@ T5-32 与 T1-64 rank 0 原始日志均为 overlap_grad_reduce=True、timing_log_
 
 第一名的 rank 15 用 TP1 承担 embedding 与第 0 层，lm_head 落在 TP4。其余段依次用 rank 12/14、8–11、4–7、0–3，健康副本保留 16–31。首段 TP1 的 embedding 仍需真机确认。该夹具为 TP1 首段固定附加代价设为零，精简校准应优先补这一缺失点。R 的建组项为 1.950 + 6.306 + 0.813 ≈ 9.069 s。正常计时口径独立实测不足，Q ±10% 与同布局 R ±25% 的正式验收仍待补跑，不据此得出 fault-aware 收益结论。
 
-### B9
+### B9（历史）
 
-[sweep_recovery_mtti.py](../scripts/sweep_recovery_mtti.py) 可对完整的同一次候选日志离线扫描。已有的 [解析翻转测试](../tests/unit_tests/recovery_decision/test_calibrated_costs.py) 寻找 log Q − R/Δ 上包络第一个交点，在 0.99 与 1.01 倍处分别做真实 CPU 搜索和日志回放。当前夹具首次翻转发生在 Δ₃₂ 约 4.760 s，低 R 的第 5 名换为第 3 名。这是测试条件，远离正式任务。
+[sweep_recovery_mtti.py](../scripts/sweep_recovery_mtti.py) 可对完整的同一次候选日志离线扫描。已有的 [解析翻转测试](../tests/unit_tests/recovery_decision/test_calibrated_costs.py) 寻找 log Q − R/Δ 上包络第一个交点，在 0.99 与 1.01 倍处分别做真实 CPU 搜索和日志回放。该版夹具首次翻转发生在 Δ₃₂ 约 4.760 s，低 R 的第 5 名换为第 3 名。这是测试条件，远离正式任务。
 
 | D s | Δ₃₂ s | 第一名 | Q | R s | J |
 |---:|---:|---|---:|---:|---:|
@@ -76,9 +78,9 @@ T5-32 与 T1-64 rank 0 原始日志均为 overlap_grad_reduce=True、timing_log_
 | 1800 | 14400 | TP1/2/4/4/4 | 12.62487 | 14.45952 | 181615.69 |
 | 7200 | 57600 | TP1/2/4/4/4 | 12.62487 | 14.45952 | 727010.05 |
 
-### CPU 复现
+### 当前版本 CPU 复现
 
-在仓库根目录运行。修改 --b7-holdout 后的归档路径即可核验 B7。最后三次搜索相互独立。
+在仓库根目录运行。修改 --b7-holdout 后的归档路径即可核验 B7。最后六次搜索相互独立，复现[释放后复算](soft_eval_v2_pinresihp.md)的数值。
 
 ```bash
 export NU_DISABLE_SPLIT_GROUP=1
@@ -86,5 +88,8 @@ export PYTHONPATH=.:Megatron-LM
 python tests/unit_tests/recovery_decision/test_calibrated_costs.py --b7-holdout /path/to/b7.tar.gz
 python tests/unit_tests/recovery_decision/test_calibrated_costs.py --reference-mtti-seconds 600
 python tests/unit_tests/recovery_decision/test_calibrated_costs.py --reference-mtti-seconds 1800
+python tests/unit_tests/recovery_decision/test_calibrated_costs.py --reference-mtti-seconds 3600
 python tests/unit_tests/recovery_decision/test_calibrated_costs.py --reference-mtti-seconds 7200
+python tests/unit_tests/recovery_decision/test_calibrated_costs.py --reference-mtti-seconds 30960
+python tests/unit_tests/recovery_decision/test_calibrated_costs.py --reference-mtti-seconds 78480
 ```

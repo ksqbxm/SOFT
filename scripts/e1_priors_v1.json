@@ -1,0 +1,111 @@
+{
+  "version": 1,
+  "archive_sha256": {
+    "s15_nu_profile_32g_nofault.tar.gz": "c89b0a070fc2ce82cdef544d807a3cdf4c9948c215f62f2935d9f42acdc40e7d",
+    "s15_timers_and_ranks_20261212.tar.gz": "125b7ce5e9be53bb1623a70fff634a1166e65a31df54b143feae7d10040da62c",
+    "diag_jit_raw_20261212.tar.gz": "3c74e8585231eea479d62600caded25a7087a232d236de360fdbe4123cff5354"
+  },
+  "source_commit": "73e562e8f43a2c41c37a8db0f048afb4c98c4a11",
+  "dirty": true,
+  "profile_iterations": {
+    "T5": [
+      4
+    ],
+    "S15": [
+      2,
+      3
+    ]
+  },
+  "training_microbatches": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14
+  ],
+  "required_b7_model": "b0dd2a85765bab86",
+  "required_b7_hw": "88b122d2a634594b",
+  "image": "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146",
+  "samples": [
+    {
+      "source": "T5",
+      "tp": 8,
+      "layers": 20,
+      "first": 1,
+      "last": 0,
+      "observations_per_phase": 120,
+      "fwd_us": 62966.3,
+      "bwd_us": 86134.85
+    },
+    {
+      "source": "T5",
+      "tp": 4,
+      "layers": 10,
+      "first": 0,
+      "last": 0,
+      "observations_per_phase": 60,
+      "fwd_us": 35201.25,
+      "bwd_us": 57919.25
+    },
+    {
+      "source": "T5",
+      "tp": 2,
+      "layers": 4,
+      "first": 0,
+      "last": 0,
+      "observations_per_phase": 30,
+      "fwd_us": 21973.300000000003,
+      "bwd_us": 38919.75
+    },
+    {
+      "source": "T5",
+      "tp": 1,
+      "layers": 2,
+      "first": 0,
+      "last": 1,
+      "observations_per_phase": 15,
+      "fwd_us": 37121.6,
+      "bwd_us": 68381.9
+    },
+    {
+      "source": "S15",
+      "tp": 4,
+      "layers": 9,
+      "first": 1,
+      "last": 0,
+      "observations_per_phase": 240,
+      "fwd_us": 35044.7,
+      "bwd_us": 54277.899999999994
+    },
+    {
+      "source": "S15",
+      "tp": 4,
+      "layers": 9,
+      "first": 0,
+      "last": 0,
+      "observations_per_phase": 480,
+      "fwd_us": 31728.6,
+      "bwd_us": 52526.05
+    },
+    {
+      "source": "S15",
+      "tp": 4,
+      "layers": 9,
+      "first": 0,
+      "last": 1,
+      "observations_per_phase": 240,
+      "fwd_us": 38064.649999999994,
+      "bwd_us": 66640.05
+    }
+  ]
+}

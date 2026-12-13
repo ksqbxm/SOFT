@@ -98,6 +98,7 @@ class DistributedDataParallel(_BaseDataParallel):
         # into buckets for model chunks after the first in the interleaved schedule).
         self.bucket_size = self.ddp_config.bucket_size
         self.force_all_reduce = False
+        self._sync_finishes = 0
         self._zero_grad_buffer_ready_for_zero_sync = False
         if isinstance(self.pp_group, list):
             pp_rank = self.pp_group[0].rank()
@@ -547,12 +548,17 @@ class DistributedDataParallel(_BaseDataParallel):
             bucket_group.start_grad_sync()
 
     def has_valid_grad_ready_count_baseline(self, expected_count: int = 1) -> bool:
-        """Return whether every overlap bucket has a complete ready-count baseline."""
+        """Require one completed sync or a complete overlap ready-count baseline."""
 
         bucket_groups = self.bucket_groups + self.expert_parallel_bucket_groups
+        if not self.ddp_config.overlap_grad_reduce:
+            # No per-parameter readiness hooks run in synchronous mode. Count only
+            # completed finalizations since the last zero_grad_buffer instead.
+            return bool(bucket_groups) and self._sync_finishes == expected_count and all(
+                group.grad_reduce_handle is None for group in bucket_groups
+            )
         valid = (
-            self.ddp_config.overlap_grad_reduce
-            and bool(bucket_groups)
+            bool(bucket_groups)
             and all(
                 bucket_group.has_valid_grad_ready_count_baseline(expected_count)
                 for bucket_group in bucket_groups
@@ -594,8 +600,6 @@ class DistributedDataParallel(_BaseDataParallel):
     def start_zero_grad_sync(self) -> None:
         """Mark zero gradients ready and enter the registered gradient-sync hooks."""
 
-        if not self.ddp_config.overlap_grad_reduce:
-            raise RuntimeError("zero-gradient sync requires overlap_grad_reduce")
         bucket_groups = self.bucket_groups + self.expert_parallel_bucket_groups
         if not bucket_groups:
             raise RuntimeError("zero-gradient sync requires at least one gradient bucket group")
@@ -607,12 +611,16 @@ class DistributedDataParallel(_BaseDataParallel):
             if bucket_group.grad_reduce_handle is not None:
                 raise RuntimeError("zero-gradient sync found an outstanding grad-reduce handle")
             if (
-                not bucket_group.is_first_batch
+                self.ddp_config.overlap_grad_reduce
+                and not bucket_group.is_first_batch
                 and set(bucket_group.golden_per_param_grad_ready_counts) != bucket_group.params
             ):
                 raise RuntimeError("zero-gradient sync requires a complete golden ready-count map")
 
         self._zero_grad_buffer_ready_for_zero_sync = False
+        if not self.ddp_config.overlap_grad_reduce:
+            # finalize_model_grads calls finish_grad_sync once on all participants.
+            return
         for bucket_group in bucket_groups:
             if bucket_group.is_first_batch:
                 bucket_group.per_param_grad_ready_counts = {
@@ -635,6 +643,9 @@ class DistributedDataParallel(_BaseDataParallel):
         """
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
+        if not self.ddp_config.overlap_grad_reduce:
+            self._sync_finishes += 1
+            self._zero_grad_buffer_ready_for_zero_sync = False
 
     def register_grad_sync_hooks(self, presync_hook=None, postsync_hook=None):
         """Register bucket-ready gradient sync hooks.
@@ -673,6 +684,7 @@ class DistributedDataParallel(_BaseDataParallel):
             buffer.reset()
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.reset()
+        self._sync_finishes = 0
         self._zero_grad_buffer_ready_for_zero_sync = True
 
     def broadcast_params(self):

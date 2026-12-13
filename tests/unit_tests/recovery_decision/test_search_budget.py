@@ -133,4 +133,5 @@ def test_idle_survivors_cannot_donate():
     assert result is not None
     assert set(source.active_ranks) - set(result.layout.active_ranks) == {9, 11}
     assert {seg.source_rank for seg in result.migration_plan.segments}.isdisjoint({9, 11})
-    assert result.recovery_microbatches == (8,)
+    assert result.recovery_microbatches == result.microbatches
+    assert sum(result.recovery_microbatches) == 8 and len(result.recovery_microbatches) == 2

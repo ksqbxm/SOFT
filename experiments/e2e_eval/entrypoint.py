@@ -14,15 +14,8 @@ import sys
 import time
 from pathlib import Path
 
-from config import (
-    ATOMIC,
-    DATA,
-    ROOT,
-    TOKENIZER,
-    read_json,
-    validate_train_argv,
-    write_json,
-)
+from config import (ATOMIC, DATA, ROOT, TOKENIZER, read_json,
+                    validate_train_argv, write_json)
 
 
 def fingerprint_inputs() -> dict:
@@ -125,6 +118,10 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
     faults = {e["iteration"]: e for e in spec["faults"] if e["event_id"] >= attempt["next_event"]}
     first = True
     diagnostics = None
+    if "pin_resihp" in spec:
+        from pin_resihp import check_pin_memory, install_pin
+
+        install_pin(spec)
     if os.getenv("NU_B7_REPLAY_RANK13") == "1":
         from recovery_diagnostics import install_b7_replay
 
@@ -146,6 +143,14 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             first = False
             from megatron.training import get_args
             effective = get_args()
+            if "comparison_overlap" in spec:
+                if (effective.overlap_grad_reduce != (spec["comparison_overlap"] == "on")
+                        or effective.timing_log_level != 0
+                        or getattr(effective, "nonuniform_parallel_profile_timers", False)
+                        or not getattr(effective, "recovery_calibration_data", None)):
+                    raise ValueError("ResiHP comparison requires timers off, the specified overlap and a loaded library")
+                if "pin_resihp" in spec:
+                    check_pin_memory(spec, effective)
             if int(effective.consumed_train_samples) != iteration * spec["gbs"]:
                 raise ValueError("loaded iteration and consumed samples disagree")
             policy = {k: getattr(effective,"recompute_"+k,None) for k in ("granularity","method","num_layers")}
@@ -159,6 +164,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                           "eod_mask_loss", "reset_position_ids", "reset_attention_mask",
                           "init_method_std", "fp16", "bf16", "accumulate_allreduce_grads_in_fp32",
                           "main_params_dtype", "main_grads_dtype", "exp_avg_dtype", "exp_avg_sq_dtype")
+                if "comparison_overlap" in spec:
+                    fields += ("overlap_grad_reduce", "timing_log_level", "nonuniform_parallel_profile_timers")
                 write_json(Path(spec["output_dir"]) / "evidence.json",
                            dict(input_sha256=fingerprint_inputs(),
                                 runtime=recorder.runtime_identity,

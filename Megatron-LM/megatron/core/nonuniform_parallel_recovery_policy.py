@@ -227,10 +227,10 @@ def _as_int_tuple(value: Any, name: str) -> tuple[int, ...]:
 def build_recovery_microbatch_plans(
     decision: RecoveryDecision, micro_batch_size: int
 ) -> dict[int, ReplicaMicrobatchPlan]:
-    """Assign the recovery-step sample window to donor (ownership-unchanged) target replicas.
+    """Reconstruct a historical donor-only recovery window for offline comparisons.
 
-    Returns an empty dict when every target replica rebuilds (no donor): after
-    synchronous migration all target replicas train the unconsumed window normally.
+    Production uses the permanent microbatch plan on every recovered replica.
+    The historical strategy returned an empty dict if no donors remained.
     """
 
     if decision.action is not RecoveryAction.RECONFIGURE:

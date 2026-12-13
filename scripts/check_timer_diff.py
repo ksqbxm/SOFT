@@ -29,7 +29,7 @@ def audit_run(run, comm):
     for row in records(run, context):
         if row["kind"] in ("stage_service", "step"):
             by_step[row["iter"]].append(row)
-    ratios, residuals = [], []
+    ratios, residuals, walls = [], [], []
     for iteration, rows in by_step.items():
         replicas = defaultdict(lambda: defaultdict(list))
         clocks = {}
@@ -52,7 +52,8 @@ def audit_run(run, comm):
                     service = stages[stage, phase]
                     if not service or len(service) != step["num_microbatches"] * service[0]["tp"]:
                         raise ValueError(f"{run}: incomplete {phase} service at step {iteration}, stage {stage}")
-                    taus.append(median(r["duration_us"] for r in service))
+                    taus.append(median(r["duration_us"] for r in service
+                                       if "stages" not in context or r["microbatch"] != 31))
                 phases.append(tuple(taus))
             nodes = [min(r["rank"] for r in stages[stage, "fwd"]) // 8 for stage in range(step["local_pp_size"])]
             widths = [stages[i, "fwd"][0]["tp"] for i in range(len(nodes))]
@@ -73,6 +74,7 @@ def audit_run(run, comm):
                 stages_spec.append((rows_at_stage[0]["layer_start"], rows_at_stage[0]["layer_end"], width, ranks))
             specs.append((replica_id, step["num_microbatches"], stages_spec))
         wall = max(clocks.values())
+        walls.append(wall)
         synced = gradient_finish(layout_from_spec(specs), ready, QWEN3_8B_SHAPE,
                                  comm.get("gradient_bytes_per_s", DEFAULT_GRADIENT_BYTES_PER_S))
         accounted = max(map(max, synced)) * 1e6
@@ -80,7 +82,7 @@ def audit_run(run, comm):
         residuals.append(wall - accounted)
     return dict(hw_digest=context["hw_digest"], boundary_transport_accounted=True, gradient_sync_accounted=True,
                 rendezvous_accounted=True,
-                steps=len(ratios),
+                steps=len(ratios), median_wall_us=median(walls),
                 median_compute_ratio=median(ratios), median_wall_minus_compute_us=median(residuals))
 
 
@@ -90,9 +92,13 @@ if __name__ == "__main__":
     parser.add_argument("--p2p-bw-json", required=True, type=Path)
     args = parser.parse_args()
     comm = section_comm(json.loads(args.p2p_bw_json.read_text()))
-    # The holdout audit is independent of the layouts used to fit tau.
-    runs = sorted((args.root / "raw").glob("holdout-*/*/done"))
+    # Reduced D is never used to set the residual. Preserve the original
+    # complete grid's holdout audit when no historical prior was imported.
+    path = args.root / "e1_fit.json"
+    fit = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    pattern = "*/*/done" if fit.get("reduced") else "holdout-*/*/done"
+    runs = sorted((args.root / "raw").glob(pattern))
     if not runs:
         parser.error("no completed holdout run")
-    result = {str(p.parent.relative_to(args.root)): audit_run(p.parent, comm) for p in runs}
+    result = {p.parent.relative_to(args.root).as_posix(): audit_run(p.parent, comm) for p in runs}
     (args.root / "timer_diff.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
