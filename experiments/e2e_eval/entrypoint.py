@@ -284,6 +284,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             # Commit-to-commit includes data, host and optimizer overhead. Synchronous
             # save following the previous commit is timed independently.
             wall = now - pending["previous_commit"]
+            if spec.get("mode") == "t0-14b":
+                state.update(interval_start_s=pending["previous_commit"], interval_end_s=now)
             recorder.emit("commit", **dict(state, duration_s=wall - pending["saved_s"]), commit_interval_s=wall,
                           train_step_s=state["duration_s"], consumed_samples=int(get_args().consumed_train_samples),
                           peak_allocated_bytes=torch.cuda.max_memory_allocated(),

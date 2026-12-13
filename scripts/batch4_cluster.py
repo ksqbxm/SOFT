@@ -46,7 +46,7 @@ CONSTRUCTION = ("serial-all", "parallel-all", "serial-used", "parallel-used", "t
 ABORT = ("control", "parallel-abort", "defer-abort", "parallel-defer-abort")
 PHASE_A = ("groups", "c5", "s15", "b7")
 COMPARISONS = {"baseline32": 4, "prod32": 4, "prod64": 8, "pin-resihp": 4, "pin-top1": 4}
-CHAIN_PARTS = {"cal14": 2, "sync14": 4, "node0-check": 2, "t3-14b": 1, "p3-cpu": 1, "p3-pp4": 32, "p3-pp8": 32}
+CHAIN_PARTS = {"cal14": 2, "sync14": 4, "node0-check": 2, "t3-14b": 1, "p3-cpu": 1, "p3-pp4": 32, "p3-pp8": 32, "t0-14b": 32}
 NODE_COUNTS = dict(groups=8, c5=8, s15=4, b7=4, calibration=2, **COMPARISONS, **CHAIN_PARTS)
 
 
@@ -428,6 +428,8 @@ def main():
             parser.error("use the new stage outputs or explicit prior inputs, not both")
         if not args.dry_run and source_identity()["dirty"]:
             parser.error("a clean checkout is required")
+        if "t0-14b" in args.only and (args.only != ("t0-14b",) or args.calibration_root):
+            parser.error("run t0-14b alone without a calibration library")
         if "sync14" in args.only and (args.only != ("sync14",) or not args.calibration_root):
             parser.error("run sync14 alone with --calibration-root pointing to the 14B E1 library")
         if "t3-14b" in args.only:
@@ -479,7 +481,7 @@ def main():
 
 
 def dataset_preflight(suite, parts):
-    if {"c5", "b7", "s15", "calibration", "cal14", "sync14", "p3-pp4", "p3-pp8", *COMPARISONS}.intersection(parts):
+    if {"c5", "b7", "s15", "calibration", "cal14", "sync14", "p3-pp4", "p3-pp8", "t0-14b", *COMPARISONS}.intersection(parts):
         log = suite.root / "preflight" / "helpers.log"
         print("Checking dataset helpers in the training image", log, flush=True)
         suite.step(1, log, "experiments/e2e_eval/dataset_helpers.py")

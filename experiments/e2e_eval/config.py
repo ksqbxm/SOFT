@@ -12,7 +12,7 @@ from pathlib import Path
 SCHEMA_VERSION = 3
 ATOMIC = "atomic256"
 ATOMIC_VERSION = 4
-P3_MODES = {"p3-pp4": 4, "p3-pp8": 8}
+P3_MODES = {"p3-pp4": 4, "p3-pp8": 8, "t0-14b": 4}
 PAPER_CKPT_INTERVAL = 20
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146"
@@ -193,8 +193,8 @@ def snapshot_dir(spec):
 def model_preset(name: str, world: int, mode="formal") -> dict:
     model = MODELS[name]
     if mode in P3_MODES:
-        if name != "32b" or world != 256:
-            raise ValueError("P3 requires 32b on 256 devices")
+        if name != ("14b" if mode == "t0-14b" else "32b") or world != 256:
+            raise ValueError("wrong no-fault model or device count")
         return dict(model, tp=8, pp=P3_MODES[mode])
     if world == 256:
         tp, pp = (4, 4) if mode == ATOMIC and name == "8b" else TOPOLOGY_256[name]

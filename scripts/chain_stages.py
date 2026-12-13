@@ -1,6 +1,8 @@
 """First phase of the chain protocol. Imported by the allocation controller."""
 
 import json
+import math
+import statistics
 from collections import defaultdict, deque
 from pathlib import Path
 
@@ -18,6 +20,7 @@ def memory_report(run: Path) -> dict:
     result = read_json(folder / "measurements.json")
     spec = read_json(run / "spec.json")
     pp = P3_MODES[spec["mode"]]
+    t0 = spec["mode"] == "t0-14b"
     if (result["status"] != "ok" or result["config_id"] != spec["config_id"]
             or result["overlap_grad_reduce"] is not False):
         raise ValueError(f"incomplete or mismatched P3 run {run}")
@@ -52,6 +55,12 @@ def memory_report(run: Path) -> dict:
         allocated = reserved = 0
         for i in range(1, 21):
             commit = steps[rank][i]
+            if t0:
+                start, end = commit["interval_start_s"], commit["interval_end_s"]
+                if (not math.isfinite(start) or not math.isfinite(end) or end <= start
+                        or not math.isclose(end - start, commit["commit_interval_s"])
+                        or (i > 1 and start != steps[rank][i - 1]["interval_end_s"])):
+                    raise ValueError(f"invalid T0 interval rank {rank} step {i}")
             a, r = commit["peak_allocated_bytes"], commit["peak_reserved_bytes"]
             if not (0 < a <= r <= capacity and a >= allocated and r >= reserved):
                 raise ValueError(f"invalid P3 peak rank {rank} step {i}")
@@ -66,13 +75,28 @@ def memory_report(run: Path) -> dict:
             capacity_minus_reserved_bytes=capacity - reserved,
         ))
     peak = max(cards, key=lambda c: c["peak_allocated_bytes"])
-    report = dict(status="ok", model="32b", tp=8, pp=pp, dp=32 // pp, gbs=128,
+    report = dict(status="ok", model="14b" if t0 else "32b", tp=8, pp=pp, dp=32 // pp, gbs=128,
                   microbatches=4 * pp, steps=20, samples=2560, config_id=spec["config_id"],
                   peak_rank=peak["rank"], peak_allocated_bytes=peak["peak_allocated_bytes"],
                   peak_reserved_bytes=max(c["peak_reserved_bytes"] for c in cards),
                   headroom_30_6_gib=peak["headroom_30_6_gib"], headroom_36_gib=peak["headroom_36_gib"],
                   cards=cards)
-    write_json(folder / "p3_memory.json", report)
+    if t0:
+        rows = [steps[0][i] for i in range(1, 21)]
+        times = [c["commit_interval_s"] for c in rows]
+        median = statistics.median(times)
+        cv = statistics.pstdev(times) / statistics.mean(times)
+        report.update(clock="rank0_perf_counter_s", median_s=median, cv=cv, cv_percent=100 * cv,
+                      samples_per_s=128 / median, seq_length=2048, micro_batch_size=1,
+                      peak_reserved_rank=max(cards, key=lambda c: c["peak_reserved_bytes"])["rank"],
+                      intervals=[dict(iteration=c["iteration"], start_s=c["interval_start_s"],
+                                      end_s=c["interval_end_s"], duration_s=c["commit_interval_s"],
+                                      samples=128, commit_wall_ns=c["wall_ns"]) for c in rows])
+        for card in cards:
+            card["reserved_headroom_30_6_gib"] = 30.6 - card["peak_reserved_bytes"] / GIB
+            card["reserved_headroom_36_gib"] = 36 - card["peak_reserved_bytes"] / GIB
+        print("T0 median seconds", median, "CV percent", 100 * cv, flush=True)
+    write_json(folder / ("t0.json" if t0 else "p3_memory.json"), report)
     return report
 
 
@@ -116,7 +140,8 @@ def collect(suite, part: str) -> None:
     elif part in P3_MODES:
         import launcher
 
-        manifest = generate(out, 256, 1, part, models=("32b",), cases=("no_fault",),
+        model = "14b" if part == "t0-14b" else "32b"
+        manifest = generate(out, 256, 1, part, models=(model,), cases=("no_fault",),
                             calibration_mode="build", reference_mtti_s=600, index_cache_policy=suite.index_cache_policy)
         path, = map(Path, read_json(manifest)["runs"])
         result = launcher.run_spec(path, suite.job, ",".join(suite.nodes[:32]), dry_run=suite.dry)

@@ -262,6 +262,8 @@ def measured_stages(spec, commits, events, primary):
         ]
         window = (formal_window(rows, spec["contract"]["steady_window"]) if spec["mode"] == "formal"
                   else rows[5:10] if len(rows) >= 10 else [])
+        if spec["mode"] == "t0-14b":
+            window = rows if [e["iteration"] for e in rows] == list(range(1, 21)) else []
         if spec["mode"] == ATOMIC:
             wanted = atomic_window(spec["case_id"], k)
             window = [e for e in rows if e["iteration"] in wanted]
@@ -276,7 +278,9 @@ def measured_stages(spec, commits, events, primary):
         stages.append(
             dict(
                 stage=k,
-                t_s=statistics.mean(e["duration_s"] for e in window) if window else None,
+                t_s=(statistics.median(e["commit_interval_s"] for e in window)
+                     if spec["mode"] == "t0-14b" and window else
+                     statistics.mean(e["duration_s"] for e in window) if window else None),
                 valid_steps=len(rows),
                 effective_tokens_per_sample=tokens,
                 peak_allocated_bytes=max(peaks, default=None),
@@ -997,6 +1001,8 @@ def parse_run(run: Path) -> dict:
             "batch_verified", "gbs_consistent", "stage", "loss", "loss_source", "loss_missing_reason", "effective_tokens",
             "tokens_per_s", "effective_tokens_per_s", "effective_tokens_per_s_alive_gpu",
         ]
+        if spec["mode"] == "t0-14b":
+            columns += ["interval_start_s", "interval_end_s"]
         writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(commits)
