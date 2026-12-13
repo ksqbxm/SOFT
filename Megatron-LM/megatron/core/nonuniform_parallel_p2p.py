@@ -161,6 +161,7 @@ class NonuniformPipelineCommunicator:
         self._sequence_sharded = bool(getattr(config, "sequence_parallel", False))
         self._boundary_plans: dict[tuple[bool, tuple[int, ...]], _BoundaryExchangePlan] = {}
         self._pending_sends = deque()
+        self._p2p_timers = []
         self._exchange_seq = 0
         self._stream_pool_depth = max(2, self.pp_group.size() + 2)
         if torch.cuda.is_available():
@@ -447,6 +448,26 @@ class NonuniformPipelineCommunicator:
             return tensor_recv_prev, tensor_recv_next, None
         return tensor_recv_prev, tensor_recv_next, (handles or None)
 
+    def _timed_exchange(self, name, exchange, **kwargs):
+        """Measure scheduler-visible dependencies without synchronizing an in-flight send."""
+        timers = getattr(self.config, "timers", None)
+        if timers is None or getattr(timers, "_log_level", 0) < 2:
+            return exchange(**kwargs)
+        timer = timers(name, log_level=2)
+        if not getattr(self.config, "overlap_p2p_comm", False):
+            timer.start()
+            try:
+                return exchange(**kwargs)
+            finally:
+                timer.stop()
+        begin = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        begin.record()
+        result = exchange(**kwargs)
+        end.record()
+        self._p2p_timers.append((timer, begin, end))
+        return result
+
     def _communicate_for_schedule(self, **kwargs):
         """Wait for consumed receives, retaining asynchronous send storage."""
 
@@ -466,6 +487,12 @@ class NonuniformPipelineCommunicator:
 
         while self._pending_sends:
             self._pending_sends.popleft().wait()
+        if self._p2p_timers:
+            # Resolve events only after all schedule sends and receives have been submitted.
+            self._p2p_timers[-1][2].synchronize()
+            for timer, begin, end in self._p2p_timers:
+                timer.set_elapsed(timer.elapsed(reset=False) + begin.elapsed_time(end) / 1000)
+            self._p2p_timers.clear()
 
     def _profile_stage_mark(self, phase: str) -> None:
         """Record one stage-service boundary event (no-op unless profiling).
@@ -501,7 +528,8 @@ class NonuniformPipelineCommunicator:
             if is_first_stage:
                 input_tensors.append(None)
             else:
-                input_tensor, _, _ = self._communicate_for_schedule(
+                input_tensor, _, _ = self._timed_exchange(
+                    "forward-recv", self._communicate_for_schedule,
                     tensor_send_next=None,
                     tensor_send_prev=None,
                     recv_prev=True,
@@ -524,7 +552,8 @@ class NonuniformPipelineCommunicator:
             if is_last_stage:
                 output_tensor_grads.append(None)
             else:
-                _, output_tensor_grad, _ = self._communicate_for_schedule(
+                _, output_tensor_grad, _ = self._timed_exchange(
+                    "backward-recv", self._communicate_for_schedule,
                     tensor_send_next=None,
                     tensor_send_prev=None,
                     recv_prev=False,
@@ -543,7 +572,8 @@ class NonuniformPipelineCommunicator:
             output_tensors = [output_tensors]
         for output_tensor in output_tensors:
             if not is_last_stage:
-                self._communicate_for_schedule(
+                self._timed_exchange(
+                    "forward-send", self._communicate_for_schedule,
                     tensor_send_next=output_tensor,
                     tensor_send_prev=None,
                     recv_prev=False,
@@ -559,7 +589,8 @@ class NonuniformPipelineCommunicator:
             input_tensor_grads = [input_tensor_grads]
         for input_tensor_grad in input_tensor_grads:
             if not is_first_stage:
-                self._communicate_for_schedule(
+                self._timed_exchange(
+                    "backward-send", self._communicate_for_schedule,
                     tensor_send_next=None,
                     tensor_send_prev=input_tensor_grad,
                     recv_prev=False,
@@ -582,7 +613,8 @@ class NonuniformPipelineCommunicator:
             if is_last_stage:
                 output_tensor_grads.append(None)
             else:
-                _, output_tensor_grad, _ = self._communicate_for_schedule(
+                _, output_tensor_grad, _ = self._timed_exchange(
+                    "forward-send-backward-recv", self._communicate_for_schedule,
                     tensor_send_next=output_tensor,
                     tensor_send_prev=None,
                     recv_prev=False,
@@ -608,7 +640,8 @@ class NonuniformPipelineCommunicator:
             if is_first_stage:
                 input_tensors.append(None)
             else:
-                input_tensor, _, _ = self._communicate_for_schedule(
+                input_tensor, _, _ = self._timed_exchange(
+                    "backward-send-forward-recv", self._communicate_for_schedule,
                     tensor_send_next=None,
                     tensor_send_prev=input_tensor_grad,
                     recv_prev=True,
@@ -628,7 +661,8 @@ class NonuniformPipelineCommunicator:
     ):
         """Send and receive forward activations across adjacent stages."""
 
-        input_tensor, _, handles = self._communicate(
+        input_tensor, _, handles = self._timed_exchange(
+            "forward-send-forward-recv", self._communicate,
             tensor_send_next=output_tensor,
             tensor_send_prev=None,
             recv_prev=recv_prev,
@@ -649,7 +683,8 @@ class NonuniformPipelineCommunicator:
     ):
         """Send and receive activation gradients across adjacent stages."""
 
-        _, output_tensor_grad, handles = self._communicate(
+        _, output_tensor_grad, handles = self._timed_exchange(
+            "backward-send-backward-recv", self._communicate,
             tensor_send_next=None,
             tensor_send_prev=input_tensor_grad,
             recv_prev=False,
@@ -671,7 +706,8 @@ class NonuniformPipelineCommunicator:
     ):
         """Exchange forward activations and backward gradients together."""
 
-        input_tensor, output_tensor_grad, _ = self._communicate(
+        input_tensor, output_tensor_grad, _ = self._timed_exchange(
+            "forward-backward-send-forward-backward-recv", self._communicate,
             tensor_send_next=output_tensor,
             tensor_send_prev=input_tensor_grad,
             recv_prev=recv_prev,

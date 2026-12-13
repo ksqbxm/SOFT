@@ -10,7 +10,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Megatron-LM"))
 
 from build_calibration_library import section_comm
 from e1_fit import records
-from megatron.core.recovery_decision.qmodel import BoundaryTransport
+from megatron.core.recovery_decision.layout_gen import layout_from_spec
+from megatron.core.recovery_decision.model_shape import QWEN3_8B_SHAPE
+from megatron.core.recovery_decision.qmodel import (BoundaryTransport,
+                                                    gradient_finish)
 from megatron.core.recovery_decision.simulator import (ReplicaSimSpec,
                                                        simulate_replica)
 
@@ -37,9 +40,9 @@ def audit_run(run, comm):
                 replicas[r["replica_id"]][r["stage_id"], r["phase"]].append(r)
         if len(clocks) != 8 * context["nodes"]:
             raise ValueError(f"{run}: incomplete rank clocks at step {iteration}")
-        predicted = []
+        ready, specs = [], []
         expected_replicas = {r["replica_id"] for r in rows}
-        for replica_id in expected_replicas:
+        for replica_id in sorted(expected_replicas):
             stages = replicas[replica_id]
             step = next(r for r in rows if r["replica_id"] == replica_id)
             phases = []
@@ -60,13 +63,22 @@ def audit_run(run, comm):
                                             comm["link_intra_us"], False)
             forward = tuple(link(i, i + 1) for i in range(len(nodes) - 1))
             backward = tuple(link(i + 1, i) for i in range(len(nodes) - 1))
-            predicted.append(simulate_replica(ReplicaSimSpec(*phases, step["num_microbatches"],
-                                                             forward, backward)).makespan)
+            sim = simulate_replica(ReplicaSimSpec(*phases, step["num_microbatches"], forward, backward))
+            ready.append(tuple(ops[-1].end * 1e-6 for ops in sim.ops))
+            stages_spec = []
+            for i, width in enumerate(widths):
+                rows_at_stage = stages[i, "fwd"]
+                ranks = sorted({r["rank"] for r in rows_at_stage})
+                stages_spec.append((rows_at_stage[0]["layer_start"], rows_at_stage[0]["layer_end"], width, ranks))
+            specs.append((replica_id, step["num_microbatches"], stages_spec))
         wall = max(clocks.values())
-        accounted = max(predicted)
+        synced = gradient_finish(layout_from_spec(specs), ready, QWEN3_8B_SHAPE,
+                                 comm.get("gradient_bytes_per_s", comm["p2p_inter_bytes_per_s"]))
+        accounted = max(map(max, synced)) * 1e6
         ratios.append(accounted / wall)
         residuals.append(wall - accounted)
-    return dict(hw_digest=context["hw_digest"], boundary_transport_accounted=True, steps=len(ratios),
+    return dict(hw_digest=context["hw_digest"], boundary_transport_accounted=True, gradient_sync_accounted=True,
+                steps=len(ratios),
                 median_compute_ratio=median(ratios), median_wall_minus_compute_us=median(residuals))
 
 

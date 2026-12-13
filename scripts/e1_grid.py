@@ -53,8 +53,8 @@ def worker(layout, run, iters):
     args = train_argv(spec, layout.parent, run)
     # The normal tokenizer pads to the layout's TP LCM. Keep the 8b anchor
     # fixed even when calibration deliberately varies that LCM.
-    args += ["--padded-vocab-size", "152064",
-             "--nonuniform-parallel-profile-timers-output", str(run / "profile.jsonl")]
+    args += ["--padded-vocab-size", "152064"]
+    args[args.index("--nonuniform-parallel-profile-timers-output") + 1] = str(run / "profile.jsonl")
     run.mkdir(parents=True, exist_ok=True)
     rank = int(os.environ["SLURM_PROCID"])
     if rank == 0:

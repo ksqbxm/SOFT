@@ -39,7 +39,7 @@ CALIBRATION_ROOT = ROOT / "experiments/e2e_eval/calibration"
 INTERVALS = (600, 1800, 3600, 7200, 30960, 78480)
 
 
-RECOVERY_PROBE_ENV = ("NU_B7_REPLAY_RANK13", "NU_RECOVERY_KINETO", "NU_RECOVERY_REUSE_GROUPS",
+RECOVERY_PROBE_ENV = ("NU_DISABLE_GRAD_OVERLAP", "NU_B7_REPLAY_RANK13", "NU_RECOVERY_KINETO", "NU_RECOVERY_REUSE_GROUPS",
                       "NU_RECOVERY_DEFER_ABORT")
 
 
@@ -203,6 +203,8 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
     expected_env = dict(ENV)
     if spec.get("diagnostic") and not legacy and spec["mode"] == "smoke" and spec["method"] == "soft":
         expected_env.update({key: "1" for key in RECOVERY_PROBE_ENV if key in spec["env"]})
+        if "NU_DISABLE_GRAD_OVERLAP" in spec["env"] and spec["case_id"] != "no_fault":
+            raise ValueError("disabling gradient overlap is restricted to no_fault diagnostics")
         if "NU_B7_REPLAY_RANK13" in spec["env"] and (world, spec["model_name"], spec["case_id"]) != (32, "8b", "single_gpu"):
             raise ValueError("B7 replay requires a 32-card 8b single_gpu diagnostic")
     if legacy:
@@ -388,7 +390,12 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
                  "--recovery-calibration-mode", spec["recovery_calibration_mode"],
                  "--recovery-mtti-seconds", str(spec["recovery_mtti_seconds"])]
         if spec.get("diagnostic"):
-            args += ["--timing-log-level", "2", "--nonuniform-parallel-profile-timers"]
+            output = run_dir / "measurements" / "nu_profile.jsonl"
+            args += ["--timing-log-level", "2", "--timing-log-option", "all",
+                     "--nonuniform-parallel-profile-timers",
+                     "--nonuniform-parallel-profile-timers-output", str(output)]
+            if spec.get("env", {}).get("NU_DISABLE_GRAD_OVERLAP") == "1":
+                args += ["--nonuniform-overlap-grad-reduce", "off"]
         if spec["faults"]:
             args += ["--nonuniform-parallel-prototype-elastic-config", str(config_dir / "faults.json")]
     elif spec["mode"] == ATOMIC:
@@ -413,6 +420,14 @@ def validate_train_argv(spec: dict, args: list[str]) -> None:
     if spec["method"] != "soft":
         return
     options = [token.partition("=")[0] for token in args]
+    overlap_option = "--nonuniform-overlap-grad-reduce"
+    disabled = spec.get("env", {}).get("NU_DISABLE_GRAD_OVERLAP") == "1"
+    if options.count(overlap_option) != int(disabled):
+        raise ValueError("gradient overlap option conflicts with spec")
+    if disabled:
+        i = args.index(overlap_option)
+        if args[i+1:i+2] != ["off"] or not spec.get("diagnostic") or spec.get("faults"):
+            raise ValueError("invalid no-fault gradient overlap diagnostic")
     if "--disable-jit-fuser" in options:
         raise ValueError("unsupported --disable-jit-fuser")
     if spec["mode"] != "smoke" and any(

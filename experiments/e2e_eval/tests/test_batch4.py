@@ -1,0 +1,83 @@
+"""Controller-only coverage of the batch 4 collection plan and clock boundaries."""
+import json
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from scripts import batch4_cluster as cluster
+from scripts.batch4_measurements import summarize
+
+
+def test_collection_matrix_and_artifacts(monkeypatch, tmp_path):
+    output = tmp_path / "diagnostic"
+    monkeypatch.setenv("NU_RECOVERY_DEFER_ABORT", "1")
+    monkeypatch.setattr(sys, "argv", ["batch4_cluster.py", str(output), "--dry-run"])
+    monkeypatch.setattr(cluster.launcher.shutil, "which", lambda _: None)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("unexpected cluster command"))
+    cluster.main()
+    plan = json.loads((output / "collection.json").read_text())
+    assert not plan["failures"]
+    assert len([s for s in plan["steps"] if s.get("log", "").endswith("worker.log")]) == 20
+    assert all(step["argv"][0] == "srun" and "LAUNCH_BACKEND=torchrun" in step["argv"]
+               for step in plan["steps"] if "argv" in step)
+    runs = [s["result"] for s in plan["steps"] if "spec" in s]
+    assert len(runs) == 5
+    for run in runs:
+        argv = run["training_argv"]
+        assert "NU_RECOVERY_DEFER_ABORT" not in run["environment"]
+        assert argv[argv.index("--timing-log-option") + 1] == "all"
+        dest = argv[argv.index("--nonuniform-parallel-profile-timers-output") + 1]
+        assert Path(dest) == Path(run["output_dir"]) / "measurements/nu_profile.jsonl"
+        assert ("--nonuniform-overlap-grad-reduce" in argv) == (run is runs[-1])
+    assert runs[0]["environment"]["NU_B7_REPLAY_RANK13"] == "1"
+    assert runs[-1]["training_argv"][-2:] == ["--nonuniform-overlap-grad-reduce", "off"]
+    assert len({run["output_dir"] for run in runs}) == 5
+    assert [len(run["nodes"]) for run in runs] == [4, 4, 8, 4, 4]
+    assert {r for s in cluster.target(64)["replicas"] for t in s["stages"]
+            for r in t["ranks"]} == set(range(64)) - {13}
+    profile = Path(runs[-1]["output_dir"]) / "measurements/nu_profile_rank7.jsonl"
+    profile.parent.mkdir(parents=True)
+    profile.write_text("{}")
+    cluster.archive(output)
+    with tarfile.open(output.with_suffix(".tar.gz")) as archive:
+        assert profile.relative_to(output).as_posix() in archive.getnames()
+
+
+def test_preconnect_envelope_uses_last_group_and_first_payload():
+    rows = []
+    for rank in (0, 1):
+        rows.extend([
+            dict(rank=rank, event="fault_start", iteration=2, wall_ns=99+rank),
+            dict(rank=rank, event="training_groups_end", iteration=2, wall_ns=200+rank),
+            dict(rank=rank, event="preconnect_plan", iteration=3, edge_count=1),
+            dict(rank=rank, event="preconnect_edge", iteration=3, source=0, target=1,
+                 start_ns=15, end_ns=17, start_wall_ns=211+rank, round=0),
+            dict(rank=rank, event="transfer_end", iteration=2, launch_wall_ns=230+rank,
+                 wall_ns=250-rank, duration_s=1e-8),
+        ])
+    data = summarize(rows, 2)
+    assert data["last_group_rank"] == data["first_completion_rank"] == 1
+    assert data["first_launch_rank"] == 0
+    assert data["groups_to_first_launch_s"] == 29e-9
+    assert data["groups_to_first_completion_s"] == 48e-9
+    assert data["plan_verified"]
+    assert data["rounds"] == [dict(round=0, pairs=1, start_wall_ns=211,
+                                   wall_span_s=3e-9, slowest_endpoint_s=2e-9)]
+    with pytest.raises(ValueError, match="incomplete"):
+        summarize(rows[:8] + rows[-1:], 2)
+    rows[-2]["round"] = 1
+    with pytest.raises(ValueError, match="disagree"):
+        summarize(rows, 2)
+
+
+def test_step_inherits_empty_stdin(monkeypatch, tmp_path):
+    suite = cluster.Collection(type("Args", (), dict(dry_run=True, only="s15", output=tmp_path / "x")))
+    suite.dry = False
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: calls.append((argv, kw)))
+    suite.step(2, tmp_path / "log", "torchrun", "test.py")
+    assert calls[0][0][0] == "srun"
+    assert calls[0][1]["stdin"] == subprocess.DEVNULL

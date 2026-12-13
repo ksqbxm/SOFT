@@ -63,6 +63,8 @@ class CandidateEval:
     # Search-internal plan over the layer-folded schema (segments only);
     # compiler.decide builds the full MigrationPlan for the winner.
     migration_plan: object = None
+    q_components: dict | None = None
+    r_components: dict | None = None
 
     @property
     def key(self) -> tuple:
@@ -373,11 +375,15 @@ class RecoverySearch:
         else:
             t_rec = 0.0
         t_tr = self.rmodel.transfer_s(plan, weights, fallback_track=self.bw_lb)
-        q = self.gbs / self.qmodel.t_hat(layout)
+        q_components = self.qmodel.step_components(layout)
+        q = self.gbs / sum(q_components.values())
+        parts = self.rmodel.group_components(self.source, layout)
         r = self.rmodel.credited_r(
-            w_var_s=self.rmodel.group_cost(self.source, layout), t_rec=t_rec, t_tr=t_tr, gbs=self.gbs,
-            q=q if healthy else None,
+            world_s=parts["world_s"], w_var_s=parts["init_s"] + parts["abort_s"],
+            t_rec=t_rec, t_tr=t_tr, gbs=self.gbs, q=q if healthy else None,
         )
+        parts.update(transfer_s=t_tr, recovery_step_s=t_rec, overlap_s=self.rmodel.rho_overlap * min(t_rec, t_tr),
+                     extra_s=self.rmodel.z_i_s, credit_s=self.gbs / q if healthy else 0.)
         j = q * self.hazard.h(r)
         return CandidateEval(
             spec=spec,
@@ -390,7 +396,7 @@ class RecoverySearch:
             microbatches=tuple(alloc),
             healthy_ids=frozenset(healthy),
             recovery_microbatches=tuple(recovery_alloc),
-            migration_plan=plan,
+            migration_plan=plan, q_components=q_components, r_components=parts,
         )
 
     def _lb_components(self, spec):
@@ -572,6 +578,7 @@ class RecoverySearch:
                     "MTTI": self.hazard.h(0), "calibration": config.calibration,
                     "layout": layout.to_dict(), "microbatches": evaluated.microbatches,
                     "recovery_microbatches": evaluated.recovery_microbatches,
+                    "Q_components": evaluated.q_components, "R_components": evaluated.r_components,
                     "predicted_step_s": self.gbs / evaluated.q, "predicted_peak_bytes": peak,
                 })
                 if outcome.best is None:

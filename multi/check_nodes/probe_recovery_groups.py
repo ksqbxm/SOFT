@@ -11,12 +11,45 @@ import os
 import socket
 import statistics
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
 
-MODES = ("control", "reuse", "defer-abort", "both")
+MODES = ("control", "reuse", "defer-abort", "both", "parallel-abort", "parallel-defer-abort")
+DEFERRED = ("defer-abort", "both", "parallel-defer-abort")
+PARALLEL = ("parallel-abort", "parallel-defer-abort")
+
+
+def old_specs(size):
+    """Recreate the full initial 8b training communicator inventory by namespace."""
+    from megatron.core.nonuniform_parallel_layout import \
+        NonuniformParallelLayout
+
+    from experiments.e2e_eval.config import MODELS, layout
+    from multi.check_nodes.probe_group_construction import specs
+
+    if size not in (32, 64):
+        raise ValueError("full abort probe requires 32 or 64 ranks")
+    source = NonuniformParallelLayout.from_dict(layout(MODELS["8b"], size))
+    return tuple(specs(source, used_only=False, sequence_parallel=False))
+
+
+def abort_all(detached, metadata, device, *, parallel):
+    """Abort every detached handle once. Worker errors must fail the probe."""
+    def finish(group):
+        torch.cuda.set_device(device)
+        namespace, members = metadata[group]
+        start = time.perf_counter_ns()
+        group.abort()
+        return dict(namespace=namespace, members=members, start_ns=start, end_ns=time.perf_counter_ns())
+
+    if parallel and detached:
+        with ThreadPoolExecutor(max_workers=len(detached)) as pool:
+            return list(pool.map(finish, detached))
+    return [finish(group) for group in detached]
+
 
 
 def memberships(size, victim):
@@ -81,7 +114,8 @@ def sample(store, label, group, members, me, *, repeats=6):
 
 def register_retained(group, snapshot, mapped):
     """Restore c10d registry entries for the original live RCCL communicator."""
-    from megatron.core.nonuniform_parallel import register_retained_recovery_group
+    from megatron.core.nonuniform_parallel import \
+        register_retained_recovery_group
 
     register_retained_recovery_group(group, snapshot, mapped)
 
@@ -104,7 +138,10 @@ def run(output, mode):
     me, size = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     victim = min(13, size - 2)
     survivors, retained, obsolete, changed = memberships(size, victim)
-    reuse, defer = mode in ("reuse", "both"), mode in ("defer-abort", "both")
+    reuse, defer = mode in ("reuse", "both"), mode in DEFERRED
+    full_layout = os.getenv("PROBE_ABORT_LAYOUT") == "1"
+    if full_layout and reuse:
+        raise ValueError("retained-pair modes require the original pair probe")
     nu.initialize_nonuniform_distributed()
     if not nu.nonuniform_split_disabled():
         raise RuntimeError("probe requires the evaluation environment NU_DISABLE_SPLIT_GROUP=1")
@@ -124,11 +161,18 @@ def run(output, mode):
         print(json.dumps(dict(event="group_probe", mode=mode, rank=me, stage=stage)), flush=True)
 
     sample(store, "old-world", None, tuple(range(size)), me, repeats=2)
-    old, _ = create("old-retained", retained)
-    retired, _ = create("old-obsolete", obsolete)
-    sample(store, "old-retained", old, retained, me, repeats=2)
-    sample(store, "old-obsolete", retired, obsolete, me, repeats=2)
-    snapshot = (c10d._world.pg_map[old], c10d._world.pg_backend_config[old]) if me in retained else None
+    inventory = old_specs(size) if full_layout else (("old-retained", retained), ("old-obsolete", obsolete))
+    old = snapshot = None
+    metadata = {}
+    for index, (namespace, members) in enumerate(inventory):
+        label = f"{namespace}/{index}"
+        group, _ = create(label, members)
+        sample(store, label, group, members, me, repeats=2)
+        if me in members:
+            metadata[group] = (namespace, members)
+            if namespace == "old-retained":
+                old = group
+                snapshot = c10d._world.pg_map[group], c10d._world.pg_backend_config[group]
     # A survivor on the same host confirms that the victim process really
     # exited before anyone starts rebuilding. Its /proc entry may be a zombie
     # until torchrun reaps it.
@@ -173,9 +217,10 @@ def run(output, mode):
     with nu._NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
         detached = list(nu._NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS)
         nu._NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS.clear()
-    for handle, members in ((old, retained), (retired, obsolete)):
-        if me in members and not any(pg is handle for pg in detached):
-            raise RuntimeError("expected old process group was not detached")
+    if set(detached) != set(metadata) or len(detached) != len(metadata):
+        raise RuntimeError("detached handles differ from old communicator inventory")
+    report["full_layout"] = full_layout
+    report["parallel_abort"] = mode in PARALLEL
     if reuse and me in retained:
         detached.remove(old)
 
@@ -183,10 +228,10 @@ def run(output, mode):
         emit("abort_after_commit" if defer else "abort_before_create")
         start = time.perf_counter()
         report["abort_start_monotonic_s"] = start
-        for group in detached:
-            group.abort()
+        report["abort_spans"] = abort_all(detached, metadata, device, parallel=mode in PARALLEL)
         report["abort_s"] = time.perf_counter() - start
         gate(store, "aborted", survivors, me)
+        report["abort_with_peer_wait_s"] = time.perf_counter() - start
 
     report["replacement_world"] = sample(store, "replacement-world", None, survivors, me)
     if not defer:
@@ -225,6 +270,9 @@ def check(output, mode, size):
     victim = min(13, size - 2)
     survivors, retained, _, changed = memberships(size, victim)
     expected = {f"rank-{r}.json" for r in survivors}
+    full_layout = os.getenv("PROBE_ABORT_LAYOUT") == "1"
+    inventory = old_specs(size) if full_layout else (("old-retained", retained), ("old-obsolete", (0, victim, size - 1)))
+    abort_times = {}
     if {p.name for p in output.glob("rank-*.json")} != expected:
         raise ValueError("incomplete survivor evidence")
     for r in survivors:
@@ -237,8 +285,20 @@ def check(output, mode, size):
         reused = mode in ("reuse", "both") if r in retained else None
         if row["reused_original_handle"] is not reused:
             raise ValueError(f"wrong communicator identity: rank {r}")
-        if (row["abort_start_monotonic_s"] > row["simulated_commit_monotonic_s"]) != (mode in ("defer-abort", "both")):
+        if (row["abort_start_monotonic_s"] > row["simulated_commit_monotonic_s"]) != (mode in DEFERRED):
             raise ValueError(f"incorrect abort ordering: rank {r}")
+        if row.get("full_layout", False) != full_layout or row.get("parallel_abort", False) != (mode in PARALLEL):
+            raise ValueError(f"wrong abort mode: rank {r}")
+        if full_layout or mode in PARALLEL or "abort_spans" in row:
+            expected_groups = sorted((ns, tuple(group)) for ns, group in inventory
+                                     if r in group and not (reused and ns == "old-retained"))
+            spans = row["abort_spans"]
+            observed = sorted((span["namespace"], tuple(span["members"])) for span in spans)
+            if expected_groups != observed or any(span["end_ns"] <= span["start_ns"] for span in spans):
+                raise ValueError(f"incomplete abort evidence: rank {r}")
+            if not 0 <= row["abort_s"] <= row["abort_with_peer_wait_s"] < math.inf:
+                raise ValueError(f"invalid abort duration: rank {r}")
+            abort_times[r] = row["abort_s"]
         for label, members in (("replacement_world", survivors), ("retained_membership", retained),
                                ("changed_membership", changed)):
             timing = row[label]
@@ -257,7 +317,9 @@ def check(output, mode, size):
                 timing["warm_median_s"] != statistics.median(timing["warm_s"])
             ):
                 raise ValueError(f"incomplete timings: {r} {label}")
-    return dict(status="passed", mode=mode, size=size, victim=victim, survivors=len(survivors))
+    return dict(status="passed", mode=mode, size=size, victim=victim, survivors=len(survivors),
+                max_local_abort_s=max(abort_times.values(), default=None),
+                slowest_rank=max(abort_times, key=abort_times.get, default=None))
 
 
 if __name__ == "__main__":

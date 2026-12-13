@@ -121,6 +121,40 @@ class BoundaryTransport:
         return relay + hops * (intra_latency_us + 1e6 * nbytes / self.intra_bytes_per_s)
 
 
+def gradient_finish(
+    layout: NonuniformParallelLayout, ready: list[tuple[float, ...]], model: ModelShape, bandwidth: float | None
+) -> list[list[float]]:
+    """Approximate the cross-layout critical path of FP32 gradient reductions.
+
+    Partition the decoder by the union of all stage boundaries. Overlapping
+    owners rendezvous once per interval, in backward order. The narrowest TP
+    owner has the largest local shard. Stages with disjoint owners can overlap.
+    Homogeneous DP synchronization remains in the existing baseline fit.
+    """
+    clocks = [list(row) for row in ready]
+    replicas = layout.replicas
+    if bandwidth is None or len(replicas) < 2:
+        return clocks
+    positions = [len(rep.stages) - 1 for rep in replicas]
+    end = layout.num_layers
+    ring_factor = 2 * (len(replicas) - 1) / len(replicas)
+    while end:
+        owners = [rep.stages[pos] for rep, pos in zip(replicas, positions)]
+        start = max(stage.layer_start for stage in owners)
+        if len({(s.layer_start, s.layer_end, s.tp_size) for s in owners}) > 1:
+            count = stage_param_count(end - start, first=start == 0, last=end == layout.num_layers,
+                                      model=model)
+            payload = 4 * count / min(stage.tp_size for stage in owners)
+            arrive = max(row[pos] for row, pos in zip(clocks, positions))
+            finish = arrive + ring_factor * payload / bandwidth
+            for row, pos in zip(clocks, positions):
+                row[pos] = finish
+        for index, stage in enumerate(owners):
+            if stage.layer_start == start:
+                positions[index] -= 1
+        end = start
+    return clocks
+
 class QModel:
     """The four-outlet scorer over one fault context's candidate layouts."""
 
@@ -140,6 +174,7 @@ class QModel:
         rho_sync: float = 0.0,
         c_sync_s: float = 0.0,
         t_residual_s: float = 0.0,
+        grad_bytes_per_s: float | None = None,
     ):
         self.core = core
         self.tau_fwd = tau_fwd
@@ -156,6 +191,9 @@ class QModel:
         self.rho_sync = rho_sync
         self.c_sync_s = c_sync_s
         self.t_residual_s = t_residual_s
+        self.grad_bytes_per_s = grad_bytes_per_s
+        if grad_bytes_per_s is not None and not 0 < grad_bytes_per_s < float("inf"):
+            raise ValueError("gradient bandwidth must be finite and positive")
 
     @staticmethod
     def stage_time_lb_of(
@@ -212,9 +250,10 @@ class QModel:
             nbytes, sender.tp_size, receiver.tp_size, local, latency, self.link_latency_us, w.sequence_parallel
         ) * 1e-6
 
-    def t_compute(self, layout: NonuniformParallelLayout) -> float:
-        """Simulator-defined compute time: max makespan over replicas."""
-        distinct_specs = set()
+    def _stage_ready(self, layout: NonuniformParallelLayout) -> list[tuple[float, ...]]:
+        """Finish of each stage's last backward, before inter-replica sync."""
+        ready = {}
+        clocks = []
         for replica in layout.replicas:
             first_last = [
                 (stage.local_stage_id == 0, stage.local_stage_id == len(replica.stages) - 1)
@@ -231,19 +270,31 @@ class QModel:
             backward_links = tuple(self.boundary_s(right, left) for left, right in boundaries)
             # Healthy replicas frequently have identical service, allocation
             # and links. Their 1F1B makespans are exactly equal.
-            distinct_specs.add(ReplicaSimSpec(
+            spec = ReplicaSimSpec(
                 per_stage_forward=tuple(taus_f), per_stage_backward=tuple(taus_b),
                 num_microbatches=replica.num_microbatches, link_latency=links, backward_link_latency=backward_links,
-            ))
-        return max(simulate_replica(spec).makespan for spec in distinct_specs)
+            )
+            if spec not in ready:
+                ready[spec] = tuple(ops[-1].end for ops in simulate_replica(spec).ops)
+            clocks.append(ready[spec])
+        return clocks
+
+    def t_compute(self, layout: NonuniformParallelLayout) -> float:
+        """Max 1F1B makespan before gradient synchronization."""
+        return max(map(max, self._stage_ready(layout)))
+
+    def step_components(self, layout: NonuniformParallelLayout) -> dict[str, float]:
+        """Return additive seconds, exposing only sync beyond the slowest replica."""
+        ready = self._stage_ready(layout)
+        compute = max(map(max, ready))
+        synced = gradient_finish(layout, ready, self.workload.model_shape, self.grad_bytes_per_s)
+        finish = max(map(max, synced))
+        return dict(compute_s=compute, cross_layout_sync_s=finish - compute,
+                    baseline_sync_s=self.rho_sync * self.c_sync_s, residual_s=self.t_residual_s)
 
     def t_hat(self, layout: NonuniformParallelLayout) -> float:
         """Outlet 3: full scorer T-hat (seconds)."""
-        return (
-            self.t_compute(layout)
-            + self.rho_sync * self.c_sync_s
-            + self.t_residual_s
-        )
+        return sum(self.step_components(layout).values())
 
     def t_calibrated(self, layout: NonuniformParallelLayout) -> float:
         """Outlet 4: the default calibrated-Q lower bound on T_step."""

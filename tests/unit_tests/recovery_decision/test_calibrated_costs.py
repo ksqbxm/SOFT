@@ -120,7 +120,9 @@ def test_live_8b_fixture_at_reference_intervals(reference_d):
     rows = decision.outcome.candidates
     actual = max(rows, key=lambda row: row["J"])
     assert actual["MTTI"] == pytest.approx(mtti)
-    assert actual["kind"] == "cost_repartition"
+    assert actual["kind"] == "replica_rearrange"
+    assert actual["Q_components"]["cross_layout_sync_s"] > 0
+    assert sum(actual["Q_components"].values()) == pytest.approx(actual["predicted_step_s"])
     assert actual["layout"] == decision.new_layout.to_dict()
     assert actual["J"] == pytest.approx(decision.outcome.best.j)
 
@@ -163,7 +165,10 @@ if __name__ == "__main__":
         scenarios = [("reference", {})]
         scenarios += [(f"head={cost}", {"head_layers": cost}) for cost in (1., 1.5, 2.)]
         scenarios += [(f"TP{width} efficiency={rate}", {"tp_efficiency": {width: rate}})
-                      for width in (1, 2) for rate in (.85, 1.15)]
+                      for width in (1, 2, 8) for rate in (.85, 1.15)]
+        # Convert a TP8 speedup relative to TP1 to the fixture's TP8 efficiency multiplier.
+        for speedup in (3.7, 8.0):
+            scenarios.append((f"TP8 speedup={speedup}", {"tp_efficiency": {8: speedup / (12000 / 2600)}}))
         scenarios += [(f"TP1={a},TP2={b}", {"tp_efficiency": {1: a, 2: b}})
                       for a in (.85, 1.15) for b in (.85, 1.15)]
         scenarios += [(f"boundary={ms}ms", {"boundary_ms": ms}) for ms in (0, 20, 50)]

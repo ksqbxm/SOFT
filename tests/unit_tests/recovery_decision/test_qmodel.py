@@ -14,6 +14,7 @@ from megatron.core.recovery_decision.model_shape import ModelShape
 from megatron.core.recovery_decision.qmodel import (BoundaryTransport,
                                                     PhysicalCore, QModel,
                                                     StageTau, WorkloadSpec,
+                                                    gradient_finish,
                                                     stage_min_flops,
                                                     stage_time_lb)
 from recovery_decision_test_utils import layout_from_spec
@@ -166,3 +167,16 @@ def test_replicated_boundary_uses_payload_and_receiving_width_in_both_directions
     layout = layout_from_spec([(0, 1, [(0, 2, 1, [0]), (2, 4, 2, [8, 9])])])
     without = make_model(link_latency_us=0)
     assert model.t_compute(layout) - without.t_compute(layout) == pytest.approx((78 + 25) * 1e-6)
+
+
+def test_gradient_tail_overlaps_slower_replica_and_homogeneous_cost_is_separate():
+    mixed = layout_from_spec([(0, 12, [(0, 4, 1, [0])]), (1, 20, [(0, 4, 2, [1, 2])])])
+    # Two-replica ring, FP32 gradients, the TP1 endpoint holds the largest shard.
+    bandwidth = stage_min_flops(4, first=True, last=True, workload=WORKLOAD) / (2 * 4096) * 4 / 0.2
+    end = gradient_finish(mixed, [(3.0,), (2.2,)], SHAPE, bandwidth)
+    assert end[0][0] == end[1][0] == pytest.approx(3.2)
+    # The faster rank waited 1 s, but only 0.2 s extends the step.
+    model = make_model(grad_bytes_per_s=bandwidth)
+    assert model.t_hat(mixed) - model.t_compute(mixed) == pytest.approx(0.2)
+    uniform = layout_from_spec([(0, 16, [(0, 4, 1, [0])]), (1, 16, [(0, 4, 1, [1])])])
+    assert model.t_hat(uniform) == model.t_compute(uniform)

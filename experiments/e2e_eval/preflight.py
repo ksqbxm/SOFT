@@ -57,7 +57,7 @@ def select_idle(run, count, jobid, nodelist):
             raise ValueError("requested nodes outside allocation or duplicated")
         nodes, hosts = subset, nodelist
     argv = idle_command(job, hosts, len(nodes))
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+    result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
     write_json(run / "preflight/probe.json", dict(job=job, argv=argv, stdout=result.stdout,
                                                   stderr=result.stderr, exit_code=result.returncode))
     if result.returncode:
@@ -132,7 +132,7 @@ def inspect_all(run, nodes, argv):
     raw.mkdir(parents=True, exist_ok=False)
     issues = []
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         if result.returncode:
             issues.append(f"srun exited {result.returncode}: {result.stderr.strip()}")
     except (OSError, subprocess.TimeoutExpired) as error:

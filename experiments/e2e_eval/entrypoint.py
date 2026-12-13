@@ -134,6 +134,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
 
         diagnostics = RecoveryDiagnostics(recorder)
         diagnostics.install(space)
+        if spec["faults"]:
+            diagnostics.install_build_memory(space)
 
     @functools.wraps(original)
     def step(*args, **kwargs):
@@ -237,6 +239,12 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                 recorder.emit("recovery_commit", iteration=iteration, valid=not state["skipped"])
                 pending["fault"] = False
             if diagnostics:
+                if diagnostics.rebuild_step == iteration:
+                    diagnostics.memory_mark("recovery_commit")
+                if diagnostics.rebuild_step == iteration - 1:
+                    diagnostics.memory_mark("first_ordinary_step")
+                    diagnostics.rebuild_step = None
+                    diagnostics.gradient_storage.clear()
                 diagnostics.finish_profile()
         return result
     space["training_log"] = training_log
@@ -256,6 +264,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                 recorder.emit("victim_exit", physical_rank=physical, event_id=event_id)
             if diagnostics and physical not in event.kill_ranks:
                 diagnostics.iteration = event.iteration + 1
+                diagnostics.rebuild_step = diagnostics.iteration
+                diagnostics.gradient_storage.clear()
                 diagnostics.start_profile()
             return inject(event)
         space["_maybe_setup_nonuniform_parallel_prototype_fault_injection"] = injection
@@ -282,6 +292,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
 
         @functools.wraps(launch)
         def transfer(handle, *args, **kwargs):
+            launch_wall_ns = time.time_ns()
             start = time.perf_counter()
             result = launch(handle, *args, **kwargs)
             wait = handle.wait
@@ -291,7 +302,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                 completed = wait()
                 recorder.emit(
                     "transfer_end", iteration=pending["fault_iteration"], duration_s=time.perf_counter() - start,
-                    local_work=getattr(handle, "phase_has_local_work", True),
+                    local_work=getattr(handle, "phase_has_local_work", True), launch_wall_ns=launch_wall_ns,
                 )
                 return completed
 

@@ -1,0 +1,124 @@
+"""CPU checks for the no-fault A/B switch and schedule-visible P2P timings."""
+
+from argparse import ArgumentParser
+from types import SimpleNamespace
+
+import pytest
+import torch
+from megatron.core.distributed import param_and_grad_buffer as mcore
+from megatron.core.nonuniform_parallel_p2p import \
+    NonuniformPipelineCommunicator
+from megatron.core.timers import Timers
+
+from hcu_megatron.core.distributed import param_and_grad_buffer as hcu
+from hcu_megatron.features_manager.nonuniform.nonuniform_feature import \
+    NonuniformParallelFeature
+
+
+@pytest.mark.parametrize("choice, enabled", [(None, True), ("on", True), ("off", False)])
+def test_grad_overlap_keeps_p2p_overlap(monkeypatch, choice, enabled):
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1")
+    feature = NonuniformParallelFeature()
+    parser = ArgumentParser()
+    feature.register_args(parser)
+    args = parser.parse_args([] if choice is None else ["--nonuniform-overlap-grad-reduce", choice])
+    vars(args).update(
+        rank=0, world_size=2, tensor_model_parallel_size=1, pipeline_model_parallel_size=2,
+        micro_batch_size=1, global_batch_size=4, num_layers=4, use_tp_pp_dp_mapping=False,
+        decoder_first_pipeline_num_layers=None, decoder_last_pipeline_num_layers=None,
+        context_parallel_size=1, untie_embeddings_and_output_weights=True, rampup_batch_size=None,
+        step_batch_size_schedule=None, decrease_batch_size_if_needed=False, transformer_impl="local",
+        schedule_method="vanilla", enable_vocab_parallel=False, pipe_sp_splits=1, use_bridge=False,
+        enable_hyper_connections=False, tp_comm_overlap=False, num_experts=None,
+        use_distributed_optimizer=False, use_torch_fsdp2=False, use_megatron_fsdp=False,
+        overlap_param_gather=False, overlap_param_gather_with_optimizer_step=False,
+        delay_wgrad_compute=False, dataloader_type="single", load=None, save=None,
+        pretrained_checkpoint=None, pipeline_model_parallel_layout=None,
+        account_for_embedding_in_pipeline_split=False, account_for_loss_in_pipeline_split=False,
+        num_layers_per_virtual_pipeline_stage=None, num_virtual_stages_per_pipeline_rank=None,
+        cuda_graph_impl="none", optimizer_cuda_graph=False,
+    )
+    feature._validate_nonuniform_parallel_args(args)
+    assert args.overlap_grad_reduce is enabled
+    assert args.overlap_p2p_comm is True
+    if not enabled:
+        args.nonuniform_parallel_prototype_elastic_config = "elastic.yaml"
+        with pytest.raises(ValueError, match="zero-gradient recovery"):
+            feature.pre_validate_args(args)
+
+
+@pytest.mark.parametrize("module", [mcore, hcu])
+def test_grad_overlap_off_drains_async_hook_every_step(monkeypatch, module):
+    monkeypatch.setattr(hcu, "get_args", SimpleNamespace)
+    events = []
+
+    def presync(bucket, *, async_op, force_all_reduce):
+        assert not async_op
+        events.append("launch")
+        return SimpleNamespace(wait=lambda: events.append("wait"))
+
+    cls = module._ParamAndGradBucketGroup
+    group = cls.__new__(cls)
+    group.ddp_config = SimpleNamespace(
+        overlap_grad_reduce=False, check_for_nan_in_grad=False, check_for_large_grads=False,
+        average_in_collective=False, num_distributed_optimizer_instances=1,
+        use_distributed_optimizer=False,
+    )
+    group.is_first_batch = True
+    group.per_param_grad_ready_counts = {}
+    group.grad_reduce_handle = group.previous_grad_reduce_bucket_group = None
+    group.buckets = []
+    group.data_parallel_group = None
+    group.presync_hook, group.postsync_hook = presync, None
+    group._copy_back_extra_main_grads = lambda: events.append("copy")
+    for _ in range(2):
+        mcore._ParamAndGradBucketGroup.reset(group)
+        group.finish_grad_sync()
+    assert events == ["launch", "wait", "copy"] * 2
+    assert group.grad_reduce_handle is None
+
+
+@pytest.mark.parametrize("level", [1, 2])
+def test_timing_does_not_block_pending_send(monkeypatch, level):
+    events = []
+
+    class Event:
+        def __init__(self, *, enable_timing):
+            assert enable_timing
+
+        def record(self):
+            events.append("record")
+
+        def synchronize(self):
+            events.append("sync")
+
+        def elapsed_time(self, end):
+            assert events[-1] == "sync"
+            return 2.5
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    config = SimpleNamespace(timers=Timers(level, "all"), overlap_p2p_comm=True)
+    runtime = SimpleNamespace(pp_group=SimpleNamespace(size=lambda: 2))
+    comm = NonuniformPipelineCommunicator(runtime, config)
+
+    def exchange(**kw):
+        assert not kw["wait_on_reqs"]
+        if kw["recv_prev"]:
+            return "input", None, {"recv_prev": SimpleNamespace(wait=lambda: events.append("recv"))}
+        return None, None, {"send_next": SimpleNamespace(wait=lambda: events.append("send"))}
+
+    monkeypatch.setattr(comm, "_communicate", exchange)
+    comm.send_forward(["x", "y"], is_last_stage=False)
+    assert comm.recv_forward((1, 2, 3), is_first_stage=False) == "input"
+    assert [x for x in events if x != "record"] == ["recv"]
+    comm.finish_sends()
+    comm.finish_sends()
+    assert [x for x in events if x != "record"] == ["recv", "send", "send"] + (
+        ["sync"] if level == 2 else []
+    )
+    if level == 2:
+        assert config.timers("forward-send").elapsed() == pytest.approx(0.005)
+        assert config.timers("forward-recv").elapsed() == pytest.approx(0.0025)
+    else:
+        assert "record" not in events

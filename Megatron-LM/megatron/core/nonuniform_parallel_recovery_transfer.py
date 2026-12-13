@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -325,14 +326,14 @@ def _peer_connection_rounds(segments):
     return rounds
 
 
-def connect_recovery_peers(handle: RecoveryTransferHandle) -> None:
+def connect_recovery_peers(handle: RecoveryTransferHandle, *, round_records=None) -> None:
     """Open disjoint edges in parallel before waves allocate or use another communicator.
 
     Each worker visits only its local edge of each color. Waiting at both ends
     orders incident edges; independent pairs need no global barriers.
     """
-    local_pairs = [pair for edges in _peer_connection_rounds(handle.context.plan.segments)
-                   for pair in edges if handle.rank in pair]
+    rounds = _peer_connection_rounds(handle.context.plan.segments)
+    local_pairs = [(number, pair) for number, edges in enumerate(rounds) for pair in edges if handle.rank in pair]
     if not local_pairs:
         return
     stream_context = (
@@ -342,7 +343,7 @@ def connect_recovery_peers(handle: RecoveryTransferHandle) -> None:
     )
     with stream_context:
         probe = torch.empty(1, dtype=torch.uint8, device=handle.device)
-        for source_rank, target_rank in local_pairs:
+        for number, (source_rank, target_rank) in local_pairs:
             if handle.rank == source_rank:
                 op, peer = dist.isend, target_rank
             elif handle.rank == target_rank:
@@ -352,7 +353,13 @@ def connect_recovery_peers(handle: RecoveryTransferHandle) -> None:
             p2p_op = dist.P2POp(
                 op, probe, nonuniform_parallel_distributed_rank(peer), handle.context.recovery_group
             )
+            if round_records is not None:
+                start = time.perf_counter_ns()
+                wall = time.time_ns()
             _wait_recovery_requests(dist.batch_isend_irecv([p2p_op]), handle.device)
+            if round_records is not None:
+                round_records.append(dict(round=number, source=source_rank, target=target_rank,
+                                          start_ns=start, end_ns=time.perf_counter_ns(), start_wall_ns=wall))
 
 
 def launch_async_segments(

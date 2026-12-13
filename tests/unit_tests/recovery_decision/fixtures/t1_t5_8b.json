@@ -71,15 +71,6 @@
   },
   "pipeline": {},
   "recovery": {
-    "w_const_s": 2.0,
-    "recovery_step_s": 5.963480358,
-    "group_create_s_by_size": {
-      "1": 0.012,
-      "2": 0.02,
-      "4": 0.035,
-      "8": 0.06,
-      "16": 0.1,
-      "32": 0.19
-    }
+    "recovery_step_s": 5.963480358
   }
 }

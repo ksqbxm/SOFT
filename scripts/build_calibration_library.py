@@ -83,7 +83,7 @@ def build(args):
     p2p = read_json(args.p2p_bw_json)
     if fit["hw_digest"] != hw or not timer or any(row["hw_digest"] != hw for row in timer.values()):
         raise ValueError("grid and build fingerprints must match")
-    if not all(row.get("boundary_transport_accounted") for row in timer.values()):
+    if not all(row.get("boundary_transport_accounted") and row.get("gradient_sync_accounted") for row in timer.values()):
         raise ValueError("replay the holdout profiles with scripts/check_timer_diff.py before building")
     for phase in ("fwd", "bwd"):
         for key in ("theta_us_per_layer", "delta_us", "delta_F_us", "delta_L_us"):
@@ -133,7 +133,8 @@ def build(args):
         rec.update(recovery_step_world_size=int(n), recovery_step_s=seconds)
     data = dict(version=CALIBRATION_LIBRARY_VERSION, hw_digest=hw, model_fingerprint=fingerprint,
                 compute=fit["compute"], comm=section_comm(p2p), recovery=rec, bounds={},
-                pipeline=dict(boundary_transport_accounted=True, t_residual_us=max(0, statistics.median(r["median_wall_minus_compute_us"] for r in timer.values())),
+                pipeline=dict(boundary_transport_accounted=True, gradient_sync_accounted=True,
+                              t_residual_us=max(0, statistics.median(r["median_wall_minus_compute_us"] for r in timer.values())),
                               accounted_ratio_median=statistics.median(r["median_compute_ratio"] for r in timer.values())),
                 holdout_stage_max_relative_error=fit["holdout_stage_max_relative_error"],
                 sources=[str(p) for p in (args.e1_fit_json, args.timer_diff_json, args.p2p_bw_json,

@@ -1137,9 +1137,9 @@ def setup_model_and_optimizer(
             nonuniform_parallel_profiling.configure_from_args(
                 args,
                 rank=args.rank,
-                context_provider=functools.partial(
-                    nonuniform_parallel_profiling.stage_context_from_runtime,
-                    nonuniform_parallel_runtime,
+                # Recovery can replace the runtime and change this rank's stage.
+                context_provider=lambda: nonuniform_parallel_profiling.stage_context_from_runtime(
+                    get_active_nonuniform_parallel_runtime()
                 ),
             )
 

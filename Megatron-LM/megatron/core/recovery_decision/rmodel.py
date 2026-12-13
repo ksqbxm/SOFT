@@ -14,6 +14,7 @@ candidate evaluation consumes measured idle/contended curves.
 """
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from math import fsum
 from typing import Iterable
 
@@ -132,6 +133,20 @@ def t_rec_capcheck(models, total_microbatches: int):
     return alloc, worst
 
 
+# Pooled T1 medians by member count, excluding WORLD. The world-wide
+# active group is a separate communicator with its own initialization.
+T1_INIT_S = {1: .03, 2: .18, 3: .30, 4: .48, 6: .625, 8: .795, 12: 1.06, 15: 1.915, 16: 1.13, 31: 1.93, 63: 1.97}
+T1_WORLD_S = {31: 1.95, 63: 2.11}
+T1_ABORT_S = (6.978714 + 7.112702) / 24  # slowest surviving ranks, twelve old PGs each
+
+
+@lru_cache(maxsize=4)
+def _runtime_specs(layout):
+    from megatron.core.nonuniform_parallel import NonuniformParallelRuntime
+
+    return NonuniformParallelRuntime._process_group_specs_by_namespace(layout.build_topology(untied_embeddings=True))
+
+
 @dataclass(frozen=True)
 class RModel:
     """Credit-aware R composition for one fault context."""
@@ -143,6 +158,12 @@ class RModel:
     recovery_step_s: float | None = None
     transfer_track: BwTrack | None = None
     reuse_groups: bool = False
+    use_rccl_prior: bool = False
+    world_connect_s_by_size: dict[int, float] = field(default_factory=dict)
+    abort_per_group_s: float = 0.
+    defer_abort: bool = False
+    parallel_abort: bool = False
+    parallel_init: bool = False
 
     def __post_init__(self):
         if not 0.0 <= self.rho_overlap <= 1.0:
@@ -153,35 +174,80 @@ class RModel:
     def transfer_s(self, plan, weights, *, fallback_track):
         return t_tr_cut(plan, self.transfer_track or fallback_track, weights)
 
-    def group_cost(self, source, target):
-        """Sum per-size creation latency for the exact runtime namespaces.
+    def group_components(self, source, target) -> dict:
+        """Predict the critical path through the ordered recovery namespaces.
 
-        The current globally ordered creator runs new_group calls serially.
-        When an exact size was not probed, use the next larger probed size,
-        clamping outside the measured range.
+        In a namespace, only members serialize on each communicator. The
+        counter alignment before the next namespace joins all ranks. The
+        all-at-once warm-up probe instead overlaps all new groups.
         """
-        if not self.group_create_s_by_size:
-            return 0.0
-        from megatron.core.nonuniform_parallel import NonuniformParallelRuntime
+        sizes = dict(T1_INIT_S) if self.use_rccl_prior else {}
+        sizes.update(self.group_create_s_by_size)
+        abort_per_group = self.abort_per_group_s
+        if not sizes and not abort_per_group:
+            return dict(abort_s=0., init_s=0., world_s=self.w_const_s)
+        from megatron.core.nonuniform_parallel import _ACTIVE_PROCESS_GROUP_NAMESPACE
 
-        def keys(layout):
-            groups = NonuniformParallelRuntime._process_group_specs_by_namespace(
-                layout.build_topology(untied_embeddings=True)
-            )
-            return {(ns, ranks) for ns, specs in groups.items() for ranks in specs}
+        ordered = sorted(sizes)
+        active_count = len(target.active_ranks)
 
-        new = keys(target)
+        def delay_for(width):
+            if not ordered:
+                return 0.
+            exact_or_larger = next((w for w in ordered if w >= width), ordered[-1])
+            return sizes[exact_or_larger]
+
+        # WORLD is created in addition to the full-width active subgroup.
+        world_prior = self.w_const_s
+        if self.use_rccl_prior and (not self.w_const_s or self.world_connect_s_by_size):
+            world_prior = T1_WORLD_S.get(active_count, delay_for(active_count))
+        world_s = self.world_connect_s_by_size.get(active_count, world_prior)
+
+        before = _runtime_specs(source)
+        after = _runtime_specs(target)
+        old = {(ns, ranks) for ns, specs in before.items() for ranks in specs}
+        retained = set()
         if self.reuse_groups:
-            new -= keys(source)
-        sizes = sorted(self.group_create_s_by_size)
-        return fsum(
-            self.group_create_s_by_size[next((s for s in sizes if s >= len(ranks)), sizes[-1])]
-            for _, ranks in new
-        )
+            retained = old.intersection((ns, ranks) for ns, specs in after.items() for ranks in specs)
+        counts = dict.fromkeys(target.active_ranks, 0)
+        for _, ranks in old - retained:
+            for rank in ranks:
+                if rank in counts:
+                    counts[rank] += 1
+        slowest = max(counts, key=counts.get)
+        critical_count = counts[slowest]
+        abort_s = (min(1, critical_count) if self.parallel_abort else critical_count) * abort_per_group
+        by_namespace = {}
+        parallel_s = 0.
+        for namespace, rank_sets in after.items():
+            ready = {}
+            for ranks in rank_sets:
+                if (namespace, ranks) in retained:
+                    continue
+                delay = delay_for(len(ranks))
+                parallel_s = max(parallel_s, delay)
+                end = max(ready.get(rank, 0.) for rank in ranks) + delay
+                for rank in ranks:
+                    ready[rank] = end
+            by_namespace[namespace] = max(ready.values(), default=0.)
+        serial_s = fsum(by_namespace.values())
+        return dict(world_s=world_s, init_s=parallel_s if self.parallel_init else serial_s,
+                    active_serial_s=by_namespace[_ACTIVE_PROCESS_GROUP_NAMESPACE],
+                    serial_by_namespace_s=by_namespace, serial_init_s=serial_s, parallel_init_floor_s=parallel_s,
+                    abort_rank=slowest, abort_count=critical_count, abort_per_group_s=abort_per_group,
+                    abort_s=0. if self.defer_abort else abort_s, deferred_abort_s=abort_s if self.defer_abort else 0.,
+                    retained_groups=len(retained), t1_prior=self.use_rccl_prior,
+                    measured_group_widths=sorted(self.group_create_s_by_size),
+                    measured_world=active_count in self.world_connect_s_by_size)
 
-    def r_wall(self, *, w_var_s: float, t_rec: float, t_tr: float) -> float:
+    def group_cost(self, source, target) -> float:
+        """Return exposed teardown and subgroup latency, excluding WORLD."""
+        parts = self.group_components(source, target)
+        return parts["abort_s"] + parts["init_s"]
+
+    def r_wall(self, *, w_var_s: float, t_rec: float, t_tr: float, world_s: float | None = None) -> float:
         return (
-            self.w_const_s
+            (self.w_const_s if world_s is None else world_s)
             + w_var_s
             + t_rec
             + t_tr
@@ -189,9 +255,10 @@ class RModel:
         )
 
     def credited_r(
-        self, *, w_var_s: float, t_rec: float, t_tr: float, gbs: int, q: float | None
+        self, *, w_var_s: float, t_rec: float, t_tr: float, gbs: int, q: float | None,
+        world_s: float | None = None,
     ) -> float:
-        wall = self.r_wall(w_var_s=w_var_s, t_rec=t_rec, t_tr=t_tr) + self.z_i_s
+        wall = self.r_wall(w_var_s=w_var_s, t_rec=t_rec, t_tr=t_tr, world_s=world_s) + self.z_i_s
         return credited_r(r_wall=wall, gbs=gbs, q=q)
 
 

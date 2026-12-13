@@ -2,7 +2,7 @@
 
 ## 输入和时间边界
 
-交付时 `diag_jit_raw_20261212.tar.gz` 为 0 B。以下结果来自已核验的 `t1_soft32_64_raw.tar.gz` 中的 `t1_soft32` 和 `t1_soft64` 两条关编译、64 MiB 异步传输运行。拆分建组及其他诊断运行待补发。逐卡分项读取 `measurements/events.jsonl`，用同目录 `measurements.json` 的原生 `recovery_step_done` 标记判断健康/受损角色。复现命令在仓库根目录执行。
+第 4 批已校验补发的完整归档，详见[建组与首传复核](soft_eval_v2_rccl_timing.md)。第 3 批交付时 `diag_jit_raw_20261212.tar.gz` 为 0 B。以下结果来自已核验的 `t1_soft32_64_raw.tar.gz` 中的 `t1_soft32` 和 `t1_soft64` 两条关编译、64 MiB 异步传输运行。拆分建组及其他诊断运行待补发。逐卡分项读取 `measurements/events.jsonl`，用同目录 `measurements.json` 的原生 `recovery_step_done` 标记判断健康/受损角色。复现命令在仓库根目录执行。
 
 ```bash
 for n in 32 64; do

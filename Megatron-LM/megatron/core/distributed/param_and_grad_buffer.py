@@ -775,6 +775,10 @@ class _ParamAndGradBucketGroup:
         # If overlap_grad_reduce is False, start (and finish) synchronous communication call here.
         if not self.ddp_config.overlap_grad_reduce:
             self.start_grad_sync(force_all_reduce=force_all_reduce)
+            # A nonuniform presync hook still submits work on dedicated streams.
+            if self.grad_reduce_handle is not None:
+                self.grad_reduce_handle.wait()
+                self.grad_reduce_handle = None
             self._copy_back_extra_main_grads()
             return
         if self.grad_reduce_finished:

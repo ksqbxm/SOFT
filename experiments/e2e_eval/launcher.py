@@ -124,6 +124,9 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
             if not path.is_relative_to(Path("/public/home/qianyj1")):
                 raise ValueError(f"cluster code/config/output must be under the configured shared mount: {path}")
         run.mkdir(parents=True, exist_ok=False)
+        # Host parsing publishes combined events alongside the container's rank profiles.
+        if spec.get("diagnostic"):
+            (run / "measurements").mkdir()
         write_json(run / "spec.json", spec)
         training_args = train_argv(spec, spec_path.parent, run)
         if "--save" in training_args:
@@ -224,7 +227,7 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
         ready_seen = False
         start = time.monotonic()
         with (attempt_dir / "controller.log").open("w", encoding="utf-8") as out:
-            process = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 while True:
                     if (attempt_dir / "ready.json").exists() and not ready_seen:

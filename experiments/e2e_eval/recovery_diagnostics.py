@@ -11,6 +11,8 @@ class RecoveryDiagnostics:
         self.recorder = recorder
         self.iteration = None
         self.profiler = None
+        self.rebuild_step = None
+        self.gradient_storage = {}
         self.profile_requested = os.getenv("NU_RECOVERY_KINETO") == "1"
 
     def span(self, name, operation, *args, **kwargs):
@@ -39,7 +41,19 @@ class RecoveryDiagnostics:
 
         wrap(vars(transfer), "_planned_recovery_report", "report")
         wrap(vars(transfer), "_validate_target_coverage", "coverage")
-        wrap(vars(landing), "connect_recovery_peers", "preconnect")
+        connect = landing.connect_recovery_peers
+
+        @functools.wraps(connect)
+        def timed_connect(handle):
+            rows = []
+            self.span("preconnect", connect, handle, round_records=rows)
+            expected = {(s.source_rank, s.target_rank) for s in handle.context.plan.segments
+                        if s.source_rank != s.target_rank and handle.rank in (s.source_rank, s.target_rank)}
+            self.recorder.emit("preconnect_plan", iteration=self.iteration, edge_count=len(expected))
+            for row in rows:
+                self.recorder.emit("preconnect_edge", iteration=self.iteration, **row)
+
+        landing.connect_recovery_peers = timed_connect
         wrap(space, "_restore_nonuniform_parallel_data_path_after_recovery_step", "restore_data_path")
         wrap(space, "prepare_recovery_transfer", "prepare_transfer_inclusive")
         wrap(space, "reinitialize_nonuniform_distributed_world", "replace_world")
@@ -93,6 +107,57 @@ class RecoveryDiagnostics:
         space["reinitialize_nonuniform_distributed_world"] = replacement
         nu._create_ordered_groups = ordered
         nu.register_retained_recovery_group = retained
+
+    def memory_mark(self, phase):
+        import torch
+
+        alive = sum(size for ref, size in self.gradient_storage.values() if not ref.expired())
+        total = sum(size for ref, size in self.gradient_storage.values())
+        self.recorder.emit("recovery_ddp_memory", iteration=self.rebuild_step, phase=phase,
+                           allocated=torch.cuda.memory_allocated(), reserved=torch.cuda.memory_reserved(),
+                           ddp1_grad_bytes=total, ddp1_live_bytes=alive if total else None)
+
+    def install_build_memory(self, space):
+        """Observe the temporary wrapper without keeping its buffers alive."""
+        import torch
+        from megatron.core import \
+            nonuniform_parallel_recovery_landing as landing
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        original_wrap = space["wrap_model_chunks_with_ddp"]
+
+        @functools.wraps(original_wrap)
+        def wrap_ddp(*args, **kwargs):
+            if self.rebuild_step is None:
+                return original_wrap(*args, **kwargs)
+            self.memory_mark("model")
+            chunks = original_wrap(*args, **kwargs)
+            for chunk in chunks:
+                for buffer in chunk.buffers + chunk.expert_parallel_buffers:
+                    grad = buffer.grad_data
+                    if grad is not None and grad.dtype == torch.float32:
+                        storage = grad.untyped_storage()
+                        ref = StorageWeakRef(storage)
+                        self.gradient_storage[ref.cdata] = (ref, storage.nbytes())
+            self.memory_mark("ddp1")
+            return chunks
+
+        def after(namespace, key, phase):
+            original = namespace[key]
+
+            @functools.wraps(original)
+            def measure(*args, **kwargs):
+                result = original(*args, **kwargs)
+                if self.rebuild_step is not None:
+                    self.memory_mark(phase)
+                return result
+            namespace[key] = measure
+
+        space["wrap_model_chunks_with_ddp"] = wrap_ddp
+        after(space, "get_megatron_optimizer", "optimizer")
+        after(vars(landing), "_clear_old_wrapper_references", "ddp1_cleared")
+        after(vars(landing), "_rebuild_ddp_wrappers", "ddp2")
+        after(space, "land_recovered_model_optimizer", "landed")
 
     def start_profile(self):
         if self.profile_requested and self.profiler is None:

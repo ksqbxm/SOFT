@@ -212,7 +212,9 @@ def _apply_calibration_overrides(stack, lib_data, *, world_size=None, survivor_c
         provenance["pipeline"] = "library"
     # B2 holdout residuals already contain the missing payload and fan-out.
     # Keep the old fits and recompute this residual from the saved profiles.
-    legacy_audit = "accounted_ratio_median" in pipeline and not pipeline.get("boundary_transport_accounted")
+    legacy_audit = "accounted_ratio_median" in pipeline and not (
+        pipeline.get("boundary_transport_accounted") and pipeline.get("gradient_sync_accounted")
+    )
     if pipeline.get("t_residual_us") is not None and not legacy_audit:
         t_residual_s = float(pipeline["t_residual_us"]) * 1e-6
         provenance["pipeline"] = "library"
@@ -232,6 +234,7 @@ def _apply_calibration_overrides(stack, lib_data, *, world_size=None, survivor_c
             int(comm.get("boundary_payload_bytes", 0)),
         ),
         delta_t_s=delta_t_s, rho_sync=rho_sync, t_residual_s=t_residual_s,
+        grad_bytes_per_s=comm.get("gradient_bytes_per_s", comm.get("p2p_inter_bytes_per_s", qm.grad_bytes_per_s)),
     )
     bw_lb = stack.bw_lb
     transfer_track = None
@@ -262,6 +265,12 @@ def _apply_calibration_overrides(stack, lib_data, *, world_size=None, survivor_c
             updates.pop(field, None)
     if recovery.get("rho_overlap") is not None:
         updates["rho_overlap"] = min(1.0, max(0.0, float(recovery["rho_overlap"])))
+    if recovery.get("world_connect_s_by_size"):
+        updates["world_connect_s_by_size"] = {
+            int(size): float(value) for size, value in recovery["world_connect_s_by_size"].items()
+        }
+    if recovery.get("abort_per_group_s") is not None:
+        updates["abort_per_group_s"] = float(recovery["abort_per_group_s"])
     if recovery.get("group_create_s_by_size"):
         updates["group_create_s_by_size"] = {
             int(size): float(seconds) for size, seconds in recovery["group_create_s_by_size"].items()
@@ -326,13 +335,15 @@ def _memory_estimator(args, layout, library):
 
 
 def _cold_start_stack(args, *, survivors: int) -> _ColdStartStack:
+    from megatron.core.nonuniform_parallel import _env_flag
     from megatron.core.recovery_decision.constraints import ModelDims
     from megatron.core.recovery_decision.legal_tp import legal_tp_sizes
     from megatron.core.recovery_decision.objective import ExponentialHazard
     from megatron.core.recovery_decision.qmodel import (BoundaryTransport,
                                                         PhysicalCore, QModel,
                                                         StageTau, WorkloadSpec)
-    from megatron.core.recovery_decision.rmodel import BwTrack, RModel
+    from megatron.core.recovery_decision.rmodel import (T1_ABORT_S, BwTrack,
+                                                        RModel)
 
     model_dims = ModelDims(
         hidden_size=args.hidden_size,
@@ -405,10 +416,15 @@ def _cold_start_stack(args, *, survivors: int) -> _ColdStartStack:
         gbs=args.global_batch_size,
         link_latency_us=0.0, node_size=node_size,
         boundary_transport=BoundaryTransport(DEFAULT_P2P_SPEC_BYTES_PER_S, DEFAULT_P2P_SPEC_BYTES_PER_S, {}),
+        grad_bytes_per_s=DEFAULT_P2P_SPEC_BYTES_PER_S,
     )
     return _ColdStartStack(
         qmodel=qmodel,
-        rmodel=RModel(w_const_s=0.0, rho_overlap=0.0, z_i_s=0.0),
+        rmodel=RModel(
+            w_const_s=0.0, rho_overlap=0.0, z_i_s=0.0, use_rccl_prior=True, abort_per_group_s=T1_ABORT_S,
+            reuse_groups=_env_flag("NU_RECOVERY_REUSE_GROUPS"),
+            defer_abort=_env_flag("NU_RECOVERY_DEFER_ABORT"),
+        ),
         hazard=ExponentialHazard(rate=1.0 / mtti),
         bw_lb=BwTrack(
             per_gpu_bytes_per_s=DEFAULT_P2P_SPEC_BYTES_PER_S, name="spec", node_size=node_size

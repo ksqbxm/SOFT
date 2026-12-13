@@ -117,6 +117,9 @@ def test_old_holdout_residual_is_cleared_after_payload_cost_is_added():
     old, _ = _apply_calibration_overrides(stack, {"pipeline": pipeline})
     assert old.qmodel.t_residual_s == stack.qmodel.t_residual_s
     pipeline["boundary_transport_accounted"] = True
+    previous, _ = _apply_calibration_overrides(stack, {"pipeline": pipeline})
+    assert previous.qmodel.t_residual_s == stack.qmodel.t_residual_s
+    pipeline["gradient_sync_accounted"] = True
     rebuilt, _ = _apply_calibration_overrides(stack, {"pipeline": pipeline})
     assert rebuilt.qmodel.t_residual_s == pytest.approx(0.02)
 
