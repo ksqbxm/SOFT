@@ -34,6 +34,10 @@ SOFT 正式实验从 `73e562e` 分出 `fix/soft-eval-v2`。Chameleon 和 ResiHP 
 | ResiHP | 等效关 | 复现版 `8a7397d` 和复查版本 `52f868b` 的 `resihp/qwen.py`，反向 hook 仅累积 FP32 梯度，优化步骤再按逻辑分片做阻塞 all-reduce。`resihp/measurements.py` 明确记录 `gradient_sync.overlap_backward=False`。 |
 | Chameleon | 等效关 | 复查版本 `35e716e` 的 `src/chameleon/runtime.py` 和 `rerouting.py` 均在流水线结束后调用 `_complete_update`，其中 `_reduce_gradients` 按组异步发起并等待。通信之间可并发，未与反向计算重叠。 |
 
+### 启动与退出检查
+
+四方都应在单独运行、背靠背用例、失败重试和内部重启时检查端口分配与退出回执。首节点直接用 TCPStore 监听端口 0，成功后才原子发布实际地址。不要先探测空端口并关掉监听，也不要依赖固定基端口加次数。每次运行隔离发布文件，确认所有节点本次进程已退出、监听已释放后再继续。只处理本次启动的进程和容器。SOFT 的[复核路径](soft_eval_v2_resihp_holdout.md)见运行手册，其他仓库需另行提供对应证据。本次未修改外仓。
+
 ### 每次正式对照均需核验
 
 - 保留仓库提交号、工作树状态、实际 argv 和有效参数或等效调用路径。跨副本梯度归约、段边界 P2P 重叠、段内 TP 通信须分别核对。对照设置只涉及第一项。没有同名开关的系统按实际同步时机记录，不能填成做过 A/B。

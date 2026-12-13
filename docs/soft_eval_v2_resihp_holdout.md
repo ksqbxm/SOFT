@@ -2,11 +2,11 @@
 
 ## 集群执行
 
-在 zz-login02 的 /public/home/qianyj1/harry/lxh/SOFT 获取 fix/soft-eval-v2，并按交付的完整提交号新建 detached 工作树。检查 HEAD 和 git status --porcelain 后从新树根运行。使用已有 8 节点分配。若已在 230633b 完成精简校准且校验通过，可直接复用该库，只在新工作树执行第二条命令。若尚未采集，先运行第一条命令。第二条命令提示重叠选项时输入 `off`。不要在仍占用节点的 C5 运行上叠加 step。
+在 zz-login02 的 /public/home/qianyj1/harry/lxh/SOFT 获取 fix/soft-eval-v2，并按交付的完整提交号新建 detached 工作树。检查 HEAD 和 git status --porcelain 后从新树根运行。使用已有 8 节点分配。若已在 268371c 或 230633b 完成精简校准且校验通过，可直接复用该库，只在新工作树执行第二条命令。若尚未采集，先运行第一条命令。第二条命令提示重叠选项时输入 `off`。不要在仍占用节点的 C5 运行上叠加 step。
 
 ```bash
 python3 -B scripts/batch4_cluster.py /public/home/qianyj1/harry/lxh/e2e_runs/soft_b5_e1_20261213 --only calibration --build-missing-index --checked-run
-python3 -B scripts/batch4_cluster.py /public/home/qianyj1/harry/lxh/e2e_runs/soft_b5_prod_off_20261213 --only baseline32,prod32,prod64,pin-resihp,pin-top1 --calibration-root /public/home/qianyj1/harry/lxh/e2e_runs/soft_b5_e1_20261213/calibration/library --overlap ask --build-missing-index --checked-run
+python3 -B scripts/batch4_cluster.py /public/home/qianyj1/harry/lxh/e2e_runs/soft_b5_prod_store_20261213 --only baseline32,prod32,prod64,pin-resihp,pin-top1 --calibration-root /public/home/qianyj1/harry/lxh/e2e_runs/soft_b5_e1_20261213/calibration/library --overlap ask --build-missing-index --checked-run
 ```
 
 - [控制器](../scripts/batch4_cluster.py)在共享目录检查可用空间至少 200 GB。实际输出目录及带 _preview 的预演目录都必须全新。提示时输入本人可用的原分配作业号。check_idle.py 在分配内实测节点，预演成功后才启动采集。所有 srun 子进程以 DEVNULL 作为 stdin，等效于 < /dev/null，只起 step。停止时在前台按 Ctrl+C，或从另一终端给本次打印的 controller PID 发 SIGTERM。不要执行 scancel 或按共享用户名批量杀进程。
@@ -25,6 +25,18 @@ python3 -B scripts/batch4_cluster.py /public/home/qianyj1/harry/lxh/e2e_runs/sof
 合计约 48–92 分钟，首次编译、缓存、容器启动和节点等待可能延长。每次对照的原始 measurements/、attempts/、spec.json 在同级 soft-8b-场景-r0 下。逐项 collection.json 记录退出状态、命令和失败。校准与对照结果的文件名、模型与硬件指纹都应保留。
 
 [外层引用回收和两仓实现对照](soft_eval_v2_resihp_recovery.md)说明 WORLD 后端、abort 顺序、恢复步和回收验证的差异。
+
+## 动态端口与校准库复用
+
+第二步更换工作树与产物目录，继续指定第一步的 `soft_b5_e1_20261213/calibration/library`。第一步成功时不需重建。旧提交的校准仍采用当时的启动方式，若启动失败或库未构建成功，不能把缺失或残缺的库视为校准命中。
+
+[库读取与校验](../hcu_megatron/features_manager/nonuniform/nonuniform_recovery_engine.py#L83)按模型指纹和[设备环境摘要](../Megatron-LM/megatron/core/recovery_decision/calibration.py#L26)查找，校验版本、所需分区及计算拟合。端口、Git 提交和工作树绝对路径均不参与键。保持模型、镜像、HSA_OVERRIDE_GFX_VERSION、DTK_VERSION、TORCH_COMPILE_DISABLE、通信范围、序列长度 2048 和 microbatch size 1 一致。正式模式仍要求命中真实库。
+
+在本地用 268371c 的采集格式生成 7 次合成 E1 记录并按原流程建库。更换目录、主机名和端口后，baseline32、prod32、prod64、两项 pin-resihp 和 pin-top1 六次 require 检查均命中同一库，库文件摘要不变。逐个改变上述三个环境变量时均拒绝。这是兼容性验证，实际库内容仍由集群启动校验。
+
+[启动器](../experiments/e2e_eval/store_launch.py)给每次尝试单独分配监听。每个正式用例核对 `attempts/0/rendezvous.json` 的实际主机和端口，以及 `node-*.cleanup.json` 的 exited。首节点另需 released 为 true 且 port 与发布值一致。校准和探针若用新控制器，分布式步骤在各自日志旁写入 `日志名.rdzv.json` 和 `日志名.节点名.cleanup.json`。任何一步无法确认退出时，控制器中止后续步骤。若中止，请先检查对应回执和节点日志，勿按共享账号、公共端口或作业号批量清理。
+
+启动阶段的 TCPStore 改动与[恢复后 WORLD 评估](soft_eval_v2_world_assessment.md)分开。此次没有改变 WORLD 后端、训练组、恢复时钟和提交条件。
 
 ## 计分与归因
 

@@ -24,7 +24,11 @@ bash "$E/launch.sh" --manifest "$OUT/manifest.json" \
   --jobid "$JOBID" --nodelist "$NODELIST"
 ```
 
-dry-run 打印 srun、Docker、torchrun、训练 argv 和输出路径，不创建 run，不占用设备。缺少 scontrol 的开发机上用占位主机预览 torchrun，srun 保留输入的节点表达式。每个实验启动 Docker 前，通过同一 Slurm 分配在每个目标节点执行一次裸命令 `/opt/hyhal/bin/hy-smi`。按表头读取 0–7 号卡的 `VRAM%` 和 `HCU%`，全部为零才放行。任一卡繁忙、缺卡、重复卡、缺节点或探测失败都会以 `blocked` 非零退出。节点、卡号、两个百分比以及原表保存在运行目录的 `preflight/`。安检不计入恢复时间。每次 Ckpt 重启用 `base_port + attempt_id`。已有 run 不覆盖。使用不同作业并行启动时，应分别指定输出目录或不重叠的 run，并为同节点上的启动器选择独立端口。
+dry-run 打印 srun、Docker、torchrun、训练 argv 和输出路径，不创建 run，不占用设备。缺少 scontrol 的开发机上用占位主机预览 torchrun，srun 保留输入的节点表达式。每个实验启动 Docker 前，通过同一 Slurm 分配在每个目标节点执行一次裸命令 `/opt/hyhal/bin/hy-smi`。按表头读取 0–7 号卡的 `VRAM%` 和 `HCU%`，全部为零才放行。任一卡繁忙、缺卡、重复卡、缺节点或探测失败都会以 `blocked` 非零退出。节点、卡号、两个百分比以及原表保存在运行目录的 `preflight/`。安检不计入恢复时间。已有 run 不覆盖。不同作业使用独立的输出目录。唯一支持的 `--port` 为默认值 0，dry-run 和 attempt.json 中的 0 表示请求动态分配。
+
+[启动入口](store_launch.py)在每个独立用例、重试和 Ckpt 重启的首节点通过 TCPStore 监听端口 0，原子写入 `attempts/N/rendezvous.json`。其他节点等待完整的 host、nodes 和实际 port。保留首节点监听对象，在同一进程调用 torch.distributed.run.main，沿用固定节点 rank 和每节点 8 个训练进程。[PyTorch 2.13 静态代理](https://github.com/pytorch/pytorch/blob/v2.13.0/torch/distributed/elastic/rendezvous/static_tcp_rendezvous.py#L54-L71)使用 multi_tenant，[TCPServer](https://github.com/pytorch/pytorch/blob/v2.13.0/torch/csrc/distributed/c10d/TCPStore.cpp#L51-L85)按实际监听端口复用同进程中的服务器。首个持有者不计入代理节点数。
+
+节点启动器为本次 Docker 容器附加独立标签。退出时仅按该标签检查和停止遗留容器，确认带有该标签的容器均已删除。首节点在宿主机的 IPv4/IPv6 TCP 表检查实际端口已无 LISTEN，允许连接保留 TIME_WAIT。逐节点写入 `node-N.cleanup.json`。缺少退出回执、容器未退出、成功运行或故障重启缺失端口证据、端口仍在监听时不放行下一次启动。
 
 正式矩阵按以下方式生成、分批启动和汇总。建议先检查 14b 无故障、单卡恢复和 checkpoint 加载，再补齐其余配置。省略 run 的方法/模型/case/repeat 过滤器会依次启动 manifest 中全部匹配项。每个 run 退出后启动器自动解析证据。只有 `ok` 或有证据的 `aborted` 才继续下一个 run。其他状态会停止本次批量启动，诊断见该 run 的 `measurements/measurements.json`。节点同步可见的外部路径需要为模型、优化器、RNG checkpoint、样本索引和逐 rank 日志预留空间。
 

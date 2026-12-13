@@ -41,6 +41,7 @@ def test_reduced_grid_and_holdout(tmp_path, monkeypatch):
             runs.append(run)
             worker(path, run, 10)
             cmd = commands[-1]
+            assert cmd[cmd.index("--master-port") + 1] == "0" and str(run / "rendezvous.json") in cmd
             assert cmd[cmd.index("--data-cache-path") + 1] == INDEX_CACHE
             assert cmd[cmd.index("--nonuniform-overlap-grad-reduce") + 1] == "on"
             (run / "done").touch()

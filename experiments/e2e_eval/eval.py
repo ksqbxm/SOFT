@@ -154,7 +154,7 @@ def main(argv: list[str] | None = None) -> None:
     run.add_argument("--repeat", type=int)
     run.add_argument("--jobid")
     run.add_argument("--nodelist")
-    run.add_argument("--port", type=int, default=29500)
+    run.add_argument("--port", type=int, choices=(0,), default=0, help="kernel-assigned TCPStore port")
     run.add_argument("--timeout", type=float, default=7200)
     run.add_argument("--dry-run", action="store_true")
     parse = commands.add_parser("parse")

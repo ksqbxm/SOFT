@@ -8,12 +8,14 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import preflight
 from config import (ATOMIC, DATA, ROOT, TOKENIZER, digest, external_dir,
                     layout, read_json, source_identity, surviving_ranks,
                     train_argv, validate_spec, write_json)
+from store_launch import agent_command
 
 
 def docker_argv(spec_path: Path, attempt_path: Path, node_rank: int) -> list[str]:
@@ -52,12 +54,11 @@ def torch_argv(spec_path: Path, attempt_path: Path, node_rank: int) -> list[str]
 
 def torch_command(spec, attempt, spec_path, attempt_path, node_rank, executable):
     run = Path(spec["output_dir"])
-    return [executable, "-m", "torch.distributed.run", "--nnodes", str(len(attempt["nodes"])),
-            "--nproc-per-node", "8", "--node-rank", str(node_rank), "--master-addr", attempt["nodes"][0],
-            "--master-port", str(attempt["port"]), "--max-restarts", "0",
-            str(Path(__file__).with_name("entrypoint.py")), "--spec", str(spec_path),
-            "--attempt", str(attempt_path),
-            *train_argv(spec, spec_path.parent, run, load=attempt["attempt"] > 0)]
+    training = [str(Path(__file__).with_name("entrypoint.py")), "--spec", str(spec_path),
+                "--attempt", str(attempt_path),
+                *train_argv(spec, spec_path.parent, run, load=attempt["attempt"] > 0)]
+    return agent_command(executable, attempt["endpoint"], attempt["nodes"][0],
+                         len(attempt["nodes"]), node_rank, training)
 
 
 def stop_process(process: subprocess.Popen) -> None:
@@ -85,7 +86,7 @@ def finish(run, attempt, history, exit_code, *, exhausted=False):
 
 
 def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
-             port: int = 29500, timeout: float = 7200) -> dict:
+             port: int = 0, timeout: float = 7200) -> dict:
     """Run SOFT or a sequence of native checkpoint attempts in an existing job."""
     spec_path = spec_path.resolve()
     spec = read_json(spec_path)
@@ -99,12 +100,11 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
     }:
         raise ValueError("fault config does not match spec")
     run = external_dir(spec["output_dir"])
-    max_attempt = len(spec["faults"]) if spec["method"] == "ckpt_restart" else 0
-    if port + max_attempt > 65535:
-        raise ValueError("restart port exceeds 65535")
     atomic = spec["mode"] == ATOMIC
-    if ((not atomic and (not jobid or not nodelist)) or not 1024 <= port <= 65535 or timeout <= 0):
-        raise ValueError("jobid, nodelist, valid port and positive timeout required")
+    if port != 0:
+        raise ValueError("fixed --port is no longer supported, use 0 for TCPStore")
+    if (not atomic and (not jobid or not nodelist)) or timeout <= 0:
+        raise ValueError("jobid, nodelist and positive timeout required")
     # Dry runs can be rendered on Windows without Slurm or cluster paths.
     placeholders = dry_run and (atomic or not shutil.which("scontrol"))
     if not dry_run:
@@ -189,7 +189,8 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
         node_ids = sorted({r // 8 for r in active})
         attempt_dir = run / "attempts" / str(attempt_id)
         attempt = dict(attempt=attempt_id, directory=str(attempt_dir), physical_ranks=active,
-                       nodes=[nodes[i] for i in node_ids], next_event=next_event, port=port + attempt_id,
+                       nodes=[nodes[i] for i in node_ids], next_event=next_event, port=port,
+                       endpoint=str(attempt_dir / "rendezvous.json"),
                        container_name=f"soft-e2e-{spec['config_id'][:24]}-{attempt_id}")
         attempt_path = attempt_dir / "attempt.json"
         command = ["srun", f"--jobid={jobid}", "--overlap", "--kill-on-bad-exit=1",
@@ -203,7 +204,10 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
                         training_argv=train_argv(spec, spec_path.parent, run),
                         torchrun_argv=torch_command(spec, attempt, spec_path, attempt_path, 0, "python3"),
                         docker_argv=docker_command(spec, attempt, spec_path, attempt_path, 0),
-                        output_dir=str(run), runtime="python -m torch.distributed.run")
+                        output_dir=str(run), runtime="torch.distributed.run.main (static TCPStore)")
+        endpoint = Path(attempt["endpoint"])
+        if endpoint.exists():
+            raise FileExistsError(endpoint)
         write_json(attempt_path, attempt)
         write_json(attempt_dir / "commands.json", dict(srun=command, environment=spec["env"],
                    docker=docker_command(spec, attempt, spec_path, attempt_path, 0),
@@ -261,6 +265,8 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
                     time.sleep(0.1)
             finally:
                 stop_process(process)
+                verify_cleanup([attempt_dir / f"node-{i}.cid" for i in range(len(node_ids))],
+                               endpoint, fault is not None or process.returncode == 0)
         finished_at = time.monotonic() if atomic else None
         write_json(attempt_dir / "exit.json", {"srun_returncode": process.returncode})
         if atomic:
@@ -301,24 +307,80 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
     return finish(run, attempt_id - 1, history, process.returncode, exhausted=True)
 
 
-def run_owned_container(command, cid):
-    command[2:2] = ["--cidfile", str(cid)]
-    # A termination of this Slurm step must not leave its container training.
+class CleanupError(RuntimeError):
+    """Never start another step while the previous one may still be alive."""
+
+
+def verify_cleanup(cids, endpoint, require_port):
+    """Wait for all node-side receipts, including after a failed Slurm step."""
+    paths = [p.with_suffix(".cleanup.json") for p in cids]
+    deadline = time.monotonic() + 15
+    while any(not p.is_file() for p in paths):
+        if time.monotonic() >= deadline:
+            raise CleanupError(f"missing node cleanup receipts: {[str(p) for p in paths if not p.is_file()]}")
+        time.sleep(0.1)
+    try:
+        receipts = [read_json(p) for p in paths]
+        if not all(r["exited"] for r in receipts):
+            raise CleanupError(f"unconfirmed container exit: {paths}")
+        if endpoint and (require_port or endpoint.exists() or receipts[0].get("port")):
+            port = read_json(endpoint)["port"]
+            if not receipts[0]["released"] or receipts[0]["port"] != port or not 0 < port <= 65535:
+                raise CleanupError(f"unconfirmed TCPStore release: {endpoint}")
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise CleanupError(f"invalid cleanup evidence: {error}") from error
+
+
+def port_listening(port):
+    """On the Linux Docker host, check IPv4 and IPv6 LISTEN, ignoring TIME_WAIT."""
+    for path in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+        if path.name == "tcp6" and not path.exists():
+            continue
+        for line in path.read_text().splitlines()[1:]:
+            fields = line.split()
+            if fields[3] == "0A" and int(fields[1].split(":")[-1], 16) == port:
+                return True
+    return False
+
+
+def run_owned_container(command, cid, endpoint=None):
+    # Only this invocation's containers are eligible for stop, even if Docker
+    # has removed the --cidfile or the shared account has other active jobs.
+    label = f"soft.launch={uuid.uuid4().hex}"
+    command[2:2] = ["--cidfile", str(cid), "--label", label]
+
+    def containers():
+        return subprocess.check_output(
+            ["docker", "ps", "-aq", "--no-trunc", "--filter", f"label={label}"],
+            text=True, timeout=10).split()
+
     def terminate(_signal, _frame):
         raise KeyboardInterrupt
+
     signal.signal(signal.SIGTERM, terminate)
     try:
-        code = subprocess.call(command)
+        code = subprocess.call(command, stdin=subprocess.DEVNULL)
     finally:
-        if cid.exists() and cid.read_text().strip():
-            container = cid.read_text().strip()
-            # --rm normally already removed it. Only stop our own container ID.
-            exists = subprocess.run(["docker", "inspect", container], capture_output=True)
-            stopped = subprocess.run(["docker", "stop", "-t", "10", container], capture_output=True) if exists.returncode == 0 else None
-            write_json(cid.with_suffix(".cleanup.json"), {"container": container,
-                       "inspect_exit": exists.returncode, "stop_exit": stopped.returncode if stopped else None})
-        else:
-            write_json(cid.with_suffix(".cleanup.json"), {"container": None, "note": "no owned cidfile on exit"})
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        receipt = dict(label=label, exited=False)
+        try:
+            owned = containers()
+            if owned:
+                subprocess.run(["docker", "stop", "-t", "10", *owned], capture_output=True, timeout=15)
+            deadline = time.monotonic() + 5
+            while owned and time.monotonic() < deadline:
+                time.sleep(0.1)
+                owned = containers()
+            receipt["exited"] = not owned
+            if owned:
+                raise CleanupError(f"owned containers still present: {owned}")
+            if endpoint and endpoint.exists():
+                port = read_json(endpoint)["port"]
+                receipt.update(port=port, released=not port_listening(port))
+                if not receipt["released"]:
+                    raise CleanupError(f"TCPStore port {port} still listening")
+        finally:
+            write_json(cid.with_suffix(".cleanup.json"), receipt)
     sys.exit(code)
 
 
@@ -335,7 +397,7 @@ def main() -> None:
         node_rank = attempt["nodes"].index(os.environ["SLURMD_NODENAME"])
         command = docker_argv(args.spec, args.attempt, node_rank)
         cid = Path(attempt["directory"]) / f"node-{node_rank}.cid"
-        run_owned_container(command, cid)
+        run_owned_container(command, cid, Path(attempt["endpoint"]) if node_rank == 0 else None)
     for path in (Path(TOKENIZER), Path(DATA + ".bin"), Path(DATA + ".idx")):
         if not path.exists():
             raise FileNotFoundError(path)

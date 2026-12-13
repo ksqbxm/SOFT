@@ -200,13 +200,28 @@ def test_step_inherits_empty_stdin(monkeypatch, tmp_path):
     calls = []
     def launch(argv, **kw):
         calls.append((argv, kw))
-        return SimpleNamespace(wait=lambda timeout: 0, poll=lambda: 0)
+        return SimpleNamespace(wait=lambda timeout: 0, poll=lambda: 0, returncode=0)
 
     monkeypatch.setattr(subprocess, "Popen", launch)
+    cleanup = []
+    monkeypatch.setattr(cluster.launcher, "verify_cleanup", lambda *args: cleanup.append(args))
     suite.step(2, tmp_path / "log", "torchrun", "test.py")
+    assert f"SOFT_STORE_ENDPOINT={tmp_path / 'log.rdzv.json'}" in calls[0][0]
+    assert cleanup[0][1:] == (tmp_path / "log.rdzv.json", True)
+    assert len(cleanup[0][0]) == 2
     assert calls[0][0][0] == "srun"
     assert calls[0][1]["stdin"] == subprocess.DEVNULL
     assert calls[0][1]["start_new_session"]
+
+
+def test_abort_collection_on_missing_exit_receipts(monkeypatch, tmp_path):
+    suite = cluster.Collection(type("Args", (), dict(dry_run=True, only=("prod32",), output=tmp_path / "x")))
+    def failed_cleanup(*args):
+        raise cluster.launcher.CleanupError("unconfirmed")
+    monkeypatch.setattr(suite, "comparison", failed_cleanup)
+    with pytest.raises(cluster.launcher.CleanupError, match="unconfirmed"):
+        cluster.run_matrix(suite, ("prod32", "prod64"))
+    assert list(suite.failures) == ["prod32/auto"]
 
 
 def test_fresh_and_space(monkeypatch, tmp_path):

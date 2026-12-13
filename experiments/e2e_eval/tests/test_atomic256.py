@@ -307,7 +307,8 @@ def test_fast_srun_exit_terminal_timing(tmp_path, monkeypatch, visibility_delay,
     monkeypatch.setattr(launcher.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(launcher.time, "sleep", sleep)
     nodes = [f"node{i}" for i in range(4)]
-    result = launcher._run_attempts(spec, spec_path, run, nodes, "7", ",".join(nodes), False, 29500, 10)
+    monkeypatch.setattr(launcher, "verify_cleanup", lambda *args: None)
+    result = launcher._run_attempts(spec, spec_path, run, nodes, "7", ",".join(nodes), False, 0, 10)
     lifecycle = read_json(run / "lifecycle.json")
     if expected is None:
         assert result["status"] == "incomplete" and "missing supervisor lifecycle timing" in result["issues"]
@@ -593,7 +594,11 @@ def test_ckpt_fault_from_shared_snapshot_to_verified_commit(tmp_path, monkeypatc
             commands.append(plan)
             directory = Path(plan["directory"])
             n = plan["attempt"]
+            write_json(plan["endpoint"], dict(port=40010+n))
+            for i in range(len(plan["nodes"])):
+                write_json(directory / f"node-{i}.cleanup.json", dict(exited=True, port=40010+n, released=True))
             argv = read_json(directory / "commands.json")["torchrun"]
+            assert argv[argv.index("--master-port") + 1] == "0" and plan["endpoint"] in argv
             if n:
                 load_dir = Path(argv[argv.index("--load") + 1])
                 step = int(argv[argv.index("--ckpt-step") + 1])
@@ -630,7 +635,8 @@ def test_ckpt_fault_from_shared_snapshot_to_verified_commit(tmp_path, monkeypatc
 
     monkeypatch.setattr(launcher.subprocess, "Popen", Process)
     result = run_spec(consumer_path, None, None)
-    assert [p["port"] for p in commands] == [29500, 29501]
+    assert [p["port"] for p in commands] == [0, 0]
+    assert commands[0]["endpoint"] != commands[1]["endpoint"]
     consumer_run = Path(consumer["output_dir"])
     execution = read_json(consumer_run / "execution.json")
     history = execution["history"]

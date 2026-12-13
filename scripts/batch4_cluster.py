@@ -77,9 +77,9 @@ def container_worker(command):
     rank = hosts.index(os.environ["SLURMD_NODENAME"])
     os.environ.update(SLURM_PROCID=str(rank), MASTER_ADDR=hosts[0], LAUNCH_BACKEND="torchrun")
     if command[0] == "torchrun":
-        command = ["-m", "torch.distributed.run", "--max-restarts", "0",
-                   "--nnodes", str(len(hosts)), "--nproc-per-node", "8", "--node-rank", str(rank),
-                   "--master-addr", hosts[0], "--master-port", os.environ["MASTER_PORT"], *command[1:]]
+        argv = launcher.agent_command(sys.executable, os.environ["SOFT_STORE_ENDPOINT"],
+                                      hosts[0], len(hosts), rank, command[1:])
+        os.execv(sys.executable, argv)
     os.execv(sys.executable, [sys.executable, *command])
 
 
@@ -140,14 +140,20 @@ class Collection:
     def step(self, count, log, *command, env=None, timeout=1200):
         hosts = ",".join(self.nodes[:count])
         name = f"soft-b4-{self.job}-{len(self.plan)}"
-        variables = dict(ENV, BATCH4_HOSTS=hosts, MASTER_PORT="29639")
+        variables = dict(ENV, BATCH4_HOSTS=hosts)
+        endpoint = None
+        if command[0] == "torchrun" or command[:2] == ("scripts/e1_grid.py", "worker"):
+            endpoint = Path(str(log) + ".rdzv.json")
+            if endpoint.exists():
+                raise FileExistsError(endpoint)
+            variables["SOFT_STORE_ENDPOINT"] = str(endpoint)
         variables.update(env or {})
         docker = launcher.docker_command(dict(image=IMAGE, env=variables),
                                          dict(container_name=name), None, None, 0)
         argv = ["srun", "--overlap", f"--jobid={self.job}", "-w", hosts, "-N", str(count),
                 "--ntasks-per-node=1", "--kill-on-bad-exit=1", f"--time={timeout // 60}",
                 "python3", str(Path(__file__).resolve()), "node", str(log),
-                *docker[:docker.index(IMAGE)], "-e", "SLURMD_NODENAME", IMAGE, "python3",
+                self.nodes[0] if endpoint else "-", *docker[:docker.index(IMAGE)], "-e", "SLURMD_NODENAME", IMAGE, "python3",
                 "scripts/batch4_cluster.py", "worker", *map(str, command)]
         self.plan.append(dict(log=str(log), argv=argv))
         if not self.dry:
@@ -161,6 +167,8 @@ class Collection:
                         raise subprocess.CalledProcessError(code, argv)
                 finally:
                     launcher.stop_process(child)
+                    launcher.verify_cleanup([Path(f"{log}.{host}.cid") for host in self.nodes[:count]],
+                                            endpoint, child.returncode == 0)
 
     def calibration(self):
         out = self.root / "calibration"
@@ -288,6 +296,8 @@ class Collection:
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError, StopIteration) as error:
             self.failures[name] = str(error) or type(error).__name__
             print(name, "failed", error, file=sys.stderr)
+            if isinstance(error, launcher.CleanupError):
+                raise
         finally:
             write_json(self.root / "collection.json", dict(
                 dry_run=self.dry, steps=self.plan, failures=self.failures))
@@ -328,7 +338,8 @@ def main():
         return check_groups(Path(sys.argv[2]), int(sys.argv[3]))
     if sys.argv[1:2] == ["node"]:
         cid = Path(sys.argv[2] + "." + os.environ["SLURMD_NODENAME"] + ".cid")
-        return launcher.run_owned_container(sys.argv[3:], cid)
+        endpoint = Path(sys.argv[2] + ".rdzv.json") if os.environ["SLURMD_NODENAME"] == sys.argv[3] else None
+        return launcher.run_owned_container(sys.argv[4:], cid, endpoint)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, nargs="?")
     parser.add_argument("--jobid", default=os.getenv("SLURM_JOB_ID"))

@@ -18,6 +18,7 @@ from megatron.core.recovery_decision.model_shape import (
 
 from experiments.e2e_eval.config import ENV, IMAGE, MODELS, train_argv
 from experiments.e2e_eval.dataset_helpers import check
+from experiments.e2e_eval.store_launch import agent_command
 
 # Nodes and segment order from the reduced plan. Keep the wider groups
 # contiguous within a node, independent of pipeline order.
@@ -116,11 +117,10 @@ def worker(layout, run, iters):
         if layout.parent.name in REDUCED:
             context["stages"] = raw["replicas"][0]["stages"]
         (run / "context.json").write_text(json.dumps(context, indent=2), encoding="utf-8")
-    subprocess.run([sys.executable, "-m", "torch.distributed.run",
-                    "--max-restarts", "0", "--nproc-per-node", "8", "--nnodes", str(nodes), "--node-rank", str(rank),
-                    "--master-addr", os.environ["MASTER_ADDR"],
-                    "--master-port", os.environ.get("MASTER_PORT", "29639"),
-                    str(ROOT / "pretrain_gpt_nu.py"), *args], cwd=ROOT, check=True)
+    endpoint = os.environ.get("SOFT_STORE_ENDPOINT", run / "rendezvous.json")
+    cmd = agent_command(sys.executable, endpoint, os.environ["MASTER_ADDR"], nodes, rank,
+                        [str(ROOT / "pretrain_gpt_nu.py"), *args])
+    subprocess.run(cmd, cwd=ROOT, check=True, stdin=subprocess.DEVNULL)
 
 
 if __name__ == "__main__":

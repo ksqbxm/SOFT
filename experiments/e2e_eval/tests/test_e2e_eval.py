@@ -129,7 +129,10 @@ def test_continuous_shrink_aborts_without_retargeting():
 def test_dry_run_uses_required_environment_and_no_side_effects(tmp_path):
     m = read_json(generate(tmp_path / "x", models=("14b",), cases=("single_gpu",), repeats=1))
     spec_path = Path(m["runs"][0])
+    with pytest.raises(ValueError, match="fixed --port"):
+        run_spec(spec_path, "123", "node[01-16]", dry_run=True, port=29500)
     result = run_spec(spec_path, "123", "node[01-16]", dry_run=True)
+    assert result["attempt"]["port"] == 0 and result["attempt"]["endpoint"] in result["torchrun_argv"]
     assert not Path(result["output_dir"]).exists()
     assert result["environment"] == ENV
     for flag in [
@@ -453,6 +456,9 @@ def test_supervisor_restart_uses_actual_checkpoint_and_maps_nodes(tmp_path, monk
             commands.append(command)
             attempt = read_json(command[-1])
             directory = Path(attempt["directory"])
+            write_json(attempt["endpoint"], dict(port=40123))
+            for i in range(len(attempt["nodes"])):
+                write_json(directory / f"node-{i}.cleanup.json", dict(exited=True, port=40123, released=True))
             self.returncode = 1 if attempt["attempt"] == 0 else 0
             if attempt["attempt"] == 0:
                 write_generation(spec, 0, attempt["physical_ranks"], 0, 6, final=False)
@@ -464,7 +470,7 @@ def test_supervisor_restart_uses_actual_checkpoint_and_maps_nodes(tmp_path, monk
                 write_generation(spec, 1, attempt["physical_ranks"], 4, 12, final=True)
                 assert attempt["physical_ranks"] == list(range(16, 48))
                 assert attempt["nodes"] == ["node2", "node3", "node4", "node5"]
-                assert attempt["port"] == 29501
+                assert attempt["port"] == 0 and Path(attempt["endpoint"]).parent == directory
                 assert attempt["next_event"] == 1
                 write_json(directory / "ready.json", {"iteration": 4})
 
@@ -717,6 +723,7 @@ def test_controller_timeout_only_terminates_owned_group(monkeypatch, tmp_path):
 
     class Process:
         pid = 9837
+        returncode = -15
 
         def __init__(self, *args, **kwargs):
             assert kwargs["start_new_session"]
@@ -728,6 +735,7 @@ def test_controller_timeout_only_terminates_owned_group(monkeypatch, tmp_path):
             return -15
 
     monkeypatch.setattr(launcher.subprocess, "Popen", Process)
+    monkeypatch.setattr(launcher, "verify_cleanup", lambda *args: None)
     with pytest.raises(TimeoutError):
         run_spec(Path(manifest["runs"][0]), "1", "n", timeout=2)
     assert killed == [(9837, launcher.signal.SIGTERM)]
@@ -744,6 +752,7 @@ def test_controller_propagates_failed_exit(monkeypatch, tmp_path):
     monkeypatch.setattr(launcher, "source_identity", lambda: {})
     monkeypatch.setattr(launcher.subprocess, "check_output", lambda *a, **k: "\n".join(f"n{i}" for i in range(8)))
     monkeypatch.setattr(launcher.subprocess, "Popen", lambda *a, **k: SimpleNamespace(poll=lambda: 23, returncode=23))
+    monkeypatch.setattr(launcher, "verify_cleanup", lambda *args: None)
     r = run_spec(Path(manifest["runs"][0]), "1", "n")
     assert r["status"] == "failed" and read_json(Path(r["run_dir"]) / "execution.json")["exit_code"] == 23
 
@@ -855,6 +864,7 @@ def test_zero_exit_without_training_is_not_success(tmp_path, monkeypatch):
     monkeypatch.setattr(launcher, "source_identity", lambda: {})
     monkeypatch.setattr(launcher.subprocess, "check_output", lambda *a, **kw: " ".join(f"n{i}" for i in range(8)))
     monkeypatch.setattr(launcher.subprocess, "Popen", lambda *a, **kw: SimpleNamespace(poll=lambda: 0, returncode=0))
+    monkeypatch.setattr(launcher, "verify_cleanup", lambda *args: None)
     result = run_spec(Path(p), "1", "nodes")
     assert result["status"] == "incomplete"
     assert any("final commit" in msg for msg in result["issues"])
