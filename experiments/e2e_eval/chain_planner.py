@@ -97,9 +97,15 @@ def load_library(path: Path) -> dict:
     if (data.get("model_name") != "14b" or data.get("image") != IMAGE or hw.get("TORCH_COMPILE_DISABLE") != "1"
             or any(data.get("workload", {}).get(k) != v for k, v in expected.items())
             or set(data.get("comm", {}).get("boundary_broadcast_us", {})) != {"2", "4", "8"}
-            or any(provenance.get(k) != "prior" for k in ("dp_gradient_sync", "cross_layout_sync"))
+            or provenance.get("dp_gradient_sync") != "prior"
             or data.get("comm", {}).get("boundary_payload_bytes") != 20 * 2**20):
-        raise ValueError("expected 14B calibration, 20 MiB activation and explicit DP/sync priors")
+        raise ValueError("expected 14B calibration, 20 MiB activation and a DP prior")
+    if "sync_probe" in data:
+        base = dict(data, comm=dict(data["comm"]), provenance=dict(provenance, cross_layout_sync="prior"))
+        probe = base.pop("sync_probe")
+        base["comm"].pop("gradient_bytes_per_s", None)
+        if not isinstance(probe, dict) or probe.get("base_digest") != digest(base):
+            raise ValueError("cross-layout sync probe has a different base calibration")
     args.recovery_calibration_mode = "require"
     args.recovery_calibration_root = str(path.parent.resolve())
     with patch.dict(os.environ, {k: hw[k] for k in ("HSA_OVERRIDE_GFX_VERSION", "DTK_VERSION",
@@ -129,7 +135,9 @@ def _select(source, victims, schema, args, library, memory, budget):
         step = stack.qmodel.t_hat(source)
         q = args.global_batch_size / step
         return source, dict(status="idle_only", strategy="unchanged", predicted_step_s=step,
-                            Q=q, R=0.0, J=q * stack.hazard.h(0), evaluated=0, truncated=False)
+                            Q=q, R=0.0, J=q * stack.hazard.h(0), evaluated=0, truncated=False,
+                            generated=0, stop_reason="idle_only", proof_scope="no_decision",
+                            Q_star=q, U=0., remaining_upper_j=0., optimality_gap=0., proven_optimal=None)
 
     def search(cap):
         return decide(
@@ -154,7 +162,9 @@ def _select(source, victims, schema, args, library, memory, budget):
             return None, dict(status="no_feasible_candidate")
         return None, dict(status="memory_filtered")
     if not result.ok:
-        return None, dict(status="coverage_gap")
+        out = result.outcome
+        return None, dict(status=out.stop_reason, evaluated=out.evaluated, truncated=out.truncated,
+                          **out.certificate(stack.hazard.h(0)))
     out = result.outcome
     selected = next(row for row in out.candidates
                     if row["J"] == out.best.j and row["layout"] == result.new_layout.to_dict())
@@ -162,6 +172,7 @@ def _select(source, victims, schema, args, library, memory, budget):
         status="selected", strategy=selected["kind"], evaluated=out.evaluated, truncated=out.truncated,
         predicted_peak_bytes=selected["predicted_peak_bytes"],
         online_budget_ms=engine.DEFAULT_BUDGET_MS if len(victims) == 1 else engine.MULTI_FAULT_BUDGET_MS,
+        **out.certificate(stack.hazard.h(0)),
         **{k: selected[k] for k in ("Q", "R", "J", "predicted_step_s", "Q_components", "R_components")},
     )
 
@@ -190,13 +201,16 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
                 provenance=library.get("provenance", {"all_costs": "prior"}),
                 model_fingerprint=engine._model_fingerprint(args), param_schema_digest=param_schema_digest(schema),
                 offline_evaluation_cap=engine.DEFAULT_MAX_EVALUATIONS, offline_deadline_ms=None)
+    if model == "32b":
+        path["prediction_reliability"] = "unreliable_uncalibrated_32b"
     alive = set(range(256))
     for event in sequence["events"]:
         failed = set(event["failed_ranks"])
         if not failed or not failed <= alive:
             raise ValueError("invalid or repeated physical failure")
         alive -= failed
-        row = dict(event, feasible=None, status="not_run")
+        row = dict(event, feasible=None, status="not_run", optimality_gap=None, proven_optimal=None,
+                   U=None, Q_star=None, remaining_upper_j=None)
         events.append(row)
         if source is None:
             continue
@@ -205,6 +219,8 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
         estimator = engine._memory_estimator(args, source, library)
         target, fields = _select(source, victims, schema, args, library, estimator, budget)
         row.update(fields, feasible=target is not None)
+        if target is None:
+            row.update(proven_optimal=False, stop_reason=fields["status"])
         if target is not None:
             active = set(target.active_ranks)
             if not active <= alive.intersection(source.active_ranks) or target.total_num_microbatches != 128:
@@ -231,6 +247,8 @@ def _summary(path, file, verified):
                if any(r == 0 or (r < 8 and not verified) for r in e["failed_ranks"])]
     low = [e["fault_index"] for e in events if e["feasible"] and e["headroom_gib"] < 1]
     return dict(
+        max_gap=max((e["optimality_gap"] for e in events if e.get("optimality_gap") is not None), default=None),
+        unproven_events=[e["fault_index"] for e in events if e.get("proven_optimal") is False],
         file=file, sequence_id=path["sequence_id"], pp=path["pp"], mtti_s=path["mtti_s"],
         budget_gib=path["budget_gib"], events=len(events), lost_cards=sum(len(e["failed_ranks"]) for e in events),
         idle_only=sum(e["status"] == "idle_only" for e in events),
@@ -291,7 +309,9 @@ def run(model: str, faults: Path, output: Path, library: Path | None = None,
     output.mkdir(parents=True, exist_ok=False)
     columns = ("model", "calibration", "sequence_id", "pp", "mtti_s", "budget_gib", "fault_index",
                "failed_ranks", "cumulative_lost", "status", "feasible", "strategy", "predicted_peak_gib",
-               "headroom_gib", "peak_ranks", "predicted_step_s", "Q", "R", "J", "layout")
+               "headroom_gib", "peak_ranks", "predicted_step_s", "Q", "R", "J", "layout",
+               "Q_star", "U", "remaining_upper_j", "optimality_gap", "proof_scope", "proven_optimal",
+               "stop_reason", "evaluated", "generated", "truncated", "prediction_reliability")
     env = {key: "0" for key in RECOVERY_PROBE_ENV}
     env.update(LOCAL_WORLD_SIZE="8", NU_DISABLE_SPLIT_GROUP=ENV["NU_DISABLE_SPLIT_GROUP"], TORCH_COMPILE_DISABLE="1")
     with patch.dict(os.environ, env), (output / "events.csv").open("x", newline="", encoding="utf-8") as stream:
@@ -330,6 +350,8 @@ def run(model: str, faults: Path, output: Path, library: Path | None = None,
                    runtime_launchable=all(row["runtime_launchable"] for row in primary),
                    margin_ok=all(not row["low_headroom_events"] and row["feasible"] for row in primary),
                    gate_ok=formal and all(row["gate_ok"] for row in primary))
+    if not formal:
+        summary["prediction_reliability"] = "unreliable_uncalibrated_32b"
     write_json(output / "comparisons.json", comparisons)
     write_json(output / "summary.json", summary)
     return summary

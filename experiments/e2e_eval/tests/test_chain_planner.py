@@ -31,6 +31,7 @@ def test_p3_uses_real_planner_and_prior(monkeypatch):
     sequence["events"] = sequence["events"][:3]
     path = cp.replay("32b", 4, sequence, 600, 30.6, {})
     assert path["calibration"] == "uncalibrated_prior"
+    assert path["prediction_reliability"] == "unreliable_uncalibrated_32b"
     previous = set(range(256))
     for item in path["events"]:
         assert item["feasible"] and sum(item["microbatches"]) == 128
@@ -38,6 +39,12 @@ def test_p3_uses_real_planner_and_prior(monkeypatch):
         assert item["predicted_step_s"] == pytest.approx(128 / item["Q"])
         assert item["headroom_gib"] == pytest.approx(30.6 - item["predicted_peak_bytes"] / cp.GIB)
         assert item["headroom_gib"] >= 0
+        assert item["Q_star"] == pytest.approx(item["J"] / 600)
+        assert item["optimality_gap"] == pytest.approx(max(0., item["U"] / item["Q_star"] - 1))
+        if item["status"] == "idle_only":
+            assert item["proven_optimal"] is None and item["proof_scope"] == "no_decision"
+        else:
+            assert item["proof_scope"] == "template_pool" and item["proven_optimal"]
         if not previous.intersection(item["failed_ranks"]):
             assert item["status"] == "idle_only" and item["R"] == 0 and len(item["idle_victims"]) == 1
         previous = set(item["active_ranks"])
@@ -133,3 +140,29 @@ def test_comparison_reports_direct_and_inherited_divergence():
     assert first["delta_samples_s"] == 3 and first["delta_percent"] == pytest.approx(3)
     assert not second["same_source_layout"] and second["other_exceeds_reference_budget"] is None
     assert cp.compare(a, a) == {"first_fork": None, "differences": []}
+
+
+def test_sync14_provenance_must_match_bandwidth_and_base(tmp_path, monkeypatch):
+    file = _library(tmp_path, monkeypatch)
+    data = read_json(file)
+    base_digest = cp.digest(data)
+    data["comm"]["gradient_bytes_per_s"] = 20e9
+    write_json(file, data)
+    with pytest.raises(ValueError, match="gradient sync"):
+        cp.load_library(file)
+    data["provenance"]["cross_layout_sync"] = "measured_14b_dp2"
+    data["sync_probe"] = dict(model="14b", nodes=4, dp=2, global_batch_size=32,
+                              fit="narrow", holdout="holdout", base_digest=base_digest,
+                              gradient_bytes_per_s=20e9, control_exposed_s=.2,
+                              fit_exposed_s=.35, holdout_exposed_s=.31)
+    write_json(file, data)
+    assert cp.load_library(file) == data
+    data["comm"]["gradient_bytes_per_s"] = 1e12
+    write_json(file, data)
+    with pytest.raises(ValueError, match="gradient sync"):
+        cp.load_library(file)
+    data["comm"]["gradient_bytes_per_s"] = 20e9
+    data["compute"]["fwd"]["theta_us_per_layer"]["8"] += 1
+    write_json(file, data)
+    with pytest.raises(ValueError, match="base calibration"):
+        cp.load_library(file)

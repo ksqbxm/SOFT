@@ -463,7 +463,11 @@ def planner_observations(search, commits, events, start, end, active):
               and c["batch_verified"] and not c["recovery"] and not c["replay"]]
     observed = statistics.median(window) if 5 <= len(window) <= 10 else None
     predicted = selected["predicted_step_s"]
-    return dict(predicted_step_s=predicted, predicted_peak_bytes=selected["predicted_peak_bytes"],
+    proof = {key: search.get(key) for key in (
+        "Q_star", "U", "remaining_upper_j", "optimality_gap", "proof_scope", "proven_optimal",
+        "stop_reason", "generated", "evaluated", "truncated",
+    )}
+    return dict(**proof, predicted_step_s=predicted, predicted_peak_bytes=selected["predicted_peak_bytes"],
                 observed_step_s=observed, step_relative_error=predicted / observed - 1 if observed else None,
                 peak_allocated_bytes_by_rank=peaks, peak_rank=peak_rank,
                 headroom_30_6_gib=30.6 - peaks[peak_rank] / 2**30, headroom_36_gib=36 - peaks[peak_rank] / 2**30)

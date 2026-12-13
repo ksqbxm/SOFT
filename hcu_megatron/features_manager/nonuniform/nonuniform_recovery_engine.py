@@ -158,9 +158,29 @@ def validate_recovery_startup(args):
             or os.path.basename(path) != f"calibration_{data['model_fingerprint']}_{data.get('hw_digest')}.json"
             or not all(data["compute"].get(side, {}).get("theta_us_per_layer") for side in ("fwd", "bwd"))):
         raise ValueError(f"invalid calibration fingerprint or missing compute fit: {path}")
+    if data.get("model_name") == "14b":
+        _validate_cross_layout_sync(data)
     args.recovery_calibration_data = data
     if getattr(args, "rank", 0) == 0:
         print(f"recovery calibration hit: {path} mtti_s={mtti}", flush=True)
+
+
+def _validate_cross_layout_sync(data):
+    """Allow original E1 priors and separately measured 32-card supplements."""
+    source = data.get("provenance", {}).get("cross_layout_sync")
+    comm = data.get("comm", {})
+    if source == "prior" and "gradient_bytes_per_s" not in comm and "sync_probe" not in data:
+        return
+    evidence = data.get("sync_probe", {})
+    expected = dict(model="14b", nodes=4, dp=2, global_batch_size=32, fit="narrow", holdout="holdout")
+    observed = [evidence.get(k) for k in ("control_exposed_s", "fit_exposed_s", "holdout_exposed_s")]
+    bandwidth = comm.get("gradient_bytes_per_s")
+    if (source != "measured_14b_dp2" or any(evidence.get(k) != v for k, v in expected.items())
+            or any(type(v) not in (int, float) or not 0 <= v < float("inf") for v in observed)
+            or observed[1] <= observed[0] or type(bandwidth) not in (int, float)
+            or not 0 < bandwidth < float("inf") or bandwidth != evidence.get("gradient_bytes_per_s")
+            or not isinstance(evidence.get("base_digest"), str) or len(evidence["base_digest"]) != 64):
+        raise ValueError("invalid cross-layout gradient sync calibration or missing DP2 evidence")
 
 
 def _merge_tau(tau, fit):
@@ -244,6 +264,8 @@ def _apply_calibration_overrides(stack, lib_data, *, world_size=None, survivor_c
         # A single leader P2P stream does not measure sharded all-reduce bandwidth.
         grad_bytes_per_s=comm.get("gradient_bytes_per_s", qm.grad_bytes_per_s),
     )
+    if lib_data.get("model_name") == "14b":
+        provenance["cross_layout_sync"] = lib_data["provenance"]["cross_layout_sync"]
     bw_lb = stack.bw_lb
     transfer_track = None
     if comm.get("p2p_idle_bytes_per_s"):
@@ -673,6 +695,11 @@ def _planner_decision(source_layout, failed, args, param_schema, budget_ms):
         ),
         ranks_per_node=stack.qmodel.node_size, materialize_plan=False,
     )
+    if not decision.ok:
+        print(json.dumps(dict(event="recovery_search", failed_ranks=sorted(failed),
+                              truncated=decision.outcome.truncated, evaluated=decision.outcome.evaluated,
+                              **decision.outcome.certificate(stack.hazard.h(0)))), flush=True)
+        raise RuntimeError(f"no recovery incumbent: {decision.outcome.stop_reason}")
     for row in decision.outcome.candidates:
         print(json.dumps(dict(row, event="recovery_candidate"), sort_keys=True), flush=True)
     selected = next(row for row in decision.outcome.candidates
@@ -684,6 +711,7 @@ def _planner_decision(source_layout, failed, args, param_schema, budget_ms):
         )}),
         evaluated=decision.outcome.evaluated, counts_by_class=decision.outcome.counts_by_class,
         remaining_classes=decision.outcome.remaining_classes,
+        **decision.outcome.certificate(stack.hazard.h(0)),
         elapsed_ms=decision.outcome.elapsed_ms, selected_layout=decision.new_layout.to_dict(),
         selected_microbatches=decision.outcome.best.microbatches,
     ), sort_keys=True), flush=True)

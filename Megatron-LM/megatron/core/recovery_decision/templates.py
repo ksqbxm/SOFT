@@ -20,7 +20,7 @@ stage only the rearrange template applies):
 
 When two or more replicas are damaged (e.g. a whole node dies), every
 single-replica candidate still holds the other replicas' failed ranks, so
-``joint_repair`` candidates chain per-replica variants under a small beam.
+``joint_repair`` candidates chain per-replica variants without discarding intermediate variants.
 
 Candidates are layout spec dicts (``[(replica_id, num_microbatches,
 [(l0, l1, tp, ranks), ...]), ...]``) ready for
@@ -29,12 +29,6 @@ Candidates are layout spec dicts (``[(replica_id, num_microbatches,
 
 import heapq
 import itertools
-
-# Landing placements kept per evicted set (A/B variants).
-_MAX_LANDINGS = 8
-# Joint repair: variants taken per damaged replica, and the beam width.
-_JOINT_VARIANTS_PER_REPLICA = 2
-_JOINT_BEAM = 16
 
 
 def spec_of(layout):
@@ -129,7 +123,7 @@ def _layer_split(widths, num_layers):
     return layers
 
 
-def _rearranged_specs(base, rep_idx, survivors, legal_tps, num_layers, budget=8, ranks_per_node=8):
+def _rearranged_specs(base, rep_idx, survivors, legal_tps, num_layers, ranks_per_node=8):
     if not survivors:
         clone = [r for i, r in enumerate(_clone(base)) if i != rep_idx]
         if clone:
@@ -145,8 +139,6 @@ def _rearranged_specs(base, rep_idx, survivors, legal_tps, num_layers, budget=8,
         clone = _clone(base)
         clone[rep_idx][2] = _stages_for_groups(groups, _layer_split(widths, num_layers))
         yield clone
-        if len(seen) >= budget:
-            break
 
 
 def _stages_for_groups(groups, layers):
@@ -163,19 +155,16 @@ def _yield_landed(kind, variant, evicted, legal_tps, forbid, failed, ranks_per_n
 
     With no evicted ranks the variant is complete as-is. A widened stage may
     belong to any replica (docstring: "same or another") except those in
-    ``forbid`` — the stages this variant already mutated. At most
-    ``_MAX_LANDINGS`` placements are kept.
+    ``forbid`` — the stages this variant already mutated.
     """
     if not evicted:
         yield (kind, canonical_spec(variant))
         return
-    for landed in itertools.islice(
-        _landing_placements(evicted, variant, legal_tps, forbid, failed, ranks_per_node), _MAX_LANDINGS
-    ):
+    for landed in _landing_placements(evicted, variant, legal_tps, forbid, failed, ranks_per_node):
         yield (kind, canonical_spec(landed))
 
 
-def _surgical_for_replica(base, rep_idx, failed, legal_tps, num_layers, max_rearrangements, ranks_per_node, only_kind=None):
+def _surgical_for_replica(base, rep_idx, failed, legal_tps, num_layers, ranks_per_node, only_kind=None):
     """Yield ``(kind, spec)`` single-replica surgeries for ``base[rep_idx]``."""
     _rid, _mb, stages = base[rep_idx]
     lost_stages = [
@@ -244,7 +233,7 @@ def _surgical_for_replica(base, rep_idx, failed, legal_tps, num_layers, max_rear
     # C: whole-replica rearrange (always available).
     for clone in _rearranged_specs(
         base, rep_idx, survivors, legal_tps, num_layers,
-        budget=max_rearrangements, ranks_per_node=ranks_per_node,
+        ranks_per_node=ranks_per_node,
     ):
         yield ("replica_rearrange", canonical_spec(clone))
 
@@ -253,7 +242,7 @@ def _has_failed_rank(spec, failed):
     return any(r in failed for _rid, _mb, stages in spec for *_rest, ranks in stages for r in ranks)
 
 
-def surgical_candidates(source, failed_ranks, *, legal_tps, max_rearrangements=8, ranks_per_node=8, only_kind=None):
+def surgical_candidates(source, failed_ranks, *, legal_tps, ranks_per_node=8, only_kind=None):
     """Yield ``(kind, spec)`` surgical targets; the checker filters illegals."""
     failed = set(failed_ranks)
     num_layers = source.num_layers
@@ -265,28 +254,27 @@ def surgical_candidates(source, failed_ranks, *, legal_tps, max_rearrangements=8
     ]
     if len(damaged) == 1 and only_kind != "joint_repair":
         yield from _surgical_for_replica(
-            base, damaged[0], failed, legal_tps, num_layers, max_rearrangements, ranks_per_node,
+            base, damaged[0], failed, legal_tps, num_layers, ranks_per_node,
             only_kind=only_kind,
         )
     if len(damaged) < 2 or only_kind not in (None, "joint_repair"):
         return
     damaged_ids = sorted(base[idx][0] for idx in damaged)
     # Joint repair: repair the damaged replicas one by one (replica_id order),
-    # keeping the first few variants of each under a bounded beam. Replicas
-    # are looked up by id because a rearrange may delete an earlier replica.
+    # retaining each distinct placement. Replicas are looked up by id because a rearrange may delete an earlier replica.
     beam = [canonical_spec(base)]
     for rid in damaged_ids:
         grown = []
         for spec in beam:
             rep_idx = next(idx for idx, replica in enumerate(spec) if replica[0] == rid)
             variants = _surgical_for_replica(
-                spec, rep_idx, failed, legal_tps, num_layers, max_rearrangements, ranks_per_node
+                spec, rep_idx, failed, legal_tps, num_layers, ranks_per_node
             )
             grown.extend(
                 variant
-                for _kind, variant in itertools.islice(variants, _JOINT_VARIANTS_PER_REPLICA)
+                for _kind, variant in variants
             )
-        beam = list(dict.fromkeys(grown))[:_JOINT_BEAM]
+        beam = list(dict.fromkeys(grown))
     for spec in beam:
         if not _has_failed_rank(spec, failed):
             yield ("joint_repair", spec)
@@ -353,52 +341,35 @@ def proportional_shrink_idle(source, failed, legal_tps, ranks_per_node):
         yield canonical_spec(changed)
 
 
-def cost_repartitions(source, failed, legal_tps, ranks_per_node, stage_cost, stop, keep=8, layer_caps=None):
-    """Rank bounded layer/width orderings by their service-time bottleneck."""
-    damaged_ids = {r.replica_id for r in source.replicas if not failed.isdisjoint(r.ranks)}
-    shrunk = next(shrink_idle(source, failed, legal_tps, ranks_per_node), None)
-    templates = [shrunk] if shrunk else []
-    for kind, spec in surgical_candidates(source, failed, legal_tps=legal_tps, ranks_per_node=ranks_per_node):
-        if stop():
-            break
-        if kind in ("joint_repair", "replica_rearrange") and spec not in templates:
-            templates.append(spec)
-        if len(templates) >= 8:
-            break
-
-    # Rotate each width into the endpoint roles, in both pipeline directions.
-    # Distinct widths, not permutations of interchangeable ranks, affect Q.
-    ranked = {}
-    for spec in templates:
+def cost_repartitions(source, failed, legal_tps, ranks_per_node, stage_cost, stop, layer_caps=None):
+    """Emit both directions and all rotations. Only the search can bound J."""
+    damaged = {r.replica_id for r in source.replicas if not failed.isdisjoint(r.ranks)}
+    seeds = (spec for kind, spec in surgical_candidates(
+        source, failed, legal_tps=legal_tps, ranks_per_node=ranks_per_node
+    ) if kind in ("joint_repair", "replica_rearrange"))
+    shrunk = shrink_idle(source, failed, legal_tps, ranks_per_node)
+    # Cache layer cuts, never discard placements with equal TP widths.
+    # Their node boundaries and migration sources need not be equivalent.
+    splits = {}
+    for spec in itertools.chain(shrunk, seeds):
         for index, (rid, mb, stages) in enumerate(spec):
-            if stop():
-                break
-            if rid not in damaged_ids:
+            if rid not in damaged:
                 continue
             groups = tuple(st[3] for st in stages)
-            seen = set()
             for direction in (groups, groups[::-1]):
                 for offset in range(len(direction)):
                     if stop():
-                        break
+                        return
                     ordered = direction[offset:] + direction[:offset]
                     widths = tuple(map(len, ordered))
                     caps = layer_caps(ordered) if layer_caps else None
-                    if (widths, caps) in seen:
-                        continue
-                    seen.add((widths, caps))
-                    split = _cost_split(ordered, source.num_layers, stage_cost, caps)
-                    if split is None:
-                        continue
-                    bottleneck, layers = split
-                    changed = (rid, mb, tuple(_stages_for_groups(ordered, layers)))
-                    candidate = spec[:index] + (changed,) + spec[index + 1:]
-                    if candidate in ranked or len(ranked) < keep:
-                        ranked[candidate] = bottleneck
-                    else:
-                        worst = max(ranked, key=ranked.get)
-                        if bottleneck < ranked[worst]:
-                            del ranked[worst]
-                            ranked[candidate] = bottleneck
-    for spec in sorted(ranked, key=ranked.get):
-        yield spec
+                    # Full-occupancy caps can guide a second cut but are
+                    # not conclusive before the actual microbatch split.
+                    for limits in ((None, caps) if caps is not None else (None,)):
+                        key = (widths, limits)
+                        if key not in splits:
+                            splits[key] = _cost_split(ordered, source.num_layers, stage_cost, limits)
+                        if splits[key] is not None:
+                            _, layers = splits[key]
+                            changed = (rid, mb, tuple(_stages_for_groups(ordered, layers)))
+                            yield spec[:index] + (changed,) + spec[index + 1:]

@@ -1,8 +1,7 @@
 """Budgeted recovery search over legal local surgeries.
 
-The online path seeds an incumbent from surgical candidates, ranks bounded
-repartitions by calibrated stage bottlenecks and applies a streaming throughput
-upper bound. An explicitly supplied universe supports exhaustive CPU replay.
+Search orders distinct template placements by an admissible objective bound.
+An explicitly supplied universe supports exhaustive CPU replay.
 The cap-check allocator determines microbatches for every evaluated structure.
 """
 
@@ -20,7 +19,6 @@ from megatron.core.nonuniform_parallel_migration import (
     _alive_old_owners,
     _plan_segments,
 )
-from megatron.core.recovery_decision.bounds import CreditBounds
 from megatron.core.recovery_decision.capcheck import ReplicaTimeModel, allocate_microbatches
 from megatron.core.recovery_decision.layout_gen import layout_from_spec
 from megatron.core.recovery_decision.objective import ExponentialHazard
@@ -85,6 +83,18 @@ class SearchOutcome:
     remaining_classes: tuple = ()
     counts_by_class: dict = field(default_factory=dict)
     candidates: list = field(default_factory=list)
+    generated: int = 0
+    remaining_upper_j: float = 0.0
+    stop_reason: str = ""
+
+    def certificate(self, horizon):
+        """Normalize J and U by the same H(0) to express both in samples/s."""
+        value = self.best.j if self.best else None
+        gap = None if not value else max(0., (self.remaining_upper_j - value) / value)
+        return dict(generated=self.generated, stop_reason=self.stop_reason, proof_scope="template_pool",
+                    Q_star=value / horizon if value is not None else None,
+                    U=self.remaining_upper_j / horizon, remaining_upper_j=self.remaining_upper_j,
+                    optimality_gap=gap, proven_optimal=bool(value and not self.truncated and gap == 0))
 
 
 class RecoverySearch:
@@ -116,7 +126,6 @@ class RecoverySearch:
         self.legal_tps = tuple(legal_tps)
         self.gbs = checker.global_batch_size
         self.mbs = checker.micro_batch_size
-        self.bounds = CreditBounds(gbs=self.gbs)
         # Migration-plan inputs shared by every candidate: the surviving old
         # owners (indexed once), and the decoder semantics grouped per layer
         # by (layer-free path, spec) for layer folding.
@@ -467,120 +476,128 @@ class RecoverySearch:
         return sum(model.for_stage(layers, width, first=first, last=last)
                    for model in (self.qmodel.tau_fwd, self.qmodel.tau_bwd))
 
-    def _objective_upper(self, spec, *, oracle):
+    def _objective_upper(self, spec, *, oracle=False):
+        """Upper bound J for any integer allocation with these stage services.
+
+        For every stage s, a replica's duration T covers the initial upstream
+        forwards, all b local forward/backward pairs, and the final upstream
+        backwards. Hence T >= prefix_s + b * period_s. Sum the implied caps
+        on b over replicas at their slowest stages, relaxing integrality.
+        Use the actual scorer's services even when no FLOP floor is certified.
+        """
+        rate = 0.0
+        fill = 0.0
+        longest = 0.0
+        for _rid, _mb, stages in spec:
+            elapsed = period = prefix = 0.0
+            for i, (lo, hi, tp, _) in enumerate(stages):
+                duration = self._stage_cost(hi - lo, tp, i == 0, i == len(stages) - 1) * 1e-6
+                if duration >= period:
+                    period, prefix = duration, elapsed
+                elapsed += duration
+            rate += 1.0 / period
+            fill += prefix / period
+            longest = max(longest, elapsed)
+        # Every replica gets at least one microbatch. Nonnegative transport
+        # and exposed cross-layout waits can only increase this lower bound.
+        lower = max(longest, (self.gbs // self.mbs + fill) / rate)
+        # Round conservatively across the finite number of additions in a step.
+        lower *= 1 - 1e-12 * (self.gbs // self.mbs + self.source.num_layers)
+        lower += self.qmodel.rho_sync * self.qmodel.c_sync_s + self.qmodel.t_residual_s
+        recovery_lb = 0.0
         if oracle:
+            # Explicit CPU universes can afford routing before simulation.
+            # With zero overlap the one-step credit cancels exactly one
+            # normal step. Only a transfer lower bound is needed here.
             bound = self._lb_components(spec)
             if bound is None:
                 return 0.0
-            q_ub = bound["q_ub"]
-            wall_lb = max(bound["t_rec_lb"], bound["t_tr_lb"])
-            # Lower throughput can saturate the one-step credit. Both
-            # branches are necessary even when q_ub is admissible.
-            saturation_q = min(q_ub, self.gbs / wall_lb) if wall_lb > 0 else q_ub
-            r_lb = self.bounds.region_m_low(
-                t_rec_lb=bound["t_rec_lb"], t_tr_lb=bound["t_tr_lb"], a=q_ub
-            )
-            return max(saturation_q * self.hazard.h(0), q_ub * self.hazard.h(r_lb))
-        # Each stage must process every assigned microbatch in both
-        # directions. Summed ideal bottleneck rates ignore fill and R.
-        rates = []
-        for _rid, _mb, stages in spec:
-            bottleneck = max(
-                self._stage_cost(hi - lo, tp, i == 0, i == len(stages) - 1)
-                for i, (lo, hi, tp, _) in enumerate(stages)
-            )
-            rates.append(self.mbs * 1e6 / bottleneck)
-        return sum(rates) * self.hazard.h(0)
+            recovery_lb = max(0.0, bound["t_tr_lb"] + self.rmodel.z_i_s - 1e-10)
+        return self.gbs / lower * self.hazard.h(recovery_lb) if lower > 0 else float("inf")
 
-    def search(self, config: SearchConfig | None = None, *, universe=None, started_at=None) -> SearchOutcome:
-        """Evaluate a bounded online stream, or replay an explicit oracle universe."""
-        config = config or SearchConfig()
-        start = time.perf_counter() if started_at is None else started_at
-        deadline = start + config.budget_ms / 1000
-        outcome = SearchOutcome(None, 0, 0, 0, None, 0.0)
-        if not self.checker.context_report().ok:
-            outcome.elapsed_ms = (time.perf_counter() - start) * 1000
-            return outcome
-        def stop():
-            return outcome.best is not None and time.perf_counter() >= deadline
-
+    def _templates(self):
         node_size = self.checker.ranks_per_node
-        # A/B/C and replica removal seed the incumbent before cost-guided variants.
-        # Search the finite template pool online. Exhaustive enumeration is an
-        # explicit offline oracle only.
-        def surgical(kind):
-            return (spec for _name, spec in surgical_candidates(
-                self.source, self.failed_ranks, legal_tps=self.legal_tps, ranks_per_node=node_size, only_kind=kind,
-            ))
+        failed = self.failed_ranks
+        yield from surgical_candidates(self.source, failed, legal_tps=self.legal_tps, ranks_per_node=node_size)
+        for spec in drop_damaged(self.source, failed):
+            yield "drop_replica", spec
+        for spec in shrink_idle(self.source, failed, self.legal_tps, node_size):
+            yield "shrink_idle", spec
+        for spec in proportional_shrink_idle(self.source, failed, self.legal_tps, node_size):
+            yield "proportional_shrink_idle", spec
 
         cap_fn = getattr(self.checker.stage_memory_bytes, "layer_caps", None)
 
         def layer_caps(groups):
             return cap_fn(groups, self.checker.hbm_bytes_per_gpu) if cap_fn else None
 
-        classes = [
-            (kind, surgical(kind), cap)
-            for kind, cap in (("tp_shrink", 4), ("boundary_recut", 4), ("replica_rearrange", 4), ("joint_repair", 8))
-        ]
-        classes.extend([
-            ("drop_replica", drop_damaged(self.source, self.failed_ranks), 1),
-            ("shrink_idle", shrink_idle(self.source, self.failed_ranks, self.legal_tps, node_size), 1),
-            ("proportional_shrink_idle", proportional_shrink_idle(
-                self.source, self.failed_ranks, self.legal_tps, node_size), 1),
-            ("cost_repartition", cost_repartitions(self.source, self.failed_ranks, self.legal_tps,
-                                                   node_size, self._stage_cost, stop, layer_caps=layer_caps), 8),
-        ])
-        if universe is not None:
-            classes.append(("universe", iter(universe), None))
+        for spec in cost_repartitions(self.source, failed, self.legal_tps, node_size,
+                                      self._stage_cost, lambda: False, layer_caps=layer_caps):
+            yield "cost_repartition", spec
 
-        seen = set()
-        for index, (kind, stream, limit) in enumerate(classes):
-            outcome.counts_by_class[kind] = 0
-            stream = itertools.islice(stream, limit)
-            while True:
-                count_limited = config.max_evaluations is not None and outcome.evaluated >= config.max_evaluations
-                if stop() or (outcome.best is not None and count_limited):
-                    outcome.truncated = True
-                    break
-                spec = next(stream, None)
-                if spec is None:
-                    break
-                if stop():
-                    outcome.truncated = True
-                    break
-                spec = canonical_spec(spec)
-                if spec in seen:
-                    continue
-                seen.add(spec)
-                if outcome.best and self._objective_upper(spec, oracle=kind == "universe") < outcome.best.j:
-                    outcome.skipped_by_pruning += 1
-                    if kind == "universe":
-                        outcome.rungs_pruned += 1
-                    continue
-                evaluated = self.evaluate(spec)
-                outcome.evaluated += 1
-                outcome.counts_by_class[kind] += 1
-                if evaluated is None:
-                    continue
-                layout = evaluated.layout
-                peak = max((self.checker.estimate_bytes(stage, replica)
-                            for replica in layout.replicas for stage in replica.stages),
-                           default=None) if self.checker.stage_memory_bytes is not None else None
-                outcome.candidates.append({
-                    "kind": kind, "Q": evaluated.q, "R": evaluated.r, "J": evaluated.j,
-                    "MTTI": self.hazard.h(0), "calibration": config.calibration,
-                    "layout": layout.to_dict(), "microbatches": evaluated.microbatches,
-                    "recovery_microbatches": evaluated.recovery_microbatches,
-                    "Q_components": evaluated.q_components, "R_components": evaluated.r_components,
-                    "predicted_step_s": self.gbs / evaluated.q, "predicted_peak_bytes": peak,
-                })
-                if outcome.best is None:
-                    outcome.warm_start_incumbent_j = evaluated.j
-                if outcome.best is None or evaluated.j > outcome.best.j:
-                    outcome.best = evaluated
-            if outcome.truncated or stop():
-                outcome.truncated = True
-                outcome.remaining_classes = tuple(name for name, _, _ in classes[index:])
+    def search(self, config: SearchConfig | None = None, *, universe=None, started_at=None) -> SearchOutcome:
+        """Best-first over the finite template family and any supplied oracle specs."""
+        config = config or SearchConfig()
+        start = time.perf_counter() if started_at is None else started_at
+        deadline = start + config.budget_ms / 1000
+        outcome = SearchOutcome(None, 0, 0, 0, None, 0.0)
+        if not self.checker.context_report().ok:
+            outcome.stop_reason = "coverage_gap"
+            outcome.elapsed_ms = (time.perf_counter() - start) * 1000
+            return outcome
+
+        stream = self._templates()
+        if universe is not None:
+            stream = itertools.chain(stream, (("universe", spec) for spec in universe))
+        # Complete the frontier before allowing a certificate. Canonical
+        # dedup retains physical rank placement, not just TP widths.
+        pool = {}
+        for kind, spec in stream:
+            outcome.counts_by_class.setdefault(kind, 0)
+            pool.setdefault(canonical_spec(spec), kind)
+        frontier = sorted(
+            ((self._objective_upper(spec, oracle=kind == "universe"), kind, spec)
+             for spec, kind in pool.items()), key=lambda item: -item[0],
+        )
+        outcome.generated = len(frontier)
+        for index, (upper, kind, spec) in enumerate(frontier):
+            outcome.remaining_upper_j = upper
+            if config.max_evaluations is not None and outcome.evaluated >= config.max_evaluations:
+                outcome.stop_reason = "evaluation_limit"
+            elif outcome.best is not None and time.perf_counter() >= deadline:
+                outcome.stop_reason = "deadline"
+            elif outcome.best is not None and outcome.best.j >= upper:
+                outcome.stop_reason = "bound"
+                outcome.skipped_by_pruning = len(frontier) - index
+                outcome.rungs_pruned = sum(k == "universe" for _, k, _ in frontier[index:])
                 break
+            if outcome.stop_reason in ("evaluation_limit", "deadline"):
+                outcome.truncated = True
+                outcome.remaining_classes = tuple(dict.fromkeys(k for _, k, _ in frontier[index:]))
+                break
+            evaluated = self.evaluate(spec)
+            outcome.evaluated += 1
+            outcome.counts_by_class[kind] += 1
+            if evaluated is None:
+                continue
+            layout = evaluated.layout
+            peak = max((self.checker.estimate_bytes(stage, replica)
+                        for replica in layout.replicas for stage in replica.stages),
+                       default=None) if self.checker.stage_memory_bytes is not None else None
+            outcome.candidates.append({
+                "kind": kind, "Q": evaluated.q, "R": evaluated.r, "J": evaluated.j,
+                "upper_j": upper, "MTTI": self.hazard.h(0), "calibration": config.calibration,
+                "layout": layout.to_dict(), "microbatches": evaluated.microbatches,
+                "recovery_microbatches": evaluated.recovery_microbatches,
+                "Q_components": evaluated.q_components, "R_components": evaluated.r_components,
+                "predicted_step_s": self.gbs / evaluated.q, "predicted_peak_bytes": peak,
+            })
+            if outcome.best is None:
+                outcome.warm_start_incumbent_j = evaluated.j
+            if outcome.best is None or evaluated.j > outcome.best.j:
+                outcome.best = evaluated
+        else:
+            outcome.remaining_upper_j = 0.0
+            outcome.stop_reason = "exhausted"
         outcome.elapsed_ms = (time.perf_counter() - start) * 1000
         return outcome

@@ -1,0 +1,258 @@
+"""Paired DP2 probe for the 14B cross-layout gradient synchronization model."""
+
+import math
+import os
+import runpy
+import statistics
+import sys
+import time
+from pathlib import Path
+
+from experiments.e2e_eval.config import (MODELS, ROOT, digest, read_json,
+                                         train_argv, write_json)
+
+CONTROL = ((8, 20), (8, 20))
+SHAPES = {
+    "control": CONTROL,
+    "narrow": ((8, 20), (4, 9), (1, 3), (1, 3), (2, 5)),
+    "holdout": ((4, 9), (2, 5), (1, 3), (1, 3), (8, 20)),
+}
+RUNS = [(name, repeat) for repeat in (1, 2) for name in (SHAPES if repeat == 1 else reversed(SHAPES))]
+ITERS = 10
+
+
+def layout(name: str) -> dict:
+    """Keep the first replica and sample allocation unchanged in all runs."""
+    replicas = []
+    for rid, shape in enumerate((CONTROL, SHAPES[name])):
+        rank, lo = 16 * rid, 0
+        stages = []
+        for width, layers in shape:
+            stages.append(dict(layers=[lo, lo + layers], ranks=list(range(rank, rank + width)), tp_size=width))
+            rank += width
+            lo += layers
+        replicas.append(dict(replica_id=rid, num_microbatches=16, stages=stages))
+    return dict(version=2, replicas=replicas)
+
+
+def collect(suite) -> None:
+    """Use the same allocation, index preflight, agent and cleanup as E1."""
+    from scripts.chain_stages import CPU_ENV
+
+    out = suite.root / "sync14"
+    program = "scripts/sync14_probe.py"
+    suite.step(1, out / "check.log", program, "check", suite.library, env=CPU_ENV)
+    spec = dict(model=dict(MODELS["14b"], tp=1, pp=1), gbs=32, recompute=True, method="soft",
+                mode="formal", seed=1234, faults=[], train_iters=ITERS, overlap_grad_reduce=False,
+                recovery_calibration_mode="require", recovery_calibration_root=suite.library,
+                recovery_mtti_seconds=600, index_cache_policy=suite.index_cache_policy)
+    for name, repeat in RUNS:
+        run = out / "raw" / name / f"r{repeat}"
+        write_json(run / "layout.json", layout(name))
+        argv = train_argv(spec, run, run)
+        suite.step(4, run / "train.log", "torchrun", program, "worker", run, *argv,
+                   env={"SOFT_INDEX_CACHE_POLICY": suite.index_cache_policy})
+        if not suite.dry:
+            summarize(run, name)
+    suite.step(1, out / "fit.log", program, "fit", out, suite.library, env=CPU_ENV)
+    if not suite.dry:
+        report = read_json(out / "report.json")
+        if report["status"] != "ok" or not any((out / "library").glob("calibration_*.json")):
+            raise ValueError("sync14 missing calibration")
+
+
+def worker(run: Path, argv: list[str]) -> None:
+    """Patch only this diagnostic process. Time the device-side finalization frontier."""
+    script = str(ROOT / "pretrain_gpt_nu.py")
+    sys.argv = [script, *argv]
+    module = runpy.run_path(script, run_name="sync14_bootstrap")
+
+    import torch
+    from megatron.training import get_args
+
+    from experiments.e2e_eval.dataset_helpers import check
+    from hcu_megatron.training import training_nu
+
+    check()
+    runtime = module["NonuniformParallelRuntime"]
+    original_finalize = runtime.finalize_model_grads
+    original_finish = runtime._finish_ready_sync_plans
+    original_step = training_nu.train_step
+    original_log = training_nu.training_log
+    rows, marks = [], {}
+    rank = int(os.environ["RANK"])
+
+    def step(*args, **kwargs):
+        cfg = get_args()
+        if (cfg.curr_iteration != len(rows) or cfg.global_batch_size != 32 or cfg.micro_batch_size != 1
+                or cfg.overlap_grad_reduce or cfg.timing_log_level or cfg.recompute_granularity != "full"
+                or cfg.sequence_parallel or torch.distributed.get_world_size() != 32):
+            raise ValueError("unexpected sync14 training context")
+        marks.clear()
+        for key in ("start", "ready", "done"):
+            marks[key] = torch.cuda.Event(enable_timing=True)
+        torch.cuda.synchronize()
+        torch.distributed.barrier()
+        torch.cuda.synchronize()
+        marks["wall"] = time.perf_counter()
+        marks["start"].record()
+        result = original_step(*args, **kwargs)
+        if result[1] or "finished" not in marks:
+            raise ValueError("sync14 requires a committed step and a gradient exchange")
+        return result
+
+    def finalize(self, *args, **kwargs):
+        if self._dispatched_sync_plan_count or "entered" in marks:
+            raise ValueError("sync14 expects all gradient exchange during one finalization")
+        if not rows and digest(self.topology.layout.to_dict()) != runtime_layout:
+            raise ValueError("unexpected sync14 rank layout")
+        marks["entered"] = True
+        marks["ready"].record()
+        return original_finalize(self, *args, **kwargs)
+
+    def finish(self):
+        original_finish(self)
+        # complete_grad_sync_epoch calls this method again after gradient scaling.
+        if "entered" in marks and "finished" not in marks:
+            if not self._dispatched_sync_plan_count:
+                raise ValueError("no gradient plans dispatched")
+            marks["done"].record()
+            marks["finished"] = True
+
+    def log(*args, **kwargs):
+        result = original_log(*args, **kwargs)
+        torch.cuda.synchronize()
+        rows.append(dict(step=len(rows) + 1, step_s=time.perf_counter() - marks["wall"],
+                         ready_s=marks["start"].elapsed_time(marks["ready"]) / 1000,
+                         done_s=marks["start"].elapsed_time(marks["done"]) / 1000,
+                         samples=get_args().consumed_train_samples))
+        if len(rows) == ITERS:
+            base = get_args().recovery_calibration_data
+            write_json(run / f"rank-{rank}.json", dict(rank=rank, base_digest=digest(base),
+                       layout=runtime_layout, steps=rows), fsync=True)
+        return result
+
+    runtime_layout = digest(read_json(run / "layout.json"))
+    runtime.finalize_model_grads = finalize
+    runtime._finish_ready_sync_plans = finish
+    training_nu.train_step, training_nu.training_log = step, log
+    runpy.run_path(script, run_name="__main__")
+
+
+def summarize(run: Path, name: str) -> dict:
+    """Take the last synchronized device finish minus the last device ready, per step."""
+    expected = layout(name)
+    if read_json(run / "layout.json") != expected:
+        raise ValueError(f"{run}: changed layout")
+    ranks = [read_json(run / f"rank-{r}.json") for r in range(32)]
+    base = ranks[0]["base_digest"]
+    for r, rank in enumerate(ranks):
+        if (rank["rank"] != r or rank["layout"] != digest(expected) or rank["base_digest"] != base
+                or len(rank["steps"]) != ITERS):
+            raise ValueError(f"{run}: incomplete or mismatched rank {r}")
+    samples = []
+    for i, events in enumerate(zip(*(rank["steps"] for rank in ranks)), 1):
+        for event in events:
+            if (event["step"] != i or event["samples"] != i * 32
+                    or not 0 < event["ready_s"] < event["done_s"] <= event["step_s"] + .001
+                    or not math.isfinite(event["step_s"])):
+                raise ValueError(f"{run}: invalid step {i}")
+        start = max(e["ready_s"] for e in events)
+        end = max(e["done_s"] for e in events)
+        samples.append(dict(step=i, step_s=max(e["step_s"] for e in events), exposed_s=end - start,
+                            slowest_local_s=max(e["done_s"] - e["ready_s"] for e in events),
+                            last_ready_rank=max(range(32), key=lambda r: events[r]["ready_s"]),
+                            last_done_rank=max(range(32), key=lambda r: events[r]["done_s"])))
+    return dict(base_digest=base, steps=samples,
+                **{k: statistics.median(s[k] for s in samples[3:]) for k in ("step_s", "exposed_s")})
+
+
+def base_data(library: Path) -> dict:
+    """Check the E1 source before consuming a GPU allocation or publishing a fit."""
+    from megatron.core.recovery_decision.calibration import hw_digest
+
+    from experiments.e2e_eval.chain_planner import load_library
+
+    data = load_library(library)
+    if (data["provenance"]["cross_layout_sync"] != "prior"
+            or data["hw_digest"] != hw_digest(seq_length=2048, micro_batch_size=1)):
+        raise ValueError("sync14 requires an unmodified 14B E1 library for this hardware")
+    return data
+
+
+def fit(out: Path, library: Path) -> None:
+    """Invert the planner's monotone critical path for the measured extra exposed seconds."""
+    from experiments.e2e_eval import chain_planner as cp
+
+    data = base_data(library)
+    identity = digest(data)
+    runs = {}
+    for name, repeat in RUNS:
+        result = summarize(out / "raw" / name / f"r{repeat}", name)
+        if result["base_digest"] != identity:
+            raise ValueError("sync14 base library differs between training and fitting")
+        runs.setdefault(name, []).append(result)
+    summary = {name: {k: statistics.median(r[k] for r in repeats) for k in ("step_s", "exposed_s")}
+               for name, repeats in runs.items()}
+    args = cp.model_args("14b", 600)
+    args.global_batch_size = 32
+    cold = cp.engine._cold_start_stack(args, survivors=32)
+    model = cp.engine._apply_calibration_overrides(cold, data)[0].qmodel
+    layouts = {name: cp.NonuniformParallelLayout.from_dict(layout(name)) for name in SHAPES}
+    for name, row in summary.items():
+        row.update(step_delta_s=row["step_s"] - summary["control"]["step_s"],
+                   exposed_delta_s=row["exposed_s"] - summary["control"]["exposed_s"],
+                   prior=model.step_components(layouts[name]))
+    target = summary["narrow"]["exposed_delta_s"]
+    report = dict(status="unfitted", base_digest=identity, summary=summary, runs=runs,
+                  window=[4, 5, 6, 7, 8, 9, 10], unit="seconds")
+    write_json(out / "report.json", report)
+
+    def predict(bandwidth):
+        model.grad_bytes_per_s = bandwidth
+        return model.step_components(layouts["narrow"])["cross_layout_sync_s"]
+
+    lo, hi = 1e6, 1e15
+    if not predict(hi) < target < predict(lo):
+        raise ValueError("unidentifiable cross-layout bandwidth, inspect report.json")
+    for _ in range(48):
+        mid = math.sqrt(lo * hi)
+        if predict(mid) > target:
+            lo = mid
+        else:
+            hi = mid
+    model.grad_bytes_per_s = hi
+    for name, row in summary.items():
+        components = model.step_components(layouts[name])
+        row.update(fitted=components, predicted_step_s=sum(components.values()),
+                   exposed_delta_error_s=components["cross_layout_sync_s"] - row["exposed_delta_s"])
+    for row in summary.values():
+        prediction = row["predicted_step_s"] - summary["control"]["predicted_step_s"]
+        row.update(predicted_step_delta_s=prediction, step_delta_error_s=prediction - row["step_delta_s"])
+    data["comm"]["gradient_bytes_per_s"] = hi
+    data["provenance"]["cross_layout_sync"] = "measured_14b_dp2"
+    data["sync_probe"] = dict(model="14b", nodes=4, dp=2, global_batch_size=32,
+                              fit="narrow", holdout="holdout", base_digest=identity,
+                              gradient_bytes_per_s=hi, control_exposed_s=summary["control"]["exposed_s"],
+                              fit_exposed_s=summary["narrow"]["exposed_s"],
+                              holdout_exposed_s=summary["holdout"]["exposed_s"])
+    dest = out / "library"
+    dest.mkdir(exist_ok=False)
+    file = dest / f"calibration_{data['model_fingerprint']}_{data['hw_digest']}.json"
+    write_json(file, data, fsync=True)
+    file.chmod(0o644)
+    if cp.load_library(dest) != data:
+        raise ValueError("published calibration readback failed")
+    report.update(status="ok", gradient_bytes_per_s=hi, library_digest=digest(data))
+    write_json(out / "report.json", report, fsync=True)
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "worker":
+        worker(Path(sys.argv[2]), sys.argv[3:])
+    elif sys.argv[1] == "check":
+        base_data(Path(sys.argv[2]))
+    elif sys.argv[1] == "fit":
+        fit(Path(sys.argv[2]), Path(sys.argv[3]))
+    else:
+        raise SystemExit("expected check, worker or fit")
