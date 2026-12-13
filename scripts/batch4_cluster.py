@@ -117,7 +117,7 @@ class Collection:
         self.index_cache_policy = "build" if getattr(args, "build_missing_index", False) else "require"
         self.root = new_output(args.output, self.dry)
         self.plan, self.failures = [], {}
-        self.overlap = getattr(args, "overlap", None)
+        self.overlap = getattr(args, "overlap", "off")
         self.library = (getattr(args, "calibration_root", None) or self.root / "calibration/library").resolve()
         self.baseline_s = None
         count = max(NODE_COUNTS[part] for part in args.only)
@@ -210,7 +210,10 @@ class Collection:
         if case == "no_fault":
             self.baseline_s = report["step_s"]
         write_json(directory / "comparison.json", report)
-        print("Comparison", directory / "comparison.json", report, flush=True)
+        print("Comparison", directory / "comparison.json", "step_s", report["step_s"], flush=True)
+        if "c5_comparison" in report:
+            for name, values in report["c5_comparison"]["metrics"].items():
+                print(name, values, flush=True)
 
     def groups(self, world, mode):
         base = self.root / "groups" / str(world)
@@ -334,7 +337,8 @@ def main():
                         help="ordered comma-separated stages, default groups,c5,s15,b7")
     parser.add_argument("--soft-only", action="store_true", help="skip the two native S15 checkpoint controls")
     parser.add_argument("--calibration-root", type=Path, help="existing successful calibration/library for standalone runs")
-    parser.add_argument("--overlap", choices=("on", "off", "ask"), help="explicit S15 choice for production and pins")
+    parser.add_argument("--overlap", choices=("off", "ask"), default="off",
+                        help="production and pins use off; S15 diagnostics still run both settings")
     parser.add_argument("--build-missing-index", action="store_true",
                         help="permit rank 0 to build a missing shared index after logging its path and key")
     mode = parser.add_mutually_exclusive_group()
@@ -349,9 +353,9 @@ def main():
         elif not args.calibration_root:
             parser.error("specify --calibration-root or run calibration first in --only")
         if args.overlap == "ask":
-            args.overlap = input("S15 selected overlap (on/off): ").strip()
-        if args.overlap not in ("on", "off"):
-            parser.error("set --overlap on or off according to S15")
+            args.overlap = input("Confirmed production overlap (off): ").strip()
+        if args.overlap != "off":
+            parser.error("production and holdouts require --overlap off")
     if args.output is None:
         suffix = "_preview" if args.dry_run else ""
         args.output = RUNS / f"soft_b4_{date.today():%Y%m%d}{suffix}"

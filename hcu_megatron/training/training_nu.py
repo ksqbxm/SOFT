@@ -2590,10 +2590,12 @@ def _activate_nonuniform_parallel_recovery_step_data_path(
 
 
 def _restore_nonuniform_parallel_data_path_after_recovery_step(
-    *, args, recovery_step_state: RecoveryStepState, recovery_train_dataset
+    *, args, recovery_step_state: RecoveryStepState, recovery_train_dataset, train_data_iterator
 ):
-    """Restore the permanent plan and iterator from the updated consumed offset."""
+    """Keep NORMAL's permanent iterator. Only a temporary role needs a new sampler."""
 
+    if recovery_step_state.role is RecoveryStepRole.NORMAL:
+        return train_data_iterator
     _set_nonuniform_parallel_microbatch_plan(args, recovery_step_state.normal_microbatch_plan)
     return _build_recovery_iterator_from_dataset(args=args, dataset=recovery_train_dataset)
 
@@ -3343,15 +3345,13 @@ def train(
 
         committed_state = recovery_step_state
         if recovery_step_state is not None:
-            if recovery_step_state.role in (
-                RecoveryStepRole.HEALTHY_CONTRIBUTOR,
-                RecoveryStepRole.ZERO_GRADIENT_PARTICIPANT,
-            ):
-                train_data_iterator = _restore_nonuniform_parallel_data_path_after_recovery_step(
-                    args=args,
-                    recovery_step_state=recovery_step_state,
-                    recovery_train_dataset=recovery_train_dataset,
-                )
+            train_data_iterator = _restore_nonuniform_parallel_data_path_after_recovery_step(
+                args=args,
+                recovery_step_state=recovery_step_state,
+                recovery_train_dataset=recovery_train_dataset,
+                train_data_iterator=train_data_iterator,
+            )
+            if recovery_step_state.role is not RecoveryStepRole.NORMAL:
                 num_microbatches = get_num_microbatches()
             recovery_step_state = None
             recovery_peak_memory_pending = True

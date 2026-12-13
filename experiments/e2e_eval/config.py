@@ -211,6 +211,12 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
         raise ValueError("unsupported world size or method")
     if m != model_preset(spec["model_name"], world, spec["mode"]):
         raise ValueError("model differs from the reference topology or dimensions")
+    # Preserve the frozen v4 examples and old measurements without inferring
+    # their overlap policy. Only specs with the explicit policy can launch.
+    if "overlap_grad_reduce" in spec and (
+            spec["mode"] == "smoke" or spec["overlap_grad_reduce"] is not False
+            or spec.get("comparison_overlap", "off") != "off"):
+        raise ValueError("formal evaluation requires gradient overlap off")
     comparison = "comparison_overlap" in spec
     if comparison or "pin_resihp" in spec or "recovery_calibration_root" in spec:
         if (spec.get("comparison_overlap") not in ("off", "on") or not atomic
@@ -367,8 +373,11 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                                 reference_mtti_s=reference_mtti_s, recovery_mtti_seconds=reference_mtti_s * (256 // world),
                                 recovery_calibration_mode=calibration_mode, diagnostic=diagnostic,
                                 index_cache_policy=index_cache_policy)
+                    if mode != "smoke":
+                        spec["overlap_grad_reduce"] = False
                     if comparison_library is not None:
-                        spec.update(comparison_overlap=comparison_overlap, recovery_calibration_root=str(comparison_library))
+                        spec.update(comparison_overlap="off" if comparison_overlap is None else comparison_overlap,
+                                    recovery_calibration_root=str(comparison_library))
                     if pin_resihp is not None:
                         spec["pin_resihp"] = pin_resihp
                     if s15_overlap is not None:
@@ -431,7 +440,7 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
             args += ["--timing-log-level", "2", "--timing-log-option", "all",
                      "--nonuniform-parallel-profile-timers",
                      "--nonuniform-parallel-profile-timers-output", str(output)]
-        if spec.get("comparison_overlap") == "off" or spec.get("env", {}).get("NU_DISABLE_GRAD_OVERLAP") == "1":
+        if spec.get("overlap_grad_reduce") is False or spec.get("env", {}).get("NU_DISABLE_GRAD_OVERLAP") == "1":
             args += ["--nonuniform-overlap-grad-reduce", "off"]
         if spec["faults"]:
             args += ["--nonuniform-parallel-prototype-elastic-config", str(config_dir / "faults.json")]
@@ -463,18 +472,24 @@ def validate_train_argv(spec: dict, args: list[str]) -> None:
         cache = [i for i, token in enumerate(args) if token.partition("=")[0] == "--data-cache-path"]
         if len(cache) != 1 or args[cache[0]:cache[0]+2] != ["--data-cache-path", INDEX_CACHE]:
             raise ValueError("evaluation requires the shared GPTDataset index cache")
-    if spec["method"] != "soft":
-        return
     options = [token.partition("=")[0] for token in args]
     overlap_option = "--nonuniform-overlap-grad-reduce"
-    disabled = spec.get("comparison_overlap") == "off" or spec.get("env", {}).get("NU_DISABLE_GRAD_OVERLAP") == "1"
+    formal = spec["mode"] != "smoke"
+    if formal and (spec.get("overlap_grad_reduce") is not False or spec.get("comparison_overlap", "off") != "off"
+                   or "--overlap-grad-reduce" in options):
+        raise ValueError("regenerate the formal spec and launch with gradient overlap off")
+    if spec["method"] != "soft":
+        if formal and overlap_option in options:
+            raise ValueError("nonuniform gradient overlap option is SOFT-only")
+        return
+    disabled = formal or spec.get("env", {}).get("NU_DISABLE_GRAD_OVERLAP") == "1"
     if options.count(overlap_option) != int(disabled):
         raise ValueError("gradient overlap option conflicts with spec")
     if disabled:
-        i = args.index(overlap_option)
-        if args[i+1:i+2] != ["off"] or "--overlap-grad-reduce" in options or (
-                "comparison_overlap" not in spec and (not spec.get("diagnostic") or spec.get("faults"))):
-            raise ValueError("invalid gradient overlap diagnostic")
+        i = options.index(overlap_option)
+        if args[i:i+2] != [overlap_option, "off"] or "--overlap-grad-reduce" in options or (
+                not formal and (not spec.get("diagnostic") or spec.get("faults"))):
+            raise ValueError("invalid gradient overlap option")
     if "--disable-jit-fuser" in options:
         raise ValueError("unsupported --disable-jit-fuser")
     if spec["mode"] != "smoke" and any(

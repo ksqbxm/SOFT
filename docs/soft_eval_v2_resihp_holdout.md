@@ -2,15 +2,15 @@
 
 ## 集群执行
 
-在 zz-login02 的 /public/home/qianyj1/harry/lxh/SOFT 获取 fix/soft-eval-v2，并按交付的完整提交号新建 detached 工作树。检查 HEAD 和 git status --porcelain 后从新树根运行。使用已有 8 节点分配。先执行校准，不等待 S15 结果。随后确认 S15 结果并在第二条命令的交互提示填 on 或 off。不要在仍占用节点的 C5 运行上叠加 step。
+在 zz-login02 的 /public/home/qianyj1/harry/lxh/SOFT 获取 fix/soft-eval-v2，并按交付的完整提交号新建 detached 工作树。检查 HEAD 和 git status --porcelain 后从新树根运行。使用已有 8 节点分配。若已在 230633b 完成精简校准且校验通过，可直接复用该库，只在新工作树执行第二条命令。若尚未采集，先运行第一条命令。第二条命令提示重叠选项时输入 `off`。不要在仍占用节点的 C5 运行上叠加 step。
 
 ```bash
 python3 -B scripts/batch4_cluster.py /public/home/qianyj1/harry/lxh/e2e_runs/soft_b5_e1_20261213 --only calibration --build-missing-index --checked-run
-python3 -B scripts/batch4_cluster.py /public/home/qianyj1/harry/lxh/e2e_runs/soft_b5_prod_20261213 --only baseline32,prod32,prod64,pin-resihp,pin-top1 --calibration-root /public/home/qianyj1/harry/lxh/e2e_runs/soft_b5_e1_20261213/calibration/library --overlap ask --build-missing-index --checked-run
+python3 -B scripts/batch4_cluster.py /public/home/qianyj1/harry/lxh/e2e_runs/soft_b5_prod_off_20261213 --only baseline32,prod32,prod64,pin-resihp,pin-top1 --calibration-root /public/home/qianyj1/harry/lxh/e2e_runs/soft_b5_e1_20261213/calibration/library --overlap ask --build-missing-index --checked-run
 ```
 
 - [控制器](../scripts/batch4_cluster.py)在共享目录检查可用空间至少 200 GB。实际输出目录及带 _preview 的预演目录都必须全新。提示时输入本人可用的原分配作业号。check_idle.py 在分配内实测节点，预演成功后才启动采集。所有 srun 子进程以 DEVNULL 作为 stdin，等效于 < /dev/null，只起 step。停止时在前台按 Ctrl+C，或从另一终端给本次打印的 controller PID 发 SIGTERM。不要执行 scancel 或按共享用户名批量杀进程。
-- 单跑时仅改 --only 的列表，保留同一库、相同重叠设置，另选全新输出目录。pinresihp 是 pin-resihp 的别名。已知 S15 结果时也可用一次 --only calibration,baseline32,prod32,prod64,pin-resihp,pin-top1，省略 --calibration-root。没带 baseline32 时退化倍数留空，不借用其他运行。未选重叠时拒绝启动生产或固定布局。不会借用 ckpt 的 A/B 结果。
+- 单跑时仅改 --only 的列表，保留同一库、相同重叠设置，另选全新输出目录。pinresihp 是 pin-resihp 的别名。尚未校准时也可用一次 --only calibration,baseline32,prod32,prod64,pin-resihp,pin-top1，省略 --calibration-root。没带 baseline32 时退化倍数留空，不借用其他运行。正式和固定布局默认 `--overlap off`，交互模式 `--overlap ask` 也只接受 `off`。训练实参和报告均检查关闭证据。依据见 [S15](soft_eval_v2_s15.md)。
 - 训练镜像先核验 helpers_cpp 和本工作树来源。共享索引位于 /public/home/qianyj1/harry/lxh/e2e_runs/data_cache。显式 --build-missing-index 允许先记录路径、键和策略再构建。每项单独输出同名 .tar.gz 与 .tar.gz.sha256，运行失败也保留日志。校准失败时不能用旧库继续。
 
 | 阶段 | 次数 | 预计耗时 | 关键产物（相对各自输出目录） |
@@ -33,8 +33,18 @@ python3 -B scripts/batch4_cluster.py /public/home/qianyj1/harry/lxh/e2e_runs/sof
 - 发生状态重建的卡检查 recovery_state_release。恢复提交后立即查看旧存储弱引用，逐卡记录 live_old_only_storage_bytes。只计仍存活且未由新状态使用的存储，另列清理前后 allocated 和 reserved。需要完整覆盖重建卡且所有类型均为 0 才可确认。状态清理和 empty_cache 在恢复步开始前，耗时计入 wall。旧 B7 数据的扣减只用于生成待验证的先验。
 - 先比较 prod32 与同库固定布局，再比较相同切分的 16/16 和最优分配，最后才与 ResiHP 复现版对照。固定布局快于自由搜索说明选择有改进空间。若同布局等分仍有差距，需继续检查运行时、跨布局同步和通信。不能凭 6.6 ms 的预测差认定最优。两种固定布局和 D 均不参与拟合。详见[重算表](soft_eval_v2_pinresihp.md)、[验收目标](soft_eval_v2_batch5.md)。
 
+## 生产报告中的 C5 对照
+
+prod32、prod64 各自的 `auto/comparison.json` 读取[原始补跑基准](../scripts/c5_retry_6c434ec.json)。`c5_comparison.metrics` 每项给出 `c5_s`、`prod_s`、`delta_s`，差值为生产减 C5。
+
+- `last_group_end_s` 从 rank 0 的 fault_start 到所有活动卡最晚的 training_groups_end，按 wall_ns 计算，另列最慢卡。该跨机差值只用于对照，不加入单卡分段和。
+- `recovery_step_s`、`step_end_to_commit_s`、`wall_s` 用 rank 0 单调时钟。步后段截至 commit，wall 截至稍后的 recovery_commit。
+- `steady_step_s` 对照 C5 原窗口第 10–14 步和生产第 5–7 步。`c5_aligned_window` 给出与生产相对故障步数一致的 C5 第 6–8 步，`c5_aligned_step_s` 及 `aligned_step_delta_s` 单列这组对照。
+- `c5_comparison.by_rank` 覆盖本次所有活动卡。逐卡看 `iterator_present`、`iterator_reused`、`restore_end_to_log_s`、`c5_restore_end_to_log_s` 和 `gap_delta_s`，并检查 `step_end_to_log_s`、`training_log_s` 和 `total_s`。旧运行闲置的卡缺少对照，差值留空。检查 `slowest_gap_rank` 以及原健康边界卡，防止广播等待或同步耗时转移到其他位置。
+- 新路径从恢复步起使用长期迭代器，restore 在 NORMAL 路径直接返回原对象。保留相同测量边界，两个时间段等恢复提交后才写入事件，不加 GPU 同步，不开 profile。缺卡、重复、时序无效或替换迭代器均不能通过验收。
+
 ## 36 GiB 的历史与提交前的等待
 
 git 历史可追至 eef6ac3，引入[固定环境](../experiments/e2e_eval/config.py)及[启动预分配](../hcu_megatron/training/initialize.py)。每份 2³⁰ 个 FP32 元素，36 时分配 9 份后删除引用、重置峰值，没有设置 allocator 硬上限。该提交从集群导入，之前为什么取 36 没有可核实的记录。fa70f21 才在[恢复引擎](../hcu_megatron/features_manager/nonuniform/nonuniform_recovery_engine.py)把这个值用作候选的额外上界。当前取硬件预算与 36 GiB 的较小值，乘 0.85，通常为 30.6 GiB。原 B7 固定诊断跳过候选选择，52.2 GiB 的实际高水位与这个软件上界并不矛盾。保留原数值，其他系统不改动。
 
-旧路径的[数据迭代器](../Megatron-LM/megatron/training/training.py)保存源 DataLoader，num_workers=2 时启用 persistent_workers。旧健康贡献者的临时迭代器在 restore 返回后被赋值替换，若最后一个引用消失，PyTorch 多进程迭代器析构会进入 _shutdown_workers 并 join。之后还会读 loss_scale.item()。rank 16、28 的 2.327、2.361 s 空档与此位置相容。现有补跑的 restore span 在返回时结束，training_log 内的调用跟踪无法单独证明赋值时发生了 join。需对照 C5 的两段空档与同步证据，不能把全部时间直接归因于 worker 超时。新路径从恢复步起复用永久分配的迭代器，不在恢复提交前替换。应复查 step_to_commit 和首个普通步，防止只移动等待位置。
+旧路径的[数据迭代器](../Megatron-LM/megatron/training/training.py)保存源 DataLoader，num_workers=2 时启用 persistent_workers。旧健康贡献者的临时迭代器在 restore 返回后被赋值替换，若最后一个引用消失，PyTorch 多进程迭代器析构会进入 _shutdown_workers 并 join。之后还会读 loss_scale.item()。B7 中 rank 16、28 的 2.327、2.361 s 空档与此位置相容。[C5 补跑](soft_eval_v2_batch5_timing.md)同两卡分别为 2.492、2.674 s。现有补跑的 restore span 在返回时结束，training_log 内的调用跟踪无法单独证明赋值时发生了 join。需对照 C5 的两段空档与同步证据，不能把全部时间直接归因于 worker 超时。新路径从恢复步起复用永久分配的迭代器，不在恢复提交前替换。应复查 step_to_commit 和首个普通步，防止只移动等待位置。

@@ -164,9 +164,10 @@ def test_four_scale_cli(tmp_path):
             assert spec["contract"]["mtbf_s"] == list(actual_intervals(world))
             normalized = dict(spec, output_dir="/weak-scaling-fingerprint/" + spec["run_id"])
             del normalized["config_id"]
-            # Verify the new cache policy explicitly, then compare every
+            # Check the two new settings separately, then compare every
             # pre-existing workload/config field to the original golden digest.
             assert normalized.pop("index_cache_policy") == "require"
+            assert normalized.pop("overlap_grad_reduce") is False
             fingerprints[spec["run_id"]] = [spec["workload_id"], digest(normalized)]
             if spec["model_name"] != "8b":
                 assert world == 256

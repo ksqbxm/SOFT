@@ -649,6 +649,7 @@ def test_cursor_never_rounds_backwards_and_normal_path_reuses_dataset(modules):
         {
             "_aligned_recovery_consumed",
             "_activate_nonuniform_parallel_recovery_step_data_path",
+            "_restore_nonuniform_parallel_data_path_after_recovery_step",
         },
     )
     args = NS(global_batch_size=8, consumed_train_samples=24)
@@ -669,6 +670,12 @@ def test_cursor_never_rounds_backwards_and_normal_path_reuses_dataset(modules):
         recovery_train_dataset=dataset,
     )
     assert result == "iterator"
+    after = helper._restore_nonuniform_parallel_data_path_after_recovery_step(
+        args=args, recovery_step_state=NS(role=states.RecoveryStepRole.NORMAL),
+        recovery_train_dataset=dataset, train_data_iterator=result,
+    )
+    assert after is result
+    helper._set_nonuniform_parallel_microbatch_plan.assert_called_once_with(args, plan)
     helper._build_recovery_iterator_from_dataset.assert_called_once_with(args=args, dataset=dataset)
     provider.assert_not_called()
 

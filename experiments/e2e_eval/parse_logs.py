@@ -924,6 +924,8 @@ def parse_run(run: Path) -> dict:
         if key in spec:
             result[key] = spec[key]
     result.update(source_run=str(run), parallel_identity=parallel_identity(spec))
+    if "overlap_grad_reduce" in spec:
+        result["overlap_grad_reduce"] = (result["evidence_identity"] or {}).get("overlap_grad_reduce")
     add_step_metrics(result, commits)
     if spec["mode"] == ATOMIC:
         atomic_evidence(spec, run, result)

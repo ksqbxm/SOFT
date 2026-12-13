@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 from experiments.e2e_eval.config import read_json
+from scripts.batch4_measurements import commit_breakdown
 
 
 def _one(items, event, rank):
@@ -60,12 +61,63 @@ def phases(rec, native, trace):
     return {k: v / 1e9 for k, v in totals.items()}
 
 
+def c5_comparison(measured, trace):
+    """Keep C5's cross-host group envelope separate from the credited local wall."""
+    rec, = measured["recoveries"]
+    active = set(rec["active_ranks"])
+    i, rank = rec["iteration"], rec["timing_rank"]
+    rows = [r for r in trace if r["attempt"] == 0]
+    fault, = [r for r in rows if r["event"] == "fault_start" and r["rank"] == rank and r["iteration"] == i]
+    groups = [r for r in rows if r["event"] == "training_groups_end" and r["iteration"] == i]
+    parts = commit_breakdown(rows, i + 1)
+    paths = [r for r in rows if r["event"] == "recovery_diagnostic_span" and r["iteration"] == i + 1
+             and r["name"] == "restore_data_path"]
+    for name, observed in (("group", groups), ("data path", paths)):
+        if sorted(r["rank"] for r in observed) != sorted(active):
+            raise ValueError(f"incomplete or duplicate {name} evidence")
+    if set(parts) != active:
+        raise ValueError("incomplete per-rank recovery log spans")
+    last = max(groups, key=lambda r: r["wall_ns"])
+    stage = measured["stages"][-1]
+    if stage["window_iterations"] != [i + 3, i + 4, i + 5]:
+        raise ValueError("unexpected production steady window")
+    now = dict(last_group_end_s=(last["wall_ns"] - fault["wall_ns"]) / 1e9,
+               recovery_step_s=rec["recovery_step_s"], step_end_to_commit_s=parts[rank]["total_s"],
+               wall_s=rec["wall_s"], steady_step_s=stage["t_s"])
+    data = read_json(Path(__file__).with_name("c5_retry_6c434ec.json"))
+    old = data["worlds"][str(measured["world_size"])]
+    if rank != old["timing_rank"]:
+        raise ValueError("C5 comparison requires the same timing rank")
+    for r in paths:
+        if r.get("role") != "normal" or r.get("iterator_reused") is not True:
+            raise ValueError(f"recovery replaced the permanent iterator on rank {r['rank']}")
+        part = parts[r["rank"]]
+        baseline = old["restore_end_to_log_s"].get(str(r["rank"]))
+        gap = part["restore_end_to_log_s"]
+        part.update(iterator_present=r["iterator_present"], iterator_reused=r["iterator_reused"],
+                    step_end_to_log_s=part["before_restore_s"] + part["restore_s"] + gap,
+                    c5_restore_end_to_log_s=baseline,
+                    gap_delta_s=gap - baseline if baseline is not None else None)
+    metrics = {key: dict(c5_s=old[key], prod_s=value, delta_s=value - old[key])
+               for key, value in now.items()}
+    aligned = old["aligned_steady_step_s"]
+    return dict(reference_commit=data["commit"], reference_sha256=data["sha256"],
+                c5_window=data["archive_window"], prod_window=stage["window_iterations"],
+                c5_aligned_window=data["aligned_window"], c5_aligned_step_s=aligned,
+                aligned_step_delta_s=stage["t_s"] - aligned, metrics=metrics,
+                c5_last_group_rank=old["last_group_rank"], prod_last_group_rank=last["rank"],
+                slowest_gap_rank=max(parts, key=lambda k: parts[k]["restore_end_to_log_s"]),
+                by_rank=parts)
+
+
 def summarize(run: Path, baseline_s=None):
     spec = read_json(run / "spec.json")
     measured = read_json(run / "measurements/measurements.json")
     if (measured["status"] != "ok" or measured["config_id"] != spec["config_id"]
             or measured["kind"] != "resihp_comparison"):
         raise ValueError("incomplete or mismatched comparison")
+    if measured.get("overlap_grad_reduce") is not False or spec.get("comparison_overlap") != "off":
+        raise ValueError("missing proof that gradient overlap was disabled")
     stage = measured["stages"][-1]
     step = stage["t_s"]
     pin = spec.get("pin_resihp")
@@ -94,7 +146,10 @@ def summarize(run: Path, baseline_s=None):
             or abs(pred["MTTI"] - spec["recovery_mtti_seconds"]) > 1e-8):
         raise ValueError("prediction and verified recovery disagree")
     with (run / "measurements/events.jsonl").open(encoding="utf-8") as stream:
-        breakdown = phases(rec, native, map(json.loads, stream))
+        trace = [json.loads(line) for line in stream]
+    breakdown = phases(rec, native, trace)
+    if not pin:
+        result["c5_comparison"] = c5_comparison(measured, trace)
     rebuilt = {r["observer_rank"] for r in native if r["event"] == "damaged_state_ready"}
     released = [r for r in native if r["event"] == "recovery_state_release"]
     if (sorted(r["observer_rank"] for r in released) != sorted(rebuilt)

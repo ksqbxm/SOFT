@@ -1,4 +1,4 @@
-# SOFT v2 跨仓交接 · 第 1 批
+# SOFT v2 跨仓交接与公平性检查
 
 SOFT 正式实验从 `73e562e` 分出 `fix/soft-eval-v2`。Chameleon 和 ResiHP 的维护者各自在新目录生成配置。四个系统（含 checkpoint restart）采用相同初始 8b/PP4 层区间 `[0,10) [10,20) [20,30) [30,36)`，故障后稳态窗口均为 `[5,6,7]`。
 
@@ -23,17 +23,19 @@ SOFT 正式实验从 `73e562e` 分出 `fix/soft-eval-v2`。Chameleon 和 ResiHP 
 | training_nu.py | 消融已有恢复分支及证据；v2 初始化完成后的启动检查。后续恢复路径改动按批次整合。 |
 | 对应测试 | 同时运行 e2e、消融、planner、nonuniform 和 recovery_semantics，保留各自的状态覆盖、摘要、日志及投影断言。 |
 
-集群校准和 S15 诊断返回后，再填预测误差和正式验收表。校准夹具仅用于 CPU 测试。
-
 ## 梯度重叠的公平性检查
 
-[历史 S15 对账与待填 A/B 表](soft_eval_v2_s15.md)只用于诊断。阶段 A 四组固定 9/9/9/9，对照时保留每卡 timer 和开关实值，正式 10/10/10/6 的开关保持原值。ckpt 诊断关闭写盘，不能替代正式 ckpt_restart 的写盘与重启证据。
+**四方正式评测统一关闭跨副本梯度同步与反向计算的重叠。** [S15 原始对账](soft_eval_v2_s15.md)在 level 2、逐卡 timer、9/9/9/9 层的诊断环境中取第 6–10 步。SOFT 从 2.739772 s 降至 2.272197 s，ckpt 从 2.377320 s 降至 2.146982 s。两边都关闭时相差 125.215 ms。该差值含节点及 profile 差异。另两个系统只有实现核查，没有开关两组实测。
 
-| 系统 | 已查到的控制点 | 对齐要求 |
+| 系统 | 正式设置 | 检查点与证据 |
 |---|---|---|
-| SOFT | 非均匀 DDP，当前正式开，阶段 A 可开关 | 如果关闭更快，先验证 single_gpu 的恢复零梯度保护、数值和连续提交，再改正式设置。 |
-| ckpt | Megatron 的 `--overlap-grad-reduce`，原基线关 | 同时做开关两组和逐卡计时。 |
-| ResiHP 5e8d0e6 | `resihp/qwen.py` 181–231 只累积梯度，`resihp/pp.py` 441/467 在优化阶段同步 all-reduce | 无同名等价开关，当前路径相当于关。 |
-| Chameleon b20faca | `src/chameleon/runtime.py` 357–398、475–477、510 在流水线结束后异步提交并等待，另有同步栅栏 | 无同名等价开关，当前路径相当于关。异步调用本身不等于与反向重叠。 |
+| SOFT | 关 | [评测参数](../experiments/e2e_eval/config.py)传入 `--nonuniform-overlap-grad-reduce off`。核对实际 `overlap_grad_reduce=False`，无故障、单卡故障和两项固定布局使用同一设置。恢复步按长期分配执行，检查样本与一次有效提交。 |
+| ckpt | 关 | [Megatron 参数](../Megatron-LM/megatron/training/arguments.py)的 `--overlap-grad-reduce` 是启用项。正式命令不传该参数，实际值须为 False。仅 S15 诊断显式开关，诊断不写盘，正式 ckpt_restart 仍保留保存与重启。 |
+| ResiHP | 等效关 | 复现版 `8a7397d` 和复查版本 `52f868b` 的 `resihp/qwen.py`，反向 hook 仅累积 FP32 梯度，优化步骤再按逻辑分片做阻塞 all-reduce。`resihp/measurements.py` 明确记录 `gradient_sync.overlap_backward=False`。 |
+| Chameleon | 等效关 | 复查版本 `35e716e` 的 `src/chameleon/runtime.py` 和 `rerouting.py` 均在流水线结束后调用 `_complete_update`，其中 `_reduce_gradients` 按组异步发起并等待。通信之间可并发，未与反向计算重叠。 |
 
-基于相同模型、切分、样本、硬件、稳态窗口和提交口径复核每步耗时与绝对 samples/s，关诊断计时再验证。确认关闭更优后四方统一关闭并记录各自实现。若开启更优，缺少等价实现的系统先补实现和实测。若各方排序冲突，保留两组结果并暂停统一切换。未能实测的格子留空，禁止把“不适用”填成实测或只替单方选优。
+### 每次正式对照均需核验
+
+- 保留仓库提交号、工作树状态、实际 argv 和有效参数或等效调用路径。跨副本梯度归约、段边界 P2P 重叠、段内 TP 通信须分别核对。对照设置只涉及第一项。没有同名开关的系统按实际同步时机记录，不能填成做过 A/B。
+- 统一初始 8b 切分 10/10/10/6、GBS、样本、故障轨迹与稳态窗口。正式运行关计时器、关 profile，32 卡无故障取 3–5 步，单卡故障后取 5–7 步。以有效提交间隔和全局 samples/s 对账，另列活跃卡和闲置卡。确认故障到提交的 wall 与抵扣一次正常步后的 net。
+- 含诊断开关、未命中校准库、缺少正式提交证据的 SOFT 测量不进入正式比较。校准和 S15 保留各自的采集设置。ResiHP、Chameleon 只读复查，跨仓交付需保留正式运行来源，未测项留空。[本轮运行手册](soft_eval_v2_resihp_holdout.md)列出独立阶段与产物。

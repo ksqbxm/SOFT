@@ -57,6 +57,52 @@ def test_runtime_contract_and_diagnostic_gate(tmp_path, monkeypatch):
     assert "--nonuniform-parallel-profile-timers" in args and "build" in args
 
 
+@pytest.mark.parametrize("mode", ["formal", ATOMIC])
+def test_formal_grad_overlap_policy_and_history(tmp_path, mode):
+    manifest = read_json(generate(tmp_path, 64, 1, mode, models=("8b",),
+                                  cases=("no_fault", "single_gpu"), methods=("soft", "ckpt_restart")))
+    for filename in manifest["runs"]:
+        spec = read_json(filename)
+        assert spec["overlap_grad_reduce"] is False
+        args = train_argv(spec, Path(filename).parent, tmp_path)
+        assert "--overlap-grad-reduce" not in args
+        option = "--nonuniform-overlap-grad-reduce"
+        if spec["method"] == "soft":
+            index = args.index(option)
+            assert args[index:index+2] == [option, "off"]
+            for value in ([], [option, "on"], [option + "=on"], [option, "off", option, "off"]):
+                with pytest.raises(ValueError, match="overlap"):
+                    validate_train_argv(spec, args[:index] + value + args[index+2:])
+        else:
+            assert option not in args
+        for extra in ("--overlap-grad-reduce", "--overlap-grad-reduce=true", option + "=on"):
+            with pytest.raises(ValueError, match="overlap"):
+                validate_train_argv(spec, args + [extra])
+        with pytest.raises(ValueError, match="overlap"):
+            validate_spec(dict(spec, overlap_grad_reduce=True))
+        legacy = dict(spec)
+        del legacy["overlap_grad_reduce"]
+        legacy["config_id"] = digest({k: v for k, v in legacy.items() if k != "config_id"})
+        validate_spec(legacy, historical=True)
+        assert "overlap_grad_reduce" not in legacy and legacy["config_id"] != spec["config_id"]
+        assert contract(legacy) == spec["contract"]
+        with pytest.raises(ValueError, match="regenerate"):
+            train_argv(legacy, Path(filename).parent, tmp_path)
+
+
+def test_formal_comparison_defaults_to_off(tmp_path):
+    manifest = read_json(generate(tmp_path, 32, 1, ATOMIC, models=("8b",), cases=("single_gpu",),
+                                  comparison_library=tmp_path))
+    spec = read_json(manifest["runs"][0])
+    assert spec["comparison_overlap"] == "off"
+    with pytest.raises(ValueError, match="overlap"):
+        validate_spec(dict(spec, comparison_overlap="on"))
+    legacy = dict(spec, comparison_overlap="on")
+    del legacy["overlap_grad_reduce"]
+    validate_spec(legacy, historical=True)
+    assert legacy["comparison_overlap"] == "on"
+
+
 def test_historical_compile_switch(tmp_path):
     manifest = read_json(generate(tmp_path, 32, 1, ATOMIC, models=("8b",)))
     spec = read_json(manifest["runs"][1])

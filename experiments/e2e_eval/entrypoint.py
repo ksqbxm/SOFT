@@ -118,6 +118,22 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
     faults = {e["iteration"]: e for e in spec["faults"] if e["event_id"] >= attempt["next_event"]}
     first = True
     diagnostics = None
+    if "comparison_overlap" in spec and spec["faults"]:
+        restore = space["_restore_nonuniform_parallel_data_path_after_recovery_step"]
+
+        @functools.wraps(restore)
+        def observe_restore(**kwargs):
+            start = time.perf_counter_ns()
+            result = restore(**kwargs)
+            end = time.perf_counter_ns()
+            previous = kwargs["train_data_iterator"]
+            pending["data_path"] = dict(start_ns=start, end_ns=end,
+                                        role=kwargs["recovery_step_state"].role.value,
+                                        iterator_present=previous is not None,
+                                        iterator_reused=result is previous)
+            return result
+
+        space["_restore_nonuniform_parallel_data_path_after_recovery_step"] = observe_restore
     if "pin_resihp" in spec:
         from pin_resihp import check_pin_memory, install_pin
 
@@ -143,6 +159,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             first = False
             from megatron.training import get_args
             effective = get_args()
+            if "overlap_grad_reduce" in spec and effective.overlap_grad_reduce is not False:
+                raise ValueError("formal evaluation requires effective overlap_grad_reduce=False")
             if "comparison_overlap" in spec:
                 if (effective.overlap_grad_reduce != (spec["comparison_overlap"] == "on")
                         or effective.timing_log_level != 0
@@ -166,10 +184,11 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                           "main_params_dtype", "main_grads_dtype", "exp_avg_dtype", "exp_avg_sq_dtype")
                 if "comparison_overlap" in spec:
                     fields += ("overlap_grad_reduce", "timing_log_level", "nonuniform_parallel_profile_timers")
-                write_json(Path(spec["output_dir"]) / "evidence.json",
-                           dict(input_sha256=fingerprint_inputs(),
-                                runtime=recorder.runtime_identity,
-                                effective_model={k: str(getattr(effective, k, None)) for k in fields}))
+                evidence = dict(input_sha256=fingerprint_inputs(), runtime=recorder.runtime_identity,
+                                effective_model={k: str(getattr(effective, k, None)) for k in fields})
+                if "overlap_grad_reduce" in spec:
+                    evidence["overlap_grad_reduce"] = effective.overlap_grad_reduce
+                write_json(Path(spec["output_dir"]) / "evidence.json", evidence)
             pending["previous_commit"] = time.perf_counter()
             ready_metrics = {}
             if spec.get("mode") == ATOMIC and attempt["attempt"]:
@@ -230,7 +249,12 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
 
     @functools.wraps(log)
     def training_log(*args, **kwargs):
+        data_path = pending.pop("data_path", None)
+        if data_path is not None:
+            log_start = time.perf_counter_ns()
         result = diagnostics.span("training_log", diagnostics.training_log, log, *args, **kwargs) if diagnostics else log(*args, **kwargs)
+        if data_path is not None:
+            log_end = time.perf_counter_ns()
         bound = log_signature.bind(*args, **kwargs)
         iteration = int(bound.arguments["iteration"])
         state = pending["step"]
@@ -250,6 +274,12 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             if pending["fault"]:
                 recorder.emit("recovery_commit", iteration=iteration, valid=not state["skipped"])
                 pending["fault"] = False
+                if data_path is not None:
+                    # Publish the original C5 spans only after the credited commit.
+                    recorder.emit("recovery_diagnostic_span", iteration=iteration, name="restore_data_path",
+                                  pid=os.getpid(), **data_path)
+                    recorder.emit("recovery_diagnostic_span", iteration=iteration, name="training_log",
+                                  pid=os.getpid(), start_ns=log_start, end_ns=log_end)
             if diagnostics:
                 if diagnostics.rebuild_step == iteration:
                     diagnostics.memory_mark("recovery_commit")
