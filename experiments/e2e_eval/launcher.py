@@ -104,7 +104,7 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
     if spec["config_id"] != digest({k: v for k, v in spec.items() if k != "config_id"}):
         raise ValueError("spec fingerprint mismatch")
     validate_spec(spec)
-    if read_json(spec_path.with_name("layout.json")) != layout(spec["model"], spec["world_size"]):
+    if read_json(spec_path.with_name("layout.json")) != layout(spec["model"], spec["world_size"], ranges=spec["initial_layer_ranges"]):
         raise ValueError("layout does not match spec")
     if spec["faults"] and read_json(spec_path.with_name("faults.json")) != {
         "inject_faults": True, "faults": [{k: e[k] for k in ("iteration", "kill_ranks")} for e in spec["faults"]]
@@ -313,6 +313,27 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
     return finish(run, attempt_id - 1, history, process.returncode, exhausted=True)
 
 
+def run_owned_container(command, cid):
+    command[2:2] = ["--cidfile", str(cid)]
+    # A termination of this Slurm step must not leave its container training.
+    def terminate(_signal, _frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        code = subprocess.call(command)
+    finally:
+        if cid.exists() and cid.read_text().strip():
+            container = cid.read_text().strip()
+            # --rm normally already removed it. Only stop our own container ID.
+            exists = subprocess.run(["docker", "inspect", container], capture_output=True)
+            stopped = subprocess.run(["docker", "stop", "-t", "10", container], capture_output=True) if exists.returncode == 0 else None
+            write_json(cid.with_suffix(".cleanup.json"), {"container": container,
+                       "inspect_exit": exists.returncode, "stop_exit": stopped.returncode if stopped else None})
+        else:
+            write_json(cid.with_suffix(".cleanup.json"), {"container": None, "note": "no owned cidfile on exit"})
+    sys.exit(code)
+
+
 def main() -> None:
     """Internal node/container phases; the login entry is eval.py run."""
     parser = argparse.ArgumentParser()
@@ -326,24 +347,7 @@ def main() -> None:
         node_rank = attempt["nodes"].index(os.environ["SLURMD_NODENAME"])
         command = docker_argv(args.spec, args.attempt, node_rank)
         cid = Path(attempt["directory"]) / f"node-{node_rank}.cid"
-        command[2:2] = ["--cidfile", str(cid)]
-        # A termination of this Slurm step must not leave its container training.
-        def terminate(_signal, _frame):
-            raise KeyboardInterrupt
-        signal.signal(signal.SIGTERM, terminate)
-        try:
-            code = subprocess.call(command)
-        finally:
-            if cid.exists() and cid.read_text().strip():
-                container = cid.read_text().strip()
-                # --rm normally already removed it. Only stop our own container ID.
-                exists = subprocess.run(["docker", "inspect", container], capture_output=True)
-                stopped = subprocess.run(["docker", "stop", "-t", "10", container], capture_output=True) if exists.returncode == 0 else None
-                write_json(cid.with_suffix(".cleanup.json"), {"container": container,
-                           "inspect_exit": exists.returncode, "stop_exit": stopped.returncode if stopped else None})
-            else:
-                write_json(cid.with_suffix(".cleanup.json"), {"container": None, "note": "no owned cidfile on exit"})
-        sys.exit(code)
+        run_owned_container(command, cid)
     for path in (Path(TOKENIZER), Path(DATA + ".bin"), Path(DATA + ".idx")):
         if not path.exists():
             raise FileNotFoundError(path)

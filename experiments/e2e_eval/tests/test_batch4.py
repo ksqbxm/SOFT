@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,21 +25,28 @@ def test_collection_matrix_and_artifacts(monkeypatch, tmp_path):
     assert all(step["argv"][0] == "srun" and "LAUNCH_BACKEND=torchrun" in step["argv"]
                for step in plan["steps"] if "argv" in step)
     runs = [s["result"] for s in plan["steps"] if "spec" in s]
-    assert len(runs) == 5
+    assert len(runs) == 7
     for run in runs:
         argv = run["training_argv"]
         assert "NU_RECOVERY_DEFER_ABORT" not in run["environment"]
         assert argv[argv.index("--timing-log-option") + 1] == "all"
+        if run in runs[-2:]:
+            assert "--save" not in argv and "--nonuniform-parallel-layout" not in argv
+            assert ("--overlap-grad-reduce" in argv) == (run is runs[-1])
+            continue
         dest = argv[argv.index("--nonuniform-parallel-profile-timers-output") + 1]
         assert Path(dest) == Path(run["output_dir"]) / "measurements/nu_profile.jsonl"
-        assert ("--nonuniform-overlap-grad-reduce" in argv) == (run is runs[-1])
+        assert ("--nonuniform-overlap-grad-reduce" in argv) == (run is runs[4])
     assert runs[0]["environment"]["NU_B7_REPLAY_RANK13"] == "1"
-    assert runs[-1]["training_argv"][-2:] == ["--nonuniform-overlap-grad-reduce", "off"]
-    assert len({run["output_dir"] for run in runs}) == 5
-    assert [len(run["nodes"]) for run in runs] == [4, 4, 8, 4, 4]
+    assert runs[4]["training_argv"][-2:] == ["--nonuniform-overlap-grad-reduce", "off"]
+    assert len({run["output_dir"] for run in runs}) == 7
+    assert [len(run["nodes"]) for run in runs] == [4, 4, 8, 4, 4, 4, 4]
     assert {r for s in cluster.target(64)["replicas"] for t in s["stages"]
             for r in t["ranks"]} == set(range(64)) - {13}
-    profile = Path(runs[-1]["output_dir"]) / "measurements/nu_profile_rank7.jsonl"
+    for step in [s for s in plan["steps"] if "spec" in s][-4:]:
+        spec = json.loads(Path(step["spec"]).read_text())
+        assert spec["initial_layer_ranges"] == [[0, 9], [9, 18], [18, 27], [27, 36]]
+    profile = Path(runs[4]["output_dir"]) / "measurements/nu_profile_rank7.jsonl"
     profile.parent.mkdir(parents=True)
     profile.write_text("{}")
     cluster.archive(output)
@@ -77,7 +85,40 @@ def test_step_inherits_empty_stdin(monkeypatch, tmp_path):
     suite = cluster.Collection(type("Args", (), dict(dry_run=True, only="s15", output=tmp_path / "x")))
     suite.dry = False
     calls = []
-    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: calls.append((argv, kw)))
+    def launch(argv, **kw):
+        calls.append((argv, kw))
+        return SimpleNamespace(wait=lambda timeout: 0, poll=lambda: 0)
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
     suite.step(2, tmp_path / "log", "torchrun", "test.py")
     assert calls[0][0][0] == "srun"
     assert calls[0][1]["stdin"] == subprocess.DEVNULL
+    assert calls[0][1]["start_new_session"]
+
+
+def test_fresh_and_space(monkeypatch, tmp_path):
+    monkeypatch.setattr(cluster, "RUNS", tmp_path)
+    monkeypatch.setattr(cluster.shutil, "disk_usage", lambda _: SimpleNamespace(free=200_000_000_000))
+    root = tmp_path / "b4"
+    assert cluster.new_output(root, False) == root.resolve()
+    with pytest.raises(ValueError):
+        cluster.new_output(tmp_path.parent / "outside", False)
+    for suffix in (".tar.gz.sha256", ".tar.gz", ""):
+        item = root.with_name(root.name + suffix)
+        item.touch()
+        with pytest.raises(FileExistsError):
+            cluster.new_output(root, False)
+        item.unlink()
+    monkeypatch.setattr(cluster.shutil, "disk_usage", lambda _: SimpleNamespace(free=199_999_999_999))
+    with pytest.raises(ValueError, match="200 GB"):
+        cluster.new_output(root, False)
+
+
+def test_rank_timers(tmp_path):
+    log = tmp_path / "attempts/0/ranks/rank-1.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("times across ranks (ms):\n  backward-compute:\n     rank  0: 13.56\n")
+    with pytest.raises(ValueError, match="backward-compute"):
+        cluster.verify_rank_timers(tmp_path, 2)
+    log.write_text(log.read_text() + "     rank  1: 14.67\n")
+    cluster.verify_rank_timers(tmp_path, 2)

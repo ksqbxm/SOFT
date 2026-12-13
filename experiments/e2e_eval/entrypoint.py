@@ -170,6 +170,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                     raise ValueError("restart must restore optimizer, scheduler and RNG")
                 import torch
                 ready_metrics["peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
+            if "s15_overlap" in spec and bool(effective.overlap_grad_reduce) != (spec["s15_overlap"] == "on"):
+                raise ValueError("effective overlap_grad_reduce differs from S15 spec")
             recorder.emit("train_ready", iteration=iteration, consumed_samples=int(effective.consumed_train_samples),
                           **ready_metrics)
             if rank == 0:
@@ -202,10 +204,13 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         samples = []
         bound.arguments["forward_step_func"] = observe_forward(bound.arguments["forward_step_func"], samples)
         result = original(*bound.args, **bound.kwargs)
-        if diagnostics:
+        if diagnostics or "s15_overlap" in spec:
             import torch
 
-            diagnostics.span("device_tail_before_step_end", torch.cuda.synchronize)
+            if diagnostics:
+                diagnostics.span("device_tail_before_step_end", torch.cuda.synchronize)
+            else:
+                torch.cuda.synchronize()
         pending["step"] = dict(iteration=iteration + 1, duration_s=time.perf_counter() - start,
                                recovery=recovery, skipped=bool(result[1]))
         recorder.emit("step_end", **pending["step"])

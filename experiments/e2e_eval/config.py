@@ -155,10 +155,10 @@ def initial_layer_ranges(model: dict) -> list[list[int]]:
     return [list(pair) for pair in zip(bounds, bounds[1:])]
 
 
-def layout(model: dict, world: int) -> dict:
+def layout(model: dict, world: int, *, ranges=None) -> dict:
     """Emit the production v2 schema with contiguous physical replicas."""
     tp, pp = model["tp"], model["pp"]
-    ranges = initial_layer_ranges(model)
+    ranges = ranges or initial_layer_ranges(model)
     return {"version": 2, "replicas": [
         {"replica_id": d, "num_microbatches": 16, "stages": [
             {"layers": ranges[p], "tp_size": tp,
@@ -191,6 +191,17 @@ def model_preset(name: str, world: int, mode="formal") -> dict:
     return dict(model)
 
 
+def spec_ranges(spec):
+    if "s15_overlap" in spec:
+        if (spec["mode"], spec["model_name"], spec["world_size"], spec["case_id"], spec["diagnostic"]) != (
+                "smoke", "8b", 32, "no_fault", True) or spec["s15_overlap"] not in ("on", "off"):
+            raise ValueError("S15 requires an 8b/32 no_fault diagnostic")
+        if spec["method"] == "soft" and (("NU_DISABLE_GRAD_OVERLAP" in spec["env"]) != (spec["s15_overlap"] == "off")):
+            raise ValueError("S15 overlap disagrees with the SOFT environment")
+        return [[9*i, 9*(i+1)] for i in range(4)]
+    return initial_layer_ranges(spec["model"])
+
+
 def validate_spec(spec: dict, *, historical: bool = False) -> None:
     """Check batch, head, layer and fault invariants without GPU imports."""
     atomic = spec["mode"] == ATOMIC
@@ -217,7 +228,7 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
     else:
         d = spec.get("reference_mtti_s")
         if (type(d) is not int or d <= 0 or spec.get("recovery_mtti_seconds") != d * (256 // spec["world_size"])
-                or spec.get("initial_layer_ranges") != initial_layer_ranges(spec["model"])
+                or spec.get("initial_layer_ranges") != spec_ranges(spec)
                 or type(spec.get("diagnostic")) is not bool):
             raise ValueError("invalid MTTI or initial layer ranges")
         if spec.get("recovery_calibration_mode") not in ("require", "build") or (
@@ -300,7 +311,7 @@ def parallel_identity(spec):
 def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "formal",
              models: tuple = tuple(MODELS), methods: tuple = METHODS, cases: tuple = CASES,
              seed: int = 1234, fault_seed: int = 1234, reference_mtti_s: int = 1800,
-             calibration_mode: str = "require", diagnostic: bool = False) -> Path:
+             calibration_mode: str = "require", diagnostic: bool = False, s15_overlap=None) -> Path:
     """Generate a de-duplicated matrix; JSON files are also valid YAML."""
     output = external_dir(output)
     if world not in WORLD_SIZES or repeats < 1 or mode not in ("formal", "smoke", ATOMIC):
@@ -337,8 +348,10 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                                 recompute=name in ("14b", "32b"),
                                 image=IMAGE, env=env, output_dir=str(output / run_id),
                                 reference_mtti_s=reference_mtti_s, recovery_mtti_seconds=reference_mtti_s * (256 // world),
-                                recovery_calibration_mode=calibration_mode, diagnostic=diagnostic,
-                                initial_layer_ranges=initial_layer_ranges(m))
+                                recovery_calibration_mode=calibration_mode, diagnostic=diagnostic)
+                    if s15_overlap is not None:
+                        spec["s15_overlap"] = s15_overlap
+                    spec["initial_layer_ranges"] = spec_ranges(spec)
                     spec["contract"] = contract(spec)
                     if mode == ATOMIC:
                         spec["workload_id"] = digest(spec["contract"])
@@ -346,7 +359,7 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                     spec["config_id"] = digest(spec)
                     directory = output / "configs" / run_id
                     write_json(directory / "spec.json", spec)
-                    write_json(directory / "layout.json", layout(m, world))
+                    write_json(directory / "layout.json", layout(m, world, ranges=spec["initial_layer_ranges"]))
                     if faults:
                         write_json(directory / "faults.json", {"inject_faults": True, "faults": [
                             {"iteration": e["iteration"], "kill_ranks": e["kill_ranks"]} for e in faults]})
@@ -398,6 +411,11 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
                 args += ["--nonuniform-overlap-grad-reduce", "off"]
         if spec["faults"]:
             args += ["--nonuniform-parallel-prototype-elastic-config", str(config_dir / "faults.json")]
+    elif "s15_overlap" in spec:
+        # No checkpoint I/O in this no-fault compute comparison.
+        args += ["--ckpt-format", "torch", "--timing-log-level", "2", "--timing-log-option", "all"]
+        if spec["s15_overlap"] == "on":
+            args += ["--overlap-grad-reduce"]
     elif spec["mode"] == ATOMIC:
         args += ["--ckpt-format", "torch"]
         if spec["case_id"] == "no_fault":

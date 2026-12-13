@@ -17,24 +17,17 @@
 
 ## 一键采集
 
-在已分配的作业内、宿主机仓库根目录运行。代码和全新输出目录均应位于已挂载的 `/public/home/qianyj1`。默认读取 SLURM_JOB_ID，也可从登录节点显式传 `--jobid 123456`，将示例数字替换成自己的运行中作业号。可用 `--nodelist` 限定候选节点。脚本只用现有分配，先查空闲卡，再串行执行各项。全套需 8 台每台 8 卡的节点。
+在 zz-login02 的独立干净 SOFT 工作区运行。使用已有的 8 节点分配，仅创建 job step。没有 SLURM_JOB_ID 时会列出运行中的作业，请输入本人获准使用的作业号，也可以显式传 `--jobid`。不要自动借用共享账号下的其他作业。可用 `--nodelist` 限定节点。
 
 ```bash
-python3 scripts/batch4_cluster.py /public/home/qianyj1/soft_b4_preview --dry-run
-python3 scripts/batch4_cluster.py /public/home/qianyj1/soft_b4
+python3 -B scripts/batch4_cluster.py --checked-run
 ```
 
-第一条只生成本地命令计划和训练 spec，校准仅示例展示一机和两机命令。第二条运行全套。所有 srun 的标准输入由 Python 设为 `subprocess.DEVNULL`，等价于 `< /dev/null`。参数直接按列表传递，无需 shell 插值或 heredoc。torchrun 使用 `LAUNCH_BACKEND=torchrun`。每次使用新目录，以下命令可按需执行单项。
+默认在 `/public/home/qianyj1/harry/lxh/e2e_runs/` 新建 `soft_b4_YYYYMMDD`，预演目录加 `_preview`。可显式指定该父目录下的新名称。目录、归档或校验文件已存在时退出。检查可用空间至少 200 GB 后才用 check_idle.py 实测，要求 8 台合格空闲节点，然后渲染 dry-run，通过后进入实际采集。只预演用 `--dry-run`，该模式不查空闲。单项传 `--only calibration`、`groups`、`b7`、`c5` 或 `s15` 并使用不同的新目录。所有 srun 的 stdin 为 DEVNULL，等价于 `< /dev/null`。
 
-```bash
-python3 scripts/batch4_cluster.py /public/home/qianyj1/b4_cal --only calibration
-python3 scripts/batch4_cluster.py /public/home/qianyj1/b4_pg --only groups
-python3 scripts/batch4_cluster.py /public/home/qianyj1/b4_mem --only b7
-python3 scripts/batch4_cluster.py /public/home/qianyj1/b4_gap --only c5
-python3 scripts/batch4_cluster.py /public/home/qianyj1/b4_nf --only s15
-```
+前台按一次 Ctrl-C，或核实控制器 PID 后向这个 PID 发 SIGTERM。脚本停止派发并清理本次 srun 进程组，各节点只按本次 cidfile 回收容器。不要取消共享作业，不要按进程名批量停止。中断时保留已有目录，重新运行另取新名。按 31 个 E1 布局各 3 次、每次 1.5–3 分钟，加上探针、训练和归档，预留约 3–6 小时。实际以镜像启动、节点和共享盘速度为准。
 
-以下路径相对输出目录。每个实际训练 run 各自保存 `measurements/nu_profile_rankN.jsonl`、`events.jsonl`、`measurements.json`、`steps.csv`，逐卡 stdout 位于 `attempts/0/ranks/rank-N.log`。控制端记录 `collection.json`，失败项保留日志并使最终退出码非零。打包输出目录旁的同名 `.tar.gz` 和 `.tar.gz.sha256`，跳过数据缓存与快照。dry-run 不打包。
+以下路径相对输出目录。SOFT 各训练 run 保存 `measurements/nu_profile_rankN.jsonl`、`events.jsonl`、`measurements.json`、`steps.csv`，逐卡 stdout 位于 `attempts/0/ranks/rank-N.log`。控制端记录 `collection.json`，失败项保留日志并使最终退出码非零。打包输出目录旁的同名 `.tar.gz` 和 `.tar.gz.sha256`，跳过数据缓存与快照。dry-run 不打包。
 
 | 项目 | 相对路径 | 核验 |
 |---|---|---|
@@ -42,7 +35,7 @@ python3 scripts/batch4_cluster.py /public/home/qianyj1/b4_nf --only s15
 | 建组 | `groups/32/` 和 `groups/64/` 的各模式目录、`layout.json`、`topology/节点.xml` | 逐模式查看 worker.log、check.log、rank-N.json 和 result.json。拓扑对照核对 rank-N.rccl.log 的文件加载及 topo 秒数。 |
 | B7 | `b7/soft-8b-single_gpu-r0/measurements/c5_b7.json` | 固定第 2 批 rank 13 的 15/17 microbatch 候选，核对 TP1 卡和每张卡的显存。 |
 | C5 | `c5/32/soft-8b-single_gpu-r0/measurements/c5_b7.json`，64 同结构 | 比较最后建组至第一笔实际工作，检查预连接两端记录。 |
-| 无故障 | `s15/on/soft-8b-no_fault-r0/`、`s15/off/soft-8b-no_fault-r0/` | 32 卡同配置，A 为默认重叠，B 只关梯度重叠，收发重叠保持原值。 |
+| 无故障 | `s15/on/soft-8b-no_fault-r0/`、`s15/off/soft-8b-no_fault-r0/` | 另有 `s15/ckpt/off/ckpt_restart-8b-no_fault-r0/`、`s15/ckpt/on/ckpt_restart-8b-no_fault-r0/`。四组均为 32 卡、9/9/9/9，ckpt 不写检查点，收发设置保持原值。 |
 
 校准输出单独保存，不覆盖仓库已有的实测库。烟测沿用 `build` 模式和仓库校准目录，须查看日志确认实际命中的库或冷启动。单次诊断不能代替校准验收。建组对比依次运行 serial-all、parallel-all、serial-used、parallel-used、topo-dump、topo-reuse，再对照 control、parallel-abort、defer-abort、parallel-defer-abort。两类探针各自有对照组，耗时不能跨探针相减。
 
@@ -72,7 +65,7 @@ T1-32、T1-64、T5 的坏副本 rank 0 均出现两次 `Setting up DistributedDa
 
 T1 相对 T2 每步多 320.17 ms，前后向多 321.81 ms。各行内的计时项有包含关系，跨卡最大值也可能来自不同卡。梯度重叠可以把同步等待移入反向。现有数据无法分离收发、TP 广播、梯度等待与调度差异。
 
-新诊断用 `--timing-log-level 2 --timing-log-option all`，Megatron 在打印进程的 `times across ranks (ms)` 块输出每张卡的值，逐卡 profile 另存。SOFT 收发按 Megatron 对应的前向、反向和组合调用名计时。开启 P2P 重叠时，先在调用流记录事件，等所有收发提交后再结算，避免每笔发送进行设备同步。这一口径包括调用流暴露的接收依赖和组内广播等待，后台发送的完整链路时间需另查 profile。
+新诊断用 `--timing-log-level 2 --timing-log-option all`，Megatron 在打印进程的 `times across ranks (ms)` 块输出每张卡的值，SOFT 的逐卡 profile 另存。SOFT 收发按 Megatron 对应的前向、反向和组合调用名计时。开启 P2P 重叠时，先在调用流记录事件，等所有收发提交后再结算，避免每笔发送进行设备同步。这一口径包括调用流暴露的接收依赖和组内广播等待，后台发送的完整链路时间需另查 profile。
 
 A/B 先按同卡同一步对比前向与反向收发、末次后向、梯度等待，再比最慢卡与整步差。B 用 `--nonuniform-overlap-grad-reduce off` 关闭梯度重叠，必须等异步 handle 完成并清空。故障路径仍依赖梯度重叠，此处只对无故障诊断开放。第 5 批根据回传数据决定修复项。
 

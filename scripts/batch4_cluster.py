@@ -3,9 +3,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import shutil
+import signal
 import subprocess
 import sys
 import tarfile
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +19,27 @@ import launcher
 import preflight
 from config import (ENV, IMAGE, MODELS, RECOVERY_PROBE_ENV, external_dir,
                     generate, layout, read_json, source_identity, write_json)
+
+RUNS = Path("/public/home/qianyj1/harry/lxh/e2e_runs")
+
+
+def new_output(path, dry):
+    if path.is_symlink():
+        raise FileExistsError(path)
+    root = external_dir(path.resolve())
+    if not dry or root.is_relative_to("/public/home/qianyj1"):
+        if RUNS.resolve() not in root.parents:
+            raise ValueError(f"choose a new directory under {RUNS}")
+    for suffix in ("", ".tar.gz", ".tar.gz.sha256"):
+        if os.path.lexists(root.with_name(root.name + suffix)):
+            raise FileExistsError(f"existing output or archive: {root}{suffix}")
+    if not dry:
+        free = shutil.disk_usage(RUNS).free
+        print(f"{RUNS} free: {free / 1e9:.1f} GB", flush=True)
+        if free < 200_000_000_000:
+            raise ValueError("less than 200 GB available")
+    return root
+
 
 CONSTRUCTION = ("serial-all", "parallel-all", "serial-used", "parallel-used", "topo-dump", "topo-reuse")
 ABORT = ("control", "parallel-abort", "defer-abort", "parallel-defer-abort")
@@ -49,7 +74,7 @@ def container_worker(command):
 class Collection:
     def __init__(self, args):
         self.dry = args.dry_run
-        self.root = external_dir(args.output.resolve())
+        self.root = new_output(args.output, self.dry)
         self.plan, self.failures = [], {}
         count = 2 if args.only == "calibration" else 4 if args.only in ("b7", "s15") else 8
         if not self.dry:
@@ -58,15 +83,14 @@ class Collection:
                     raise ValueError(f"outside Docker shared mount: {path}")
             if not args.jobid:
                 raise ValueError("provide --jobid or run inside your allocation")
-        if not self.dry and self.root.with_name(self.root.name + ".tar.gz").exists():
-            raise FileExistsError("archive already exists, use a fresh output name")
         self.root.mkdir(parents=True, exist_ok=False)
         if self.dry:
-            self.job = "1234"
-            self.nodes = [f"node{i}" for i in range(count)]
+            self.job = getattr(args, "jobid", None) or "1234"
+            self.nodes = getattr(args, "preview_nodes", None) or [f"node{i}" for i in range(count)]
         else:
             self.job, self.nodes, _ = preflight.select_idle(
                 self.root, count, args.jobid, args.nodelist)
+            print("TRUE_IDLE", self.job, self.nodes, flush=True)
             write_json(self.root / "source.json", dict(source=source_identity(), nodes=self.nodes))
 
     def step(self, count, log, *command, env=None, timeout=1200):
@@ -78,14 +102,21 @@ class Collection:
                                          dict(container_name=name), None, None, 0)
         argv = ["srun", "--overlap", f"--jobid={self.job}", "-w", hosts, "-N", str(count),
                 "--ntasks-per-node=1", "--kill-on-bad-exit=1", f"--time={timeout // 60}",
+                "python3", str(Path(__file__).resolve()), "node", str(log),
                 *docker[:docker.index(IMAGE)], "-e", "SLURMD_NODENAME", IMAGE, "python3",
                 "scripts/batch4_cluster.py", "worker", *map(str, command)]
         self.plan.append(dict(log=str(log), argv=argv))
         if not self.dry:
             log.parent.mkdir(exist_ok=True, parents=True)
             with log.open("xb") as stream:
-                subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
-                               check=True, timeout=timeout+60)
+                child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
+                                         start_new_session=True)
+                try:
+                    code = child.wait(timeout=timeout+60)
+                    if code:
+                        raise subprocess.CalledProcessError(code, argv)
+                finally:
+                    launcher.stop_process(child)
 
     def calibration(self):
         out = self.root / "calibration"
@@ -133,7 +164,7 @@ class Collection:
             result = next(json.loads(line) for line in reversed(lines) if line.startswith("{"))
             write_json(out / "result.json", result)
 
-    def train(self, name, world, switch=None):
+    def train(self, name, world, switch=None, method="soft"):
         from scripts.batch4_measurements import from_run
 
         case = "no_fault" if name.startswith("s15") else "single_gpu"
@@ -143,7 +174,8 @@ class Collection:
             if switch:
                 os.environ[switch] = "1"
             manifest = generate(directory, world, 1, "smoke", models=("8b",), cases=(case,),
-                                diagnostic=True, calibration_mode="build")
+                                methods=(method,), diagnostic=True, calibration_mode="build",
+                                s15_overlap=name.split("/")[-1] if case == "no_fault" else None)
         finally:
             if switch:
                 os.environ.pop(switch, None)
@@ -168,6 +200,10 @@ class Collection:
                     for rank in set(range(16)) - {13}:
                         if phases.difference(report["memory"].get(rank, {})):
                             raise ValueError(f"incomplete B7 memory evidence on rank {rank}")
+        if case == "no_fault":
+            verify_rank_timers(run, world)
+        if method == "ckpt_restart":
+            return
         missing = [i for i in range(world) if not (run / f"measurements/nu_profile_rank{i}.jsonl").is_file()]
         if missing:
             raise ValueError(f"missing rank profiles: {missing}")
@@ -184,6 +220,15 @@ class Collection:
                 dry_run=self.dry, steps=self.plan, failures=self.failures))
 
 
+def verify_rank_timers(run, world):
+    log = run / f"attempts/0/ranks/rank-{world-1}.log"
+    text = log.read_text(encoding="utf-8", errors="replace")
+    blocks = re.findall(r"backward-compute:\s*\n((?:[ \t]+rank\s+\d+: [0-9.]+\s*\n)+)", text)
+    if not any({int(i) for i in re.findall(r"rank\s+(\d+):", block)} == set(range(world))
+               for block in blocks):
+        raise ValueError(f"missing per-rank backward-compute timers: {log}")
+
+
 def archive(root):
     dest = root.with_name(root.name + ".tar.gz")
     with tarfile.open(dest, "x:gz", compresslevel=3) as bundle:
@@ -197,22 +242,54 @@ def archive(root):
     with dest.open("rb") as stream:
         for block in iter(lambda: stream.read(2**20), b""):
             digest.update(block)
-    dest.with_name(dest.name + ".sha256").write_text(f"{digest.hexdigest()}  {dest.name}\n")
+    with dest.with_name(dest.name + ".sha256").open("x") as stream:
+        stream.write(f"{digest.hexdigest()}  {dest.name}\n")
     print(dest, digest.hexdigest())
 
 
 def main():
     if sys.argv[1:2] == ["worker"]:
         container_worker(sys.argv[2:])
+    if sys.argv[1:2] == ["node"]:
+        cid = Path(sys.argv[2] + "." + os.environ["SLURMD_NODENAME"] + ".cid")
+        return launcher.run_owned_container(sys.argv[3:], cid)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("output", type=Path, nargs="?")
     parser.add_argument("--jobid", default=os.getenv("SLURM_JOB_ID"))
     parser.add_argument("--nodelist")
     parser.add_argument("--only", choices=("all", *PARTS), default="all")
-    parser.add_argument("--dry-run", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--checked-run", action="store_true")
     args = parser.parse_args()
-    tasks = PARTS if args.only == "all" else (args.only,)
+    if args.output is None:
+        suffix = "_preview" if args.dry_run else ""
+        args.output = RUNS / f"soft_b4_{date.today():%Y%m%d}{suffix}"
+    if not args.dry_run:
+        def stop(_signal, _frame):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM, stop)
+        print("controller PID", os.getpid(), "output", args.output, flush=True)
+    if args.checked_run:
+        preview = args.output.with_name(args.output.name + "_preview")
+        new_output(preview, True)
+        if not args.jobid:
+            subprocess.run(["squeue", "-u", "qianyj1", "-t", "RUNNING"], check=True)
+            args.jobid = input("Existing allocation ID: ").strip()
+        if not args.jobid.isdecimal():
+            parser.error("expected numeric job ID")
     suite = Collection(args)
+    if args.checked_run:
+        print("Dry run", preview, flush=True)
+        render = argparse.Namespace(**vars(args))
+        render.dry_run, render.output, render.preview_nodes = True, preview, suite.nodes
+        run_matrix(Collection(render), args.only)
+        print("Starting steps", suite.root, flush=True)
+    run_matrix(suite, args.only)
+
+
+def run_matrix(suite, only):
+    tasks = PARTS if only == "all" else (only,)
     if "calibration" in tasks:
         suite.collect("calibration", suite.calibration)
     if "groups" in tasks:
@@ -227,7 +304,10 @@ def main():
     if "s15" in tasks:
         suite.collect("s15/on", suite.train, "s15/on", 32)
         suite.collect("s15/off", suite.train, "s15/off", 32, "NU_DISABLE_GRAD_OVERLAP")
-    if not args.dry_run:
+        for overlap in ("off", "on"):
+            name = f"s15/ckpt/{overlap}"
+            suite.collect(name, suite.train, name, 32, None, "ckpt_restart")
+    if not suite.dry:
         archive(suite.root)
     if suite.failures:
         raise SystemExit(f"Failed: {list(suite.failures)}")
