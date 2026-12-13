@@ -40,6 +40,23 @@ def test_recovery_group_decomposition(size, world, active):
     assert replace(model, reuse_groups=True).group_cost(source, source) == 0
 
 
+@pytest.mark.parametrize("world,abort,init", [(32, .813036, 6.306235), (64, .962089, 8.426443)])
+def test_production_groups_include_contended_parallel_warmup(world, abort, init):
+    source, target = historical_layouts(world)
+    model = RModel(0., 0., 0., use_rccl_prior=True, abort_per_group_s=T1_ABORT_S,
+                   sequence_parallel=False, parallel_init=True, parallel_abort=True)
+    row = model.group_components(source, target)
+    assert row["stage_a_init_prior"] and row["stage_a_abort_prior"]
+    assert row["init_s"] == init > row["parallel_init_floor_s"]
+    assert row["abort_s"] == abort
+    assert model.group_cost(source, target) == pytest.approx(abort + init)
+    assert replace(model, defer_abort=True).group_components(source, target)["deferred_abort_s"] == abort
+    sp = replace(model, sequence_parallel=True).group_components(source, target)
+    assert not sp["stage_a_init_prior"]
+    assert sp["init_s"] == sp["serial_init_s"]
+    assert not replace(model, reuse_groups=True).group_components(source, target)["stage_a_abort_prior"]
+
+
 def test_world_table_prices_final_active_count():
     source, target = historical_layouts(32)
     model = RModel(2., 0., 0., use_rccl_prior=True, world_connect_s_by_size={31: 2., 16: 1.2})

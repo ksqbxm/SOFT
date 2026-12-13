@@ -214,6 +214,7 @@ def _apply_calibration_overrides(stack, lib_data, *, world_size=None, survivor_c
     # Keep the old fits and recompute this residual from the saved profiles.
     legacy_audit = "accounted_ratio_median" in pipeline and not (
         pipeline.get("boundary_transport_accounted") and pipeline.get("gradient_sync_accounted")
+        and pipeline.get("rendezvous_accounted")
     )
     if pipeline.get("t_residual_us") is not None and not legacy_audit:
         t_residual_s = float(pipeline["t_residual_us"]) * 1e-6
@@ -234,7 +235,8 @@ def _apply_calibration_overrides(stack, lib_data, *, world_size=None, survivor_c
             int(comm.get("boundary_payload_bytes", 0)),
         ),
         delta_t_s=delta_t_s, rho_sync=rho_sync, t_residual_s=t_residual_s,
-        grad_bytes_per_s=comm.get("gradient_bytes_per_s", comm.get("p2p_inter_bytes_per_s", qm.grad_bytes_per_s)),
+        # A single leader P2P stream does not measure sharded all-reduce bandwidth.
+        grad_bytes_per_s=comm.get("gradient_bytes_per_s", qm.grad_bytes_per_s),
     )
     bw_lb = stack.bw_lb
     transfer_track = None
@@ -330,7 +332,7 @@ def _memory_estimator(args, layout, library):
         _gpt_model_shape(args), layout.num_layers,
         seq_length=getattr(args, "decoder_seq_length", None) or args.seq_length,
         micro_batch_size=args.micro_batch_size, source=layout,
-        resident_fraction=library.get("memory", {}).get("resident_fraction", 0.0),
+        resident_fraction=library.get("memory", {}).get("resident_fraction"),
     )
 
 
@@ -339,9 +341,9 @@ def _cold_start_stack(args, *, survivors: int) -> _ColdStartStack:
     from megatron.core.recovery_decision.constraints import ModelDims
     from megatron.core.recovery_decision.legal_tp import legal_tp_sizes
     from megatron.core.recovery_decision.objective import ExponentialHazard
-    from megatron.core.recovery_decision.qmodel import (BoundaryTransport,
-                                                        PhysicalCore, QModel,
-                                                        StageTau, WorkloadSpec)
+    from megatron.core.recovery_decision.qmodel import (
+        DEFAULT_GRADIENT_BYTES_PER_S, BoundaryTransport, PhysicalCore, QModel,
+        StageTau, WorkloadSpec)
     from megatron.core.recovery_decision.rmodel import (T1_ABORT_S, BwTrack,
                                                         RModel)
 
@@ -359,6 +361,8 @@ def _cold_start_stack(args, *, survivors: int) -> _ColdStartStack:
         activation_bytes_per_element=(4 if getattr(args, "fp32_residual_connection", False)
                                       or not (getattr(args, "bf16", False) or getattr(args, "fp16", False)) else 2),
         sequence_parallel=bool(getattr(args, "sequence_parallel", False)),
+        synchronize_backward=(getattr(args, "timing_log_level", 0) >= 2
+                              and bool(getattr(args, "overlap_grad_reduce", False))),
     )
     core = PhysicalCore(
         peak_tflops=MEASURED_BEST_TFLOPS, peak_source="measured-best"
@@ -416,7 +420,7 @@ def _cold_start_stack(args, *, survivors: int) -> _ColdStartStack:
         gbs=args.global_batch_size,
         link_latency_us=0.0, node_size=node_size,
         boundary_transport=BoundaryTransport(DEFAULT_P2P_SPEC_BYTES_PER_S, DEFAULT_P2P_SPEC_BYTES_PER_S, {}),
-        grad_bytes_per_s=DEFAULT_P2P_SPEC_BYTES_PER_S,
+        grad_bytes_per_s=DEFAULT_GRADIENT_BYTES_PER_S,
     )
     return _ColdStartStack(
         qmodel=qmodel,
@@ -424,6 +428,12 @@ def _cold_start_stack(args, *, survivors: int) -> _ColdStartStack:
             w_const_s=0.0, rho_overlap=0.0, z_i_s=0.0, use_rccl_prior=True, abort_per_group_s=T1_ABORT_S,
             reuse_groups=_env_flag("NU_RECOVERY_REUSE_GROUPS"),
             defer_abort=_env_flag("NU_RECOVERY_DEFER_ABORT"),
+            sequence_parallel=getattr(args, "sequence_parallel", None),
+            parallel_abort=not _env_flag("NU_RECOVERY_SERIAL_ABORT"),
+            parallel_init=(
+                getattr(args, "sequence_parallel", None) is False
+                and _env_flag("NU_DISABLE_SPLIT_GROUP") and not _env_flag("NU_RECOVERY_SERIAL_WARMUP")
+            ),
         ),
         hazard=ExponentialHazard(rate=1.0 / mtti),
         bw_lb=BwTrack(

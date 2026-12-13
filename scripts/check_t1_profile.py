@@ -13,7 +13,6 @@ sys.path[:0] = [str(ROOT), str(ROOT / "Megatron-LM")]
 
 from megatron.core.recovery_decision.calibration import CalibrationLibrary
 from megatron.core.recovery_decision.layout_gen import layout_from_spec
-from megatron.core.recovery_decision.qmodel import gradient_finish
 
 from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import (
     _apply_calibration_overrides, _cold_start_stack, _model_fingerprint)
@@ -156,7 +155,7 @@ def score(qmodel, summary: tuple) -> dict:
     """Compare local tails with the incremental critical-path term separately."""
     layout, measured, wall, _ = summary
     ready = qmodel._stage_ready(layout)
-    synced = gradient_finish(layout, ready, qmodel.workload.model_shape, qmodel.grad_bytes_per_s)
+    synced = qmodel.synchronized_ready(layout, ready)
     stages = {}
     for replica in layout.replicas:
         rid = replica.replica_id
@@ -182,7 +181,8 @@ def audit(archive: Path, diagnostics: Path, library: Path | None) -> dict:
     holdout = summarize(rows, (5, 6), t5)
     args = SimpleNamespace(num_layers=36, hidden_size=4096, num_attention_heads=32, num_query_groups=8,
                            ffn_hidden_size=12288, padded_vocab_size=152064, kv_channels=128,
-                           seq_length=2048, bf16=True, global_batch_size=32, micro_batch_size=1)
+                           seq_length=2048, bf16=True, global_batch_size=32, micro_batch_size=1,
+                           timing_log_level=2, overlap_grad_reduce=True)
     cold = _cold_start_stack(args, survivors=31)
     prior, _ = _apply_calibration_overrides(cold, local_prior(prior_data[1]))
     result = dict(layout=whole[0].to_dict(), profile_wall_s=whole[2], step_end_s=wall["t5_soft32_split"],

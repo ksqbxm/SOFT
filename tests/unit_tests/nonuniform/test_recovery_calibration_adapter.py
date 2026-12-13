@@ -120,6 +120,9 @@ def test_old_holdout_residual_is_cleared_after_payload_cost_is_added():
     previous, _ = _apply_calibration_overrides(stack, {"pipeline": pipeline})
     assert previous.qmodel.t_residual_s == stack.qmodel.t_residual_s
     pipeline["gradient_sync_accounted"] = True
+    old_schedule, _ = _apply_calibration_overrides(stack, {"pipeline": pipeline})
+    assert old_schedule.qmodel.t_residual_s == stack.qmodel.t_residual_s
+    pipeline["rendezvous_accounted"] = True
     rebuilt, _ = _apply_calibration_overrides(stack, {"pipeline": pipeline})
     assert rebuilt.qmodel.t_residual_s == pytest.approx(0.02)
 
@@ -181,6 +184,7 @@ def test_planner_applies_tp_link_recovery_and_hazard_inputs():
                     "p2p_intra_bytes_per_s": 20e9, "p2p_inter_bytes_per_s": 5e9},
            "recovery": {"group_create_s_by_size": {"8": 0.2}, "recovery_step_s": 6}}
     fitted, _ = _apply_calibration_overrides(stack, lib)
+    assert fitted.qmodel.grad_bytes_per_s == stack.qmodel.grad_bytes_per_s
     assert fitted.qmodel.tau_fwd.delta_L_us[2] == 11.5
     assert fitted.qmodel.tau_fwd.delta_L_us[1] == stack.qmodel.tau_fwd.delta_L_us[1]
     assert (fitted.qmodel.link_latency_us, fitted.qmodel.inter_node_link_latency_us) == (2, 7)

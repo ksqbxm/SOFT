@@ -3,7 +3,9 @@
 import argparse
 import json
 import math
+import tarfile
 from pathlib import Path
+from statistics import mean
 from types import SimpleNamespace
 
 import pytest
@@ -23,8 +25,10 @@ from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import 
     _apply_calibration_overrides, _cold_start_stack)
 from scripts.sweep_recovery_mtti import read_candidates, sweep
 
+DEFAULT_MTTI = 1800 * 256 / 32
 
-def fixture_decision(mtti=1800, *, universe=None, head_layers=1.5, tp_efficiency=None, boundary_ms=None, hbm_gib=64):
+
+def fixture_stack(mtti, *, head_layers=1.5, tp_efficiency=None, timing_log_level=0):
     fixture = json.loads((Path(__file__).parent / "fixtures" / "t1_t5_8b.json").read_text(encoding="utf-8"))
     for fit in fixture["compute"].values():
         for width in fit["theta_us_per_layer"]:
@@ -34,8 +38,15 @@ def fixture_decision(mtti=1800, *, universe=None, head_layers=1.5, tp_efficiency
         hidden_size=4096, num_attention_heads=32, num_query_groups=8, ffn_hidden_size=12288,
         padded_vocab_size=152064, kv_channels=128, global_batch_size=32, micro_batch_size=1,
         seq_length=2048, recovery_mtti_seconds=mtti, bf16=True,
+        timing_log_level=timing_log_level, overlap_grad_reduce=True, sequence_parallel=False,
     )
     stack, _ = _apply_calibration_overrides(_cold_start_stack(args, survivors=31), fixture)
+    return stack, fixture
+
+
+def fixture_decision(mtti=DEFAULT_MTTI, *, universe=None, head_layers=1.5, tp_efficiency=None,
+                     boundary_ms=None, hbm_gib=36):
+    stack, fixture = fixture_stack(mtti, head_layers=head_layers, tp_efficiency=tp_efficiency)
     source = NonuniformParallelLayout.from_dict(layout(MODELS["8b"], 32))
     if boundary_ms is not None:
         # Replace the complete directional boundary cost (leader and fan-out)
@@ -81,6 +92,7 @@ def test_calibrated_fixture_selects_largest_logged_j():
     records = decision.outcome.candidates
     assert len(records) >= 2
     for row in records:
+        assert row["MTTI"] == 14400
         assert row["J"] == pytest.approx(row["Q"] * ExponentialHazard(rate=1 / row["MTTI"]).h(row["R"]))
         assert row["predicted_step_s"] == pytest.approx(32 / row["Q"])
         assert row["predicted_peak_bytes"] > 0
@@ -120,7 +132,8 @@ def test_live_8b_fixture_at_reference_intervals(reference_d):
     rows = decision.outcome.candidates
     actual = max(rows, key=lambda row: row["J"])
     assert actual["MTTI"] == pytest.approx(mtti)
-    assert actual["kind"] == "replica_rearrange"
+    assert actual["kind"] == "cost_repartition"
+    assert actual["predicted_peak_bytes"] <= 36 * 0.85 * 2**30
     assert actual["Q_components"]["cross_layout_sync_s"] > 0
     assert sum(actual["Q_components"].values()) == pytest.approx(actual["predicted_step_s"])
     assert actual["layout"] == decision.new_layout.to_dict()
@@ -147,7 +160,7 @@ def test_old_state_residency_applies_only_to_rebuilding_replicas():
     spec["replicas"][0]["stages"][2]["layers"][1] -= 1
     spec["replicas"][0]["stages"][3]["layers"][0] -= 1
     target = NonuniformParallelLayout.from_dict(spec)
-    plain = replica_stage_memory_estimator(QWEN3_8B_SHAPE, 36)
+    plain = replica_stage_memory_estimator(QWEN3_8B_SHAPE, 36, source=source, resident_fraction=0.0)
     resident = replica_stage_memory_estimator(QWEN3_8B_SHAPE, 36, source=source, resident_fraction=0.5)
     for index, replica in enumerate(target.replicas):
         first = replica.stages[0]
@@ -156,11 +169,92 @@ def test_old_state_residency_applies_only_to_rebuilding_replicas():
         assert extra == pytest.approx(old_params * 18 / first.tp_size * 0.5 if index == 0 else 0)
 
 
+def b7_holdout(path, *, mtti):
+    """Replay frozen B7 and B4 layouts even if the memory filter now rejects them."""
+    with tarfile.open(path) as bundle:
+        root = "b7/soft-8b-single_gpu-r0/measurements/"
+        spec = json.load(bundle.extractfile("b7/configs/soft-8b-single_gpu-r0/spec.json"))
+        measured = json.load(bundle.extractfile(root + "measurements.json"))
+        stage = measured["stages"][1]
+        window = stage["window_iterations"]
+        if (measured["status"] != "ok" or spec["model_name"] != "8b" or spec["world_size"] != 32
+                or spec["recovery_mtti_seconds"] != spec["reference_mtti_s"] * 256 / 32
+                or spec["gbs"] != 32 or spec["env"].get("NU_B7_REPLAY_RANK13") != "1"
+                or measured["recoveries"][0]["failed_ranks"] != [13] or not window):
+            raise ValueError("expected successful 32-card B7 rank-13 capture")
+        rows = [json.loads(line) for line in bundle.extractfile(root + "events.jsonl")]
+        duration = []
+        commits = []
+        for i in window:
+            for kind in ("step_end", "commit"):
+                events = [e for e in rows if e["event"] == kind and e["iteration"] == i]
+                if len(events) != 31 or {e["rank"] for e in events} != set(range(32)) - {13}:
+                    raise ValueError(f"incomplete {kind} at step {i}")
+                if kind == "step_end":
+                    duration.append(max(e["duration_s"] for e in events))
+                else:
+                    commits.append(max(e["wall_ns"] for e in events))
+
+        source = NonuniformParallelLayout.from_dict(layout(MODELS["8b"], 32))
+        layouts = {}
+        for label, widths, ends in (
+            ("b7", [2] * 7 + [1], [5, 10, 15, 20, 25, 30, 35, 36]),
+            ("b4", [4, 4, 4, 2, 1], [10, 20, 30, 34, 36]),
+        ):
+            target = source.to_dict()
+            target["replicas"][0]["num_microbatches"] = 15
+            target["replicas"][1]["num_microbatches"] = 17
+            stages = []
+            ranks = [r for r in range(16) if r != 13]
+            start = 0
+            for tp, end in zip(widths, ends):
+                stages.append(dict(layers=[start, end], tp_size=tp, ranks=ranks[:tp]))
+                start = end
+                ranks = ranks[tp:]
+            target["replicas"][0]["stages"] = stages
+            layouts[label] = NonuniformParallelLayout.from_dict(target)
+
+        for replica in layouts["b7"].replicas:
+            for stage_spec in replica.stages:
+                for rank in stage_spec.tp_ranks:
+                    profile = bundle.extractfile(root + f"nu_profile_rank{rank}.jsonl")
+                    observed = [r for r in map(json.loads, profile) if r["kind"] == "step" and r["iter"] + 1 in window]
+                    if (sorted(r["iter"] + 1 for r in observed) != window or any(
+                        (r["rank"], r["num_microbatches"], r["tp"], r["layer_start"], r["layer_end"])
+                        != (rank, replica.num_microbatches, stage_spec.tp_size, stage_spec.layer_start, stage_spec.layer_end)
+                        for r in observed
+                    )):
+                        raise ValueError(f"unexpected B7 layout on rank {rank}")
+
+    # Both stacks use identical, pre-existing fixture coefficients. B7 is
+    # only used to verify the binding and form the denominator of each error.
+    result = dict(window=window, measured_step_s=stage["t_s"], step_end_mean_s=mean(duration),
+                  commit_span_s=(commits[-1] - commits[0]) * 1e-9, measured_q=32 / stage["t_s"])
+    for mode, level in (("unprofiled", 0), ("timed", 2)):
+        stack, fixture = fixture_stack(mtti, timing_log_level=level)
+        memory = replica_stage_memory_estimator(
+            stack.workload.model_shape, 36, source=source, resident_fraction=fixture["memory"]["resident_fraction"]
+        )
+        result[mode] = {}
+        for name, target in layouts.items():
+            step = stack.qmodel.t_hat(target)
+            peak = max(memory.for_replica_stage(s, r) for r in target.replicas for s in r.stages)
+            result[mode][name] = dict(step_s=step, q=32 / step, components=stack.qmodel.step_components(target),
+                                      peak_gib=peak / 2**30, relative_q_error=stage["t_s"]/step-1 if name == "b7" else None)
+    return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sensitivity", action="store_true", help="re-search the 32-card fixture for each coefficient")
-    parser.add_argument("--hbm-gib", type=float, default=64, help="fixture per-card planning budget in GiB")
+    parser.add_argument("--hbm-gib", type=float, default=36, help="fixture per-card planning budget in GiB")
+    parser.add_argument("--reference-mtti-seconds", type=float, default=1800)
+    parser.add_argument("--b7-holdout", type=Path, help="B7 archive, scored without refitting")
     options = parser.parse_args()
+    mtti = options.reference_mtti_seconds * 256 / 32
+    if options.b7_holdout:
+        print(json.dumps(b7_holdout(options.b7_holdout, mtti=mtti), indent=2))
+        raise SystemExit(0)
     if options.sensitivity:
         scenarios = [("reference", {})]
         scenarios += [(f"head={cost}", {"head_layers": cost}) for cost in (1., 1.5, 2.)]
@@ -173,13 +267,13 @@ if __name__ == "__main__":
                       for a in (.85, 1.15) for b in (.85, 1.15)]
         scenarios += [(f"boundary={ms}ms", {"boundary_ms": ms}) for ms in (0, 20, 50)]
         for label, coefficients in scenarios:
-            result = fixture_decision(hbm_gib=options.hbm_gib, **coefficients).outcome
+            result = fixture_decision(mtti, hbm_gib=options.hbm_gib, **coefficients).outcome
             if result.truncated:
                 raise RuntimeError(f"{label}: incomplete fixture search")
             rows = sorted(result.candidates, key=lambda row: -row["J"])
             print(json.dumps(dict(scenario=label, candidates=rows)))
         raise SystemExit(0)
-    outcome = fixture_decision(hbm_gib=options.hbm_gib).outcome
+    outcome = fixture_decision(mtti, hbm_gib=options.hbm_gib).outcome
     for candidate in outcome.candidates:
         print(json.dumps(dict(candidate, event="recovery_candidate"), sort_keys=True))
     print(json.dumps(dict(event="recovery_search", truncated=outcome.truncated, evaluated=outcome.evaluated)))

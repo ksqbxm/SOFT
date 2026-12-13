@@ -114,7 +114,7 @@ class ReplicaStageMemoryEstimator:
 
     def __init__(
         self, model, num_layers, *, seq_length=2048, micro_batch_size=1,
-        source=None, resident_fraction=0.0,
+        source=None, resident_fraction=None,
     ):
         self.model = model
         self.num_layers = num_layers
@@ -122,6 +122,12 @@ class ReplicaStageMemoryEstimator:
         self.micro_batch_size = micro_batch_size
         self.old_bytes = {}
         self.old_ownership = {}
+        # B7 covers this exact recovery workload, not the single-replica E1 grid.
+        self.b7 = (source is not None and model == QWEN3_8B_SHAPE and num_layers == 36
+                   and seq_length == 2048 and micro_batch_size == 1)
+        self.hbm_budget_fraction = 0.85 if self.b7 else 1.0
+        if resident_fraction is None:
+            resident_fraction = 1.0 if self.b7 else 0.0
         if not 0 <= resident_fraction <= 1:
             raise ValueError("resident_fraction must be in [0, 1]")
         if source is not None and resident_fraction:
@@ -150,12 +156,38 @@ class ReplicaStageMemoryEstimator:
             )
             if rebuilt:
                 resident = max(self.old_bytes.get(rank, 0.0) for rank in stage.tp_ranks)
-        return stage_memory_bytes(
-            stage.num_layers, stage.tp_size, first=stage.local_stage_id == 0,
-            last=stage.layer_end == self.num_layers, model=self.model,
+        return self._peak(stage.num_layers, stage.tp_size, stage.local_stage_id == 0,
+                          stage.layer_end == self.num_layers, inflight, resident)
+
+    def _peak(self, layers, tp, first, last, inflight, resident):
+        # B7 residual fit in MiB: +160 per TP2 layer in flight (+80 at TP4),
+        # plus runtime workspace. These are aggregate costs, not named buffers.
+        extra = 0
+        if self.b7:
+            workspace_mib = 2816 if first or last else 1536
+            extra = (workspace_mib + 320 * layers * inflight / tp) * 2**20
+        return extra + stage_memory_bytes(
+            layers, tp, first=first, last=last, model=self.model,
             seq_length=self.seq_length, micro_batch_size=self.micro_batch_size,
             inflight_microbatches=inflight, resident_bytes=resident,
         )
+
+    def layer_caps(self, groups, budget):
+        """Affine layer limits for rebuilt replicas at full 1F1B occupancy.
+
+        Only guides the additional cost-based cuts. The checker validates all
+        actual assignments using min(PP - stage, assigned microbatches).
+        """
+        if not self.b7 or budget is None:
+            return None
+        limits = []
+        for i, ranks in enumerate(groups):
+            resident = max(self.old_bytes.get(rank, 0.0) for rank in ranks)
+            args = len(ranks), i == 0, i == len(groups) - 1, len(groups) - i, resident
+            fixed = self._peak(0, *args)
+            slope = self._peak(1, *args) - fixed
+            limits.append(int((budget - fixed) // slope))
+        return tuple(limits)
 
 
 # Preserve the factory name used by existing planner and diagnostic callers.

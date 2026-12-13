@@ -11,21 +11,9 @@ import time
 from pathlib import Path
 
 import preflight
-from config import (
-    ATOMIC,
-    DATA,
-    ROOT,
-    TOKENIZER,
-    digest,
-    external_dir,
-    layout,
-    read_json,
-    source_identity,
-    surviving_ranks,
-    train_argv,
-    validate_spec,
-    write_json,
-)
+from config import (ATOMIC, DATA, ROOT, TOKENIZER, digest, external_dir,
+                    layout, read_json, source_identity, surviving_ranks,
+                    train_argv, validate_spec, write_json)
 
 
 def docker_argv(spec_path: Path, attempt_path: Path, node_rank: int) -> list[str]:
@@ -354,6 +342,13 @@ def main() -> None:
     import torch
     if torch.cuda.device_count() != 8:
         raise RuntimeError("expected exactly 8 visible DCUs per node")
+    spec = read_json(args.spec)
+    if args.node_rank == 0 and "index_cache_policy" in spec and not spec.get("diagnostic"):
+        # Formal runs may bypass batch4_cluster.py. Check the shared worktree
+        # once before the rank-zero torchrun agent opens the rendezvous.
+        from dataset_helpers import ensure_helpers
+
+        ensure_helpers()
     os.execv(sys.executable, torch_argv(args.spec, args.attempt, args.node_rank))
 
 

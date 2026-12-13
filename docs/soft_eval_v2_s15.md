@@ -77,6 +77,6 @@ python scripts/s15_sync_audit.py /path/to/s15_nu_profile_32g_nofault.tar.gz > s1
 | 系统 | 重叠开 step | 重叠关 step | 关计时器复核 | 决策 |
 |---|---:|---:|---:|---|
 | SOFT | | | | 待测 |
-| ckpt | | | | 待测 |
+| ckpt | 2.377320 s | 2.146982 s | | [阶段 A 诊断](soft_eval_v2_batch5_timing.md)，第 6–10 步，正式复核待测 |
 | ResiHP | | | | 待等效实现或说明不适用 |
 | Chameleon | | | | 待等效实现或说明不适用 |

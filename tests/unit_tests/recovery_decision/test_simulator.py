@@ -125,3 +125,18 @@ class TestGoldenTimelines:
                     if op.kind == "bwd" and op.microbatch == microbatch
                 )
                 assert own_start >= downstream_end + 0.2 - 1e-9
+
+    def test_blocking_duplex_waits_for_both_endpoints(self):
+        # f1 on stage 0 ends at 2.5 but b0 on stage 1 ends at 3.5.
+        # Both receivers resume at 4.0 after the paired half-second transfer.
+        result = simulate_replica(spec(1.0, 1.0, num_stages=2, num_microbatches=2, link=0.5))
+        assert result.ops[1][2].start == pytest.approx(4.0)
+        assert result.ops[0][2].start == pytest.approx(4.0)
+        assert result.makespan == pytest.approx(7.5)
+
+    def test_warmup_sender_does_not_wait_for_local_fanout(self):
+        result = simulate_replica(ReplicaSimSpec((1., 1.), (1., 1.), 2, (0.75,), (0.5,), (0.2,)))
+        assert result.ops[0][1].start == pytest.approx(1.2)
+        assert result.ops[1][0].start == pytest.approx(1.75)
+        assert result.ops[1][2].start == pytest.approx(4.5)
+        assert result.ops[0][2].start == pytest.approx(4.25)

@@ -31,6 +31,8 @@ python -m torch.distributed.run --standalone --nproc-per-node 8 -m pytest -q tes
 
 ## 生成、诊断与正式评测
 
+[阶段 A 补跑](soft_eval_v2_retry.md)和[第 5 批验收记录](soft_eval_v2_batch5.md)列出新工作树、共享索引、建组默认值以及各档 D 的测量状态。原始 E1 的 TP1 拟合点不足，先看[精简提案](soft_eval_v2_calibration_plan.md)。旧夹具的 Δ 与候选排名按[重算结果](soft_eval_v2_batch5_q.md)核对。正式 32/64 卡使用下文 atomic256 入口。
+
 `D` 是 256 卡参考间隔，实际启动参数 `--recovery-mtti-seconds` 等于 `D × 256/N`。D=1800 时，32 卡为 14400 s，64 卡为 7200 s。模型词表使用运行时 padding 后的维度（8b 为 152064），序列长度为 2048。每个 worker 在 tokenizer 初始化后按实际模型与硬件指纹读取 `experiments/e2e_eval/calibration/`。正式模式需要匹配的库；planner 的目标函数使用该间隔。本地验收使用 T1–T5 夹具，正式运行须另行建库。
 
 ```bash

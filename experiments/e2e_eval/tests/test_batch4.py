@@ -13,6 +13,48 @@ from scripts import batch4_cluster as cluster
 from scripts.batch4_measurements import summarize
 
 
+def test_commit_breakdown_avoids_nested_timer_double_counting():
+    from scripts.batch4_measurements import commit_breakdown
+
+    def span(name, a, b):
+        return dict(rank=16, iteration=4, event="recovery_diagnostic_span",
+                    name=name, start_ns=a, end_ns=b)
+    rows = [dict(rank=16, iteration=4, event="step_end", monotonic_ns=10),
+            span("restore_data_path", 11, 15), span("training_log", 40, 70),
+            span("log.item", 57, 61), span("log.all_reduce", 50, 57),
+            span("log.reduce_max_stat_across_model_parallel_group", 45, 65),
+            dict(rank=16, iteration=4, event="commit", monotonic_ns=72)]
+    parts = commit_breakdown(rows, 4)[16]
+    assert parts["restore_end_to_log_s"] == 25e-9
+    assert parts["log_union_s"] == 20e-9
+    assert parts["log_unattributed_s"] == 10e-9
+    assert sum(parts[k] for k in ("before_restore_s", "restore_s", "restore_end_to_log_s",
+                                   "training_log_s", "after_log_s")) == pytest.approx(parts["total_s"], abs=1e-15)
+    with pytest.raises(ValueError, match="outside"):
+        commit_breakdown(rows + [span("log.item", 40, 71)], 4)
+
+
+def test_log_trace_is_scoped():
+    from experiments.e2e_eval.recovery_diagnostics import RecoveryDiagnostics
+
+    events = []
+    diag = RecoveryDiagnostics(SimpleNamespace(emit=lambda event, **kw: events.append(kw)))
+    diag.log_steps = (4, 5)
+
+    def item():
+        return 8
+
+    def all_reduce():
+        return item()
+
+    diag.iteration = 4
+    assert diag.training_log(all_reduce) == 8
+    assert [e["name"] for e in events] == ["log.item", "log.all_reduce"]
+    diag.iteration = 6
+    diag.training_log(all_reduce)
+    assert len(events) == 2
+
+
 def test_soft_retry_shared_index(monkeypatch, tmp_path):
     out = tmp_path / "retry"
     monkeypatch.setattr(sys, "argv", ["batch4_cluster.py", str(out), "--only", "s15,c5",

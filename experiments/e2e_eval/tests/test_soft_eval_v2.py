@@ -37,6 +37,12 @@ def test_runtime_contract_and_diagnostic_gate(tmp_path, monkeypatch):
     assert not initial_layout_issue(spec, spec)
     argv = train_argv(spec, config.parent, tmp_path)
     assert str(CALIBRATION_ROOT) in argv and "--disable-jit-fuser" not in argv
+    assert spec["index_cache_policy"] == "require"
+    assert argv[argv.index("--data-cache-path") + 1] == "/public/home/qianyj1/harry/lxh/e2e_runs/data_cache"
+    with pytest.raises(ValueError, match="shared GPTDataset"):
+        validate_train_argv(spec, argv + ["--data-cache-path=/tmp/private"])
+    with pytest.raises(ValueError, match="explicit smoke"):
+        validate_spec(dict(spec, index_cache_policy="build"))
     for extra in ("--profile", "--timing-log-level=2", "--nonuniform-parallel-profile-timers",
                   "--recovery-calibration-mode=build", "--disable-jit-fuser"):
         with pytest.raises(ValueError):

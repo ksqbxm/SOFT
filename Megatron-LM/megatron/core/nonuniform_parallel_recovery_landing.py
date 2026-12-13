@@ -266,6 +266,10 @@ def land_recovered_model_optimizer(
         handle.optimizer_state_metadata,
     )
     _clear_old_wrapper_references(target_chunks)
+    # Release unused DDP1 allocator blocks before allocating DDP2. Live
+    # parameters and optimizer state are unaffected.
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     rebuilt_model, rebuilt_buckets = _rebuild_ddp_wrappers(
         target_raw_chunks, target_ddp_build_specs
     )

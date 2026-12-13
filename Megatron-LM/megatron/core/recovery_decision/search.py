@@ -527,6 +527,11 @@ class RecoverySearch:
                 self.source, self.failed_ranks, legal_tps=self.legal_tps, ranks_per_node=node_size, only_kind=kind,
             ))
 
+        cap_fn = getattr(self.checker.stage_memory_bytes, "layer_caps", None)
+
+        def layer_caps(groups):
+            return cap_fn(groups, self.checker.hbm_bytes_per_gpu) if cap_fn else None
+
         classes = [
             (kind, surgical(kind), cap)
             for kind, cap in (("tp_shrink", 4), ("boundary_recut", 4), ("replica_rearrange", 4), ("joint_repair", 8))
@@ -535,7 +540,7 @@ class RecoverySearch:
             ("drop_replica", drop_damaged(self.source, self.failed_ranks), 1),
             ("shrink_idle", shrink_idle(self.source, self.failed_ranks, self.legal_tps, node_size), 1),
             ("cost_repartition", cost_repartitions(self.source, self.failed_ranks, self.legal_tps,
-                                                   node_size, self._stage_cost, stop), 8),
+                                                   node_size, self._stage_cost, stop, layer_caps=layer_caps), 8),
         ])
         if universe is not None:
             classes.append(("universe", iter(universe), None))

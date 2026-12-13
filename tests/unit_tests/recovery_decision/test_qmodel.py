@@ -180,3 +180,17 @@ def test_gradient_tail_overlaps_slower_replica_and_homogeneous_cost_is_separate(
     assert model.t_hat(mixed) - model.t_compute(mixed) == pytest.approx(0.2)
     uniform = layout_from_spec([(0, 16, [(0, 4, 1, [0])]), (1, 16, [(0, 4, 1, [1])])])
     assert model.t_hat(uniform) == model.t_compute(uniform)
+
+
+def test_timer_barrier_propagates_last_backward_sync_only_after_local_slack():
+    layout = layout_from_spec([
+        (0, 3, [(0, 2, 1, [0]), (2, 4, 1, [1])]),
+        (1, 3, [(0, 2, 1, [2]), (2, 4, 2, [3, 4])]),
+    ])
+    bandwidth = (2 * SHAPE.decoder_params_per_layer + SHAPE.output_params + SHAPE.final_norm_params) * 4 / 0.2
+    ready = [(3.0, 2.8), (3.4, 2.8)]
+    async_end = gradient_finish(layout, ready, SHAPE, bandwidth)
+    assert async_end[0][0] == pytest.approx(3.0)
+    timed = gradient_finish(layout, ready, SHAPE, bandwidth, [(0.2,), (0.2,)])
+    assert timed[0][0] == pytest.approx(3.2)
+    assert timed[1][0] == pytest.approx(3.4)

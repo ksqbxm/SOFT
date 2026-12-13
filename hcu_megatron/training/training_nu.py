@@ -2278,7 +2278,8 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
         )
 
     reconfigure_nonuniform_parallel_process_groups(
-        old_runtime.topology, target_topology, force_recreate=True
+        old_runtime.topology, target_topology, force_recreate=True,
+        sequence_parallel=getattr(args, "sequence_parallel", None),
     )
     recovery_group = get_or_create_nonuniform_parallel_group(
         tuple(repaired_layout.active_ranks),
@@ -2297,6 +2298,7 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
         target_topology,
         rank=args.rank,
         active_group=recovery_group,
+        sequence_parallel=getattr(args, "sequence_parallel", None),
         exchange_window_cap_bytes=getattr(
             args, "nonuniform_parallel_exchange_window_cap_mb", None
         ),
@@ -3321,7 +3323,8 @@ def train(
             # reset before recovery, max over the surviving world.
             if trace_memory:
                 memory_snapshot("first_ordinary_step", iteration, args.rank, get_active_nonuniform_parallel_runtime(),
-                                model, optimizer, role=peak_role)
+                                model, optimizer, old=old_storages, role=peak_role)
+                old_storages = None
             peak = torch.tensor(
                 [torch.cuda.max_memory_allocated()], dtype=torch.int64,
                 device=torch.cuda.current_device())
@@ -3413,7 +3416,6 @@ def train(
             peak_role = committed_state.role.value
             memory_snapshot("after_commit", iteration, args.rank, get_active_nonuniform_parallel_runtime(),
                             model, optimizer, old=old_storages, role=peak_role)
-            old_storages = None
         is_first_iteration = False
 
         # Evaluation.

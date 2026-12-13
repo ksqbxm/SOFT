@@ -140,11 +140,19 @@ T1_WORLD_S = {31: 1.95, 63: 2.11}
 T1_ABORT_S = (6.978714 + 7.112702) / 24  # slowest surviving ranks, twelve old PGs each
 
 
+# Stage A, per-rank maxima for one failed GPU. Abort includes peer wait.
+# The parallel-used measurement includes local object creation and warmup.
+STAGE_A_ABORT_S = {32: .813036, 64: .962089}
+STAGE_A_INIT_S = {32: 6.306235, 64: 8.426443}
+
+
 @lru_cache(maxsize=4)
-def _runtime_specs(layout):
+def _runtime_specs(layout, sequence_parallel):
     from megatron.core.nonuniform_parallel import NonuniformParallelRuntime
 
-    return NonuniformParallelRuntime._process_group_specs_by_namespace(layout.build_topology(untied_embeddings=True))
+    return NonuniformParallelRuntime._process_group_specs_by_namespace(
+        layout.build_topology(untied_embeddings=True), sequence_parallel
+    )
 
 
 @dataclass(frozen=True)
@@ -164,6 +172,7 @@ class RModel:
     defer_abort: bool = False
     parallel_abort: bool = False
     parallel_init: bool = False
+    sequence_parallel: bool | None = None
 
     def __post_init__(self):
         if not 0.0 <= self.rho_overlap <= 1.0:
@@ -203,8 +212,8 @@ class RModel:
             world_prior = T1_WORLD_S.get(active_count, delay_for(active_count))
         world_s = self.world_connect_s_by_size.get(active_count, world_prior)
 
-        before = _runtime_specs(source)
-        after = _runtime_specs(target)
+        before = _runtime_specs(source, self.sequence_parallel)
+        after = _runtime_specs(target, self.sequence_parallel)
         old = {(ns, ranks) for ns, specs in before.items() for ranks in specs}
         retained = set()
         if self.reuse_groups:
@@ -231,7 +240,19 @@ class RModel:
                     ready[rank] = end
             by_namespace[namespace] = max(ready.values(), default=0.)
         serial_s = fsum(by_namespace.values())
-        return dict(world_s=world_s, init_s=parallel_s if self.parallel_init else serial_s,
+        # The largest isolated communicator is only a lower bound. Use the
+        # matching probe as a contention prior, including for candidates with
+        # an idle GPU, without double-counting the active communicator.
+        width = len(source.active_ranks)
+        stage_a = (self.use_rccl_prior and self.sequence_parallel is False and not self.reuse_groups
+                   and len(source.replicas) == len(target.replicas) and width in STAGE_A_INIT_S)
+        init_s = parallel_s if self.parallel_init and self.sequence_parallel is not True else serial_s
+        if stage_a and self.parallel_init:
+            init_s = max(parallel_s, STAGE_A_INIT_S[width])
+        if stage_a and self.parallel_abort and critical_count:
+            abort_s = STAGE_A_ABORT_S[width]
+        return dict(world_s=world_s, init_s=init_s, stage_a_init_prior=stage_a and self.parallel_init,
+                    stage_a_abort_prior=stage_a and self.parallel_abort and bool(critical_count),
                     active_serial_s=by_namespace[_ACTIVE_PROCESS_GROUP_NAMESPACE],
                     serial_by_namespace_s=by_namespace, serial_init_s=serial_s, parallel_init_floor_s=parallel_s,
                     abort_rank=slowest, abort_count=critical_count, abort_per_group_s=abort_per_group,

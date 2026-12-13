@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
@@ -251,21 +252,37 @@ def _abort_retired_process_groups_async() -> None:
         retired = tuple(_NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS)
         _NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS.clear()
 
+    device = torch.cuda.current_device() if torch.cuda.is_available() else None
+    parallel = not _env_flag("NU_RECOVERY_SERIAL_ABORT")
+
+    def _abort_one(group: Any) -> None:
+        try:
+            if device is not None:
+                torch.cuda.set_device(device)
+            group.abort()
+        except Exception as exc:
+            # A dead peer can make the abort itself report an error.
+            print(f"nonuniform parallel retired group abort failed: {exc}", flush=True)
+
     def _abort_groups() -> None:
         abort_started = time.perf_counter()
         try:
-            for group in retired:
-                try:
-                    group.abort()
-                except Exception:
-                    # A dead peer can make the abort itself report an error;
-                    # teardown here is best-effort by design.
-                    pass
+            # Daemon children preserve the bounded join even if a dead peer
+            # hangs in abort. A ThreadPoolExecutor would block interpreter exit.
+            if parallel and len(retired) > 1:
+                workers = [threading.Thread(target=_abort_one, args=(group,), daemon=True) for group in retired]
+                for worker in workers:
+                    worker.start()
+                for worker in workers:
+                    worker.join()
+            else:
+                for group in retired:
+                    _abort_one(group)
         finally:
             print(
                 "nonuniform parallel retired process-group aborts finished in "
                 f"{(time.perf_counter() - abort_started) * 1e3:.1f} ms "
-                f"({len(retired)} group(s))",
+                f"({len(retired)} group(s), parallel={parallel})",
                 flush=True,
             )
             with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
@@ -342,11 +359,33 @@ def register_retained_recovery_group(group, snapshot, mapped):
     c10d._register_process_group(name, group)
 
 
+def _warm_recovery_groups(groups: list[tuple[tuple[int, ...], Any]]) -> None:
+    """Initialize local communicators concurrently after globally ordered registration."""
+    device = torch.cuda.current_device()
+    rank = get_nonuniform_parallel_logical_rank()
+
+    def warm(item: tuple[tuple[int, ...], Any]) -> None:
+        ranks, group = item
+        torch.cuda.set_device(device)
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            payload = torch.tensor([rank + 1], device="cuda", dtype=torch.int64)
+            dist.all_reduce(payload, group=group)
+            stream.synchronize()
+            if payload.item() != sum(r + 1 for r in ranks):
+                raise RuntimeError(f"incorrect recovery group warmup for {ranks}")
+
+    if groups:
+        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+            list(pool.map(warm, groups))
+
+
 def reconfigure_nonuniform_parallel_process_groups(
     old_topology: "NonuniformParallelTopology",
     new_topology: "NonuniformParallelTopology",
     *,
     force_recreate: bool = False,
+    sequence_parallel: bool | None = None,
 ) -> None:
     """Replace cached process groups whose topology membership changed.
 
@@ -355,8 +394,8 @@ def reconfigure_nonuniform_parallel_process_groups(
     survivor participating in the same global creation rounds.
     """
 
-    old_specs = NonuniformParallelRuntime._process_group_specs_by_namespace(old_topology)
-    new_specs = NonuniformParallelRuntime._process_group_specs_by_namespace(new_topology)
+    old_specs = NonuniformParallelRuntime._process_group_specs_by_namespace(old_topology, sequence_parallel)
+    new_specs = NonuniformParallelRuntime._process_group_specs_by_namespace(new_topology, sequence_parallel)
     obsolete = tuple(
         (namespace, ranks)
         for namespace, old_groups in old_specs.items()
@@ -395,6 +434,31 @@ def reconfigure_nonuniform_parallel_process_groups(
                 raise RuntimeError("retired process group abort exceeded 25s before rebuild")
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+    # Match the parallel-used probe on an unbound RCCL WORLD. A bound
+    # parent may split eagerly and must keep the original collective order.
+    if (
+        force_recreate
+        and sequence_parallel is False
+        and nonuniform_split_disabled()
+        and dist.get_backend() == "nccl"
+        and not _env_flag("NU_RECOVERY_SERIAL_WARMUP")
+    ):
+        rank = get_nonuniform_parallel_logical_rank()
+        pending = []
+        for namespace, specs in new_specs.items():
+            fresh = tuple(
+                ranks for ranks in specs if (namespace, ranks) not in _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE
+            )
+            created = _create_ordered_groups(fresh, namespace=namespace, lazy_init=True)
+            pending.extend((ranks, created[ranks]) for ranks in fresh if rank in ranks)
+        # Rendezvous on the generation-specific store before any warmup,
+        # including on ranks that only retained cached handles.
+        store = dist.distributed_c10d._get_default_store()
+        store.set(f"nu-warm-ready/{rank}", "1")
+        store.wait([f"nu-warm-ready/{r}" for r in active_group_ranks])
+        _warm_recovery_groups(pending)
+        return
+
     active_group = _create_ordered_groups(
         (active_group_ranks,),
         namespace=_ACTIVE_PROCESS_GROUP_NAMESPACE,
@@ -1076,6 +1140,7 @@ def _create_ordered_groups(
     *,
     namespace: str,
     batch_disjoint_groups: bool = False,
+    lazy_init: bool = False,
 ) -> dict[tuple[int, ...], Any]:
     """Create process groups in deterministic globally synchronized rounds.
 
@@ -1098,7 +1163,7 @@ def _create_ordered_groups(
     group_kwargs = {}
     if disable_split:
         group_kwargs["use_local_synchronization"] = False
-        if dist.get_backend() == "nccl":
+        if not lazy_init and dist.get_backend() == "nccl":
             # Eagerly init the child without supplying a parent for ncclCommSplit.
             group_kwargs["device_id"] = torch.device("cuda", torch.cuda.current_device())
 
@@ -1281,6 +1346,7 @@ class NonuniformParallelRuntime:
         return cls.from_topology(
             topology,
             rank=args.rank,
+            sequence_parallel=getattr(args, "sequence_parallel", None),
             exchange_window_cap_bytes=(
                 getattr(args, "nonuniform_parallel_exchange_window_cap_mb", None)
             ),
@@ -1294,6 +1360,7 @@ class NonuniformParallelRuntime:
         *,
         rank: int | None = None,
         active_group: Any | None = None,
+        sequence_parallel: bool | None = None,
         exchange_window_cap_bytes: int | None = None,
         exchange_ring_depth: int | None = None,
     ) -> "NonuniformParallelRuntime":
@@ -1340,7 +1407,7 @@ class NonuniformParallelRuntime:
             batch_disjoint_groups=True,
         )
         boundary_groups = _create_ordered_groups(
-            cls._boundary_group_specs(topology),
+            cls._boundary_group_specs(topology, sequence_parallel),
             namespace=_BOUNDARY_PROCESS_GROUP_NAMESPACE,
             batch_disjoint_groups=True,
         )
@@ -1447,21 +1514,20 @@ class NonuniformParallelRuntime:
         return _dedupe_rank_groups(tuple(groups))
 
     @staticmethod
-    def _boundary_group_specs(topology: NonuniformParallelTopology) -> tuple[tuple[int, ...], ...]:
-        """Separate communicators for each boundary, in replicated and SP modes."""
-
-        return tuple(sorted({
-            tuple(sorted(ranks))
-            for link in topology.stage_boundary_links
-            for ranks in (
-                (link.sender_rank, link.receiver_rank),
-                (*link.sender_tp_group, *link.receiver_tp_group),
-            )
-        }))
+    def _boundary_group_specs(
+        topology: NonuniformParallelTopology, sequence_parallel: bool | None = None,
+    ) -> tuple[tuple[int, ...], ...]:
+        """Omit full TP boundaries only on the validated non-SP path."""
+        groups = set()
+        for link in topology.stage_boundary_links:
+            groups.add(tuple(sorted((link.sender_rank, link.receiver_rank))))
+            if sequence_parallel is not False:
+                groups.add(tuple(sorted((*link.sender_tp_group, *link.receiver_tp_group))))
+        return tuple(sorted(groups))
 
     @staticmethod
     def _process_group_specs_by_namespace(
-        topology: NonuniformParallelTopology,
+        topology: NonuniformParallelTopology, sequence_parallel: bool | None = None,
     ) -> dict[str, tuple[tuple[int, ...], ...]]:
         """Return every cached process-group specification required by a topology."""
 
@@ -1471,7 +1537,9 @@ class NonuniformParallelRuntime:
             ),
             _RESHARD_PRE_PROCESS_GROUP_NAMESPACE: topology.tp_groups,
             _RESHARD_POST_PROCESS_GROUP_NAMESPACE: topology.tp_groups,
-            _BOUNDARY_PROCESS_GROUP_NAMESPACE: NonuniformParallelRuntime._boundary_group_specs(topology),
+            _BOUNDARY_PROCESS_GROUP_NAMESPACE: NonuniformParallelRuntime._boundary_group_specs(
+                topology, sequence_parallel
+            ),
             _ACTIVE_PROCESS_GROUP_NAMESPACE: (tuple(topology.layout.active_ranks),),
         }
 

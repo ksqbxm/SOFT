@@ -109,7 +109,10 @@ class RecoveryConstraintChecker:
         self.model_dims = model_dims
         self.global_batch_size = global_batch_size
         self.micro_batch_size = micro_batch_size
-        self.hbm_bytes_per_gpu = hbm_bytes_per_gpu
+        # The B7 model reserves 15% against underprediction. Report raw
+        # predicted peaks, comparing them to the reduced budget only here.
+        self.hbm_bytes_per_gpu = (None if hbm_bytes_per_gpu is None else
+                                  hbm_bytes_per_gpu * getattr(stage_memory_bytes, "hbm_budget_fraction", 1.0))
         self.stage_memory_bytes = stage_memory_bytes
 
     @property

@@ -16,7 +16,7 @@ all stages is the replica's compute time; the layout-level T_step is the
 max over replicas plus the exposed sync and residual terms (qmodel).
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
@@ -28,6 +28,8 @@ class ReplicaSimSpec:
     num_microbatches: int
     link_latency: float | tuple[float, ...] = 0.0
     backward_link_latency: tuple[float, ...] | None = None
+    # Sender can resume before receiver-local broadcast finishes.
+    relay_latency: tuple[float, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -43,19 +45,6 @@ class SimOp:
 class ReplicaSimResult:
     ops: tuple[tuple[SimOp, ...], ...]
     makespan: float
-
-
-def _stage_op_order(num_stages: int, stage: int, num_microbatches: int):
-    """The engine's per-stage op sequence (warmup, steady 1F1B, cooldown)."""
-    warmup = min(num_stages - stage - 1, num_microbatches)
-    steady = num_microbatches - warmup
-    order = [("fwd", m) for m in range(warmup)]
-    for i in range(steady):
-        order.append(("fwd", warmup + i))
-        order.append(("bwd", i))
-    for m in range(steady, num_microbatches):
-        order.append(("bwd", m))
-    return order
 
 
 def simulate_replica(spec: ReplicaSimSpec) -> ReplicaSimResult:
@@ -76,64 +65,45 @@ def simulate_replica(spec: ReplicaSimSpec) -> ReplicaSimResult:
     if b < 1:
         raise ValueError("num_microbatches must be >= 1")
 
-    orders = [
-        _stage_op_order(num_stages, stage, b) for stage in range(num_stages)
-    ]
-    completed: dict[tuple[int, str, int], float] = {}
+    relay = spec.relay_latency
+    if relay is None:
+        relay = tuple(min(fwd, bwd) for fwd, bwd in zip(links, backward_links))
+    if len(relay) != num_stages - 1:
+        raise ValueError("one relay latency required per pipeline boundary")
+
     per_stage = tuple([] for _ in range(num_stages))
-    pointers = [0] * num_stages
     clocks = [0.0] * num_stages
+    warmup = [min(num_stages - stage - 1, b) for stage in range(num_stages)]
 
-    def dependency(stage: int, kind: str) -> float | None:
-        """Ready time of the op this stage waits on, or None if unscheduled.
+    def compute(stage, kind, mb, tau):
+        start = clocks[stage]
+        clocks[stage] += tau
+        per_stage[stage].append(SimOp(stage, kind, mb, start, clocks[stage]))
 
-        Cross-stage dependencies carry the link latency; stage 0's first
-        forward and the last stage's own-forward backward carry none.
-        """
-        if kind == "fwd":
-            if stage == 0:
-                return 0.0
-            upstream = completed.get((stage - 1, "fwd", _next_mb(stage, "fwd")))
-            return None if upstream is None else upstream + links[stage - 1]
-        if stage == num_stages - 1:
-            own = completed.get((stage, "fwd", _next_mb(stage, "bwd")))
-            return None if own is None else own
-        downstream = completed.get((stage + 1, "bwd", _next_mb(stage, "bwd")))
-        return None if downstream is None else downstream + backward_links[stage]
+    # In warmup, send_forward waits for the matching recv_forward. Processing
+    # this wavefront by microbatch preserves the order of every endpoint.
+    for mb in range(warmup[0]):
+        for stage in range(num_stages - 1):
+            if mb >= warmup[stage]:
+                break
+            compute(stage, "fwd", mb, spec.per_stage_forward[stage])
+            begin = max(clocks[stage], clocks[stage + 1])
+            clocks[stage] = begin + relay[stage]
+            clocks[stage + 1] = begin + links[stage]
 
-    def _next_mb(stage: int, kind: str) -> int:
-        return orders[stage][pointers[stage]][1] if pointers[stage] < len(orders[stage]) else -1
+    # On edge s -> s+1 the forward of mb + warmup[s] is paired with
+    # the reverse transfer of mb. Both endpoints must post the exchange
+    # before either receives data. Duplex sends share a start time, not
+    # two serialized link delays. In cooldown only the gradient travels.
+    for mb in range(b):
+        for stage in reversed(range(num_stages)):
+            forward = mb + warmup[stage]
+            if forward < b:
+                compute(stage, "fwd", forward, spec.per_stage_forward[stage])
+            if stage + 1 < num_stages:
+                begin = max(clocks[stage], clocks[stage + 1])
+                clocks[stage] = begin + backward_links[stage]
+                clocks[stage + 1] = begin + (links[stage] if forward < b else relay[stage])
+            compute(stage, "bwd", mb, spec.per_stage_backward[stage])
 
-    # ops[(stage, kind, microbatch)] pending; iterate to fixpoint: each pass
-    # executes every stage's next op whose dependency is already scheduled.
-    total_ops = sum(len(order) for order in orders)
-    done = 0
-    while done < total_ops:
-        progressed = False
-        for stage in range(num_stages):
-            while pointers[stage] < len(orders[stage]):
-                kind, microbatch = orders[stage][pointers[stage]]
-                dep = dependency(stage, kind)
-                if dep is None:
-                    break  # upstream not scheduled yet
-                tau = (
-                    spec.per_stage_forward[stage]
-                    if kind == "fwd"
-                    else spec.per_stage_backward[stage]
-                )
-                start = max(clocks[stage], dep)
-                end = start + tau
-                per_stage[stage].append(
-                    SimOp(stage=stage, kind=kind, microbatch=microbatch,
-                          start=start, end=end)
-                )
-                completed[(stage, kind, microbatch)] = end
-                clocks[stage] = end
-                pointers[stage] += 1
-                done += 1
-                progressed = True
-        assert progressed, "schedule deadlocked (dependency cycle)"
-
-    makespan = max(op.end for ops in per_stage for op in ops)
-    return ReplicaSimResult(ops=tuple(tuple(ops) for ops in per_stage),
-                            makespan=makespan)
+    return ReplicaSimResult(ops=tuple(tuple(ops) for ops in per_stage), makespan=max(clocks))

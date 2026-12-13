@@ -23,6 +23,10 @@ from megatron.core.recovery_decision.model_shape import ModelShape, stage_param_
 from megatron.core.recovery_decision.simulator import ReplicaSimSpec, simulate_replica
 
 
+# Existing cold-start link prior, kept separate from calibrated P2P traffic.
+DEFAULT_GRADIENT_BYTES_PER_S = 25.6e9
+
+
 @dataclass(frozen=True)
 class WorkloadSpec:
     """Anchor workload for FLOPs accounting."""
@@ -32,6 +36,9 @@ class WorkloadSpec:
     model_shape: ModelShape
     activation_bytes_per_element: int = 2
     sequence_parallel: bool = False
+    # At timer level 2 each backward-compute stop drains the device, including
+    # gradient work enqueued by the last-microbatch hook before a PP send.
+    synchronize_backward: bool = False
 
 
 @dataclass(frozen=True)
@@ -122,7 +129,8 @@ class BoundaryTransport:
 
 
 def gradient_finish(
-    layout: NonuniformParallelLayout, ready: list[tuple[float, ...]], model: ModelShape, bandwidth: float | None
+    layout: NonuniformParallelLayout, ready: list[tuple[float, ...]], model: ModelShape, bandwidth: float | None,
+    backward_hops: list[tuple[float, ...]] | None = None,
 ) -> list[list[float]]:
     """Approximate the cross-layout critical path of FP32 gradient reductions.
 
@@ -152,6 +160,12 @@ def gradient_finish(
         for index, stage in enumerate(owners):
             if stage.layer_start == start:
                 positions[index] -= 1
+                prev = positions[index]
+                if backward_hops is not None and prev >= 0:
+                    # Retain existing slack. Do not add the complete local
+                    # wait to an upstream stage which was still computing.
+                    row = clocks[index]
+                    row[prev] = max(row[prev], row[prev + 1] + backward_hops[index][prev])
         end = start
     return clocks
 
@@ -239,7 +253,7 @@ class QModel:
             worst = max(worst, replica.num_microbatches * stage_lb)
         return worst
 
-    def boundary_s(self, sender: ReplicaStage, receiver: ReplicaStage) -> float:
+    def boundary_s(self, sender: ReplicaStage, receiver: ReplicaStage, *, relay_only: bool = False) -> float:
         local = sender.leader_rank // self.node_size == receiver.leader_rank // self.node_size
         latency = self.link_latency_us if local else self.inter_node_link_latency_us
         if self.boundary_transport is None:
@@ -247,7 +261,8 @@ class QModel:
         w = self.workload
         nbytes = w.seq_length * w.micro_batch_size * w.model_shape.hidden_size * w.activation_bytes_per_element
         return self.boundary_transport.one_way_us(
-            nbytes, sender.tp_size, receiver.tp_size, local, latency, self.link_latency_us, w.sequence_parallel
+            nbytes, sender.tp_size, 1 if relay_only and not w.sequence_parallel else receiver.tp_size,
+            local, latency, self.link_latency_us, w.sequence_parallel
         ) * 1e-6
 
     def _stage_ready(self, layout: NonuniformParallelLayout) -> list[tuple[float, ...]]:
@@ -273,6 +288,7 @@ class QModel:
             spec = ReplicaSimSpec(
                 per_stage_forward=tuple(taus_f), per_stage_backward=tuple(taus_b),
                 num_microbatches=replica.num_microbatches, link_latency=links, backward_link_latency=backward_links,
+                relay_latency=tuple(self.boundary_s(left, right, relay_only=True) for left, right in boundaries),
             )
             if spec not in ready:
                 ready[spec] = tuple(ops[-1].end for ops in simulate_replica(spec).ops)
@@ -283,11 +299,25 @@ class QModel:
         """Max 1F1B makespan before gradient synchronization."""
         return max(map(max, self._stage_ready(layout)))
 
+    def synchronized_ready(self, layout, ready):
+        """Propagate device-wide diagnostic waits through the last backward pass."""
+        hops = None
+        if self.workload.synchronize_backward:
+            hops = [
+                tuple(
+                    self.boundary_s(downstream, stage)
+                    + self.tau_of(stage, first=i == 0, last=False)[1]
+                    for i, (stage, downstream) in enumerate(zip(rep.stages, rep.stages[1:]))
+                )
+                for rep in layout.replicas
+            ]
+        return gradient_finish(layout, ready, self.workload.model_shape, self.grad_bytes_per_s, hops)
+
     def step_components(self, layout: NonuniformParallelLayout) -> dict[str, float]:
         """Return additive seconds, exposing only sync beyond the slowest replica."""
         ready = self._stage_ready(layout)
         compute = max(map(max, ready))
-        synced = gradient_finish(layout, ready, self.workload.model_shape, self.grad_bytes_per_s)
+        synced = self.synchronized_ready(layout, ready)
         finish = max(map(max, synced))
         return dict(compute_s=compute, cross_layout_sync_s=finish - compute,
                     baseline_sync_s=self.rho_sync * self.c_sync_s, residual_s=self.t_residual_s)

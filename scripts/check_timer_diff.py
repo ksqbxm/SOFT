@@ -12,8 +12,8 @@ from build_calibration_library import section_comm
 from e1_fit import records
 from megatron.core.recovery_decision.layout_gen import layout_from_spec
 from megatron.core.recovery_decision.model_shape import QWEN3_8B_SHAPE
-from megatron.core.recovery_decision.qmodel import (BoundaryTransport,
-                                                    gradient_finish)
+from megatron.core.recovery_decision.qmodel import (
+    DEFAULT_GRADIENT_BYTES_PER_S, BoundaryTransport, gradient_finish)
 from megatron.core.recovery_decision.simulator import (ReplicaSimSpec,
                                                        simulate_replica)
 
@@ -56,14 +56,15 @@ def audit_run(run, comm):
                 phases.append(tuple(taus))
             nodes = [min(r["rank"] for r in stages[stage, "fwd"]) // 8 for stage in range(step["local_pp_size"])]
             widths = [stages[i, "fwd"][0]["tp"] for i in range(len(nodes))]
-            def link(src, dst):
+            def link(src, dst, relay_only=False):
                 local = nodes[src] == nodes[dst]
                 latency = comm["link_intra_us" if local else "link_inter_us"]
-                return transport.one_way_us(nbytes, widths[src], widths[dst], local, latency,
+                return transport.one_way_us(nbytes, widths[src], 1 if relay_only else widths[dst], local, latency,
                                             comm["link_intra_us"], False)
             forward = tuple(link(i, i + 1) for i in range(len(nodes) - 1))
             backward = tuple(link(i + 1, i) for i in range(len(nodes) - 1))
-            sim = simulate_replica(ReplicaSimSpec(*phases, step["num_microbatches"], forward, backward))
+            relay = tuple(link(i, i + 1, True) for i in range(len(nodes) - 1))
+            sim = simulate_replica(ReplicaSimSpec(*phases, step["num_microbatches"], forward, backward, relay))
             ready.append(tuple(ops[-1].end * 1e-6 for ops in sim.ops))
             stages_spec = []
             for i, width in enumerate(widths):
@@ -73,11 +74,12 @@ def audit_run(run, comm):
             specs.append((replica_id, step["num_microbatches"], stages_spec))
         wall = max(clocks.values())
         synced = gradient_finish(layout_from_spec(specs), ready, QWEN3_8B_SHAPE,
-                                 comm.get("gradient_bytes_per_s", comm["p2p_inter_bytes_per_s"]))
+                                 comm.get("gradient_bytes_per_s", DEFAULT_GRADIENT_BYTES_PER_S))
         accounted = max(map(max, synced)) * 1e6
         ratios.append(accounted / wall)
         residuals.append(wall - accounted)
     return dict(hw_digest=context["hw_digest"], boundary_transport_accounted=True, gradient_sync_accounted=True,
+                rendezvous_accounted=True,
                 steps=len(ratios),
                 median_compute_ratio=median(ratios), median_wall_minus_compute_us=median(residuals))
 

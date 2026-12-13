@@ -450,7 +450,7 @@ def test_pg_rebuild_drains_retired_groups_before_allocation(timed_out):
 
     thread = SimpleNamespace(join=lambda timeout: calls.append(("join", timeout)), is_alive=lambda: timed_out)
     scope = dict(
-        NonuniformParallelRuntime=SimpleNamespace(_process_group_specs_by_namespace=lambda x: x),
+        NonuniformParallelRuntime=SimpleNamespace(_process_group_specs_by_namespace=lambda x, sp: x),
         _destroy_cached_process_groups=lambda keys: None,
         _ACTIVE_PROCESS_GROUP_NAMESPACE="active",
         dist=SimpleNamespace(is_initialized=lambda: False),

@@ -301,18 +301,25 @@ def drop_damaged(source, failed):
         yield canonical_spec(remaining)
 
 
-def _cost_split(groups, num_layers, stage_cost):
+def _cost_split(groups, num_layers, stage_cost, caps=None):
     # tau is affine and increasing in layer count. Assign the cheapest
     # possible next layer until all layers are placed (minimax bottleneck).
     layers = [1] * len(groups)
     def cost(i, n):
         return stage_cost(n, len(groups[i]), i == 0, i == len(groups) - 1)
-    next_layer = [(cost(i, 2), i) for i in range(len(groups))]
+    if caps is None:
+        caps = [num_layers] * len(groups)
+    if min(caps) < 1 or sum(caps) < num_layers:
+        return None
+    next_layer = [(cost(i, 2), i) for i, cap in enumerate(caps) if cap >= 2]
     heapq.heapify(next_layer)
     for _ in range(num_layers - len(groups)):
         _, index = next_layer[0]
         layers[index] += 1
-        heapq.heapreplace(next_layer, (cost(index, layers[index] + 1), index))
+        if layers[index] == caps[index]:
+            heapq.heappop(next_layer)
+        else:
+            heapq.heapreplace(next_layer, (cost(index, layers[index] + 1), index))
     return max(cost(i, n) for i, n in enumerate(layers)), layers
 
 
@@ -334,7 +341,7 @@ def shrink_idle(source, failed, legal_tps, ranks_per_node):
     yield canonical_spec(base)
 
 
-def cost_repartitions(source, failed, legal_tps, ranks_per_node, stage_cost, stop, keep=8):
+def cost_repartitions(source, failed, legal_tps, ranks_per_node, stage_cost, stop, keep=8, layer_caps=None):
     """Rank bounded layer/width orderings by their service-time bottleneck."""
     damaged_ids = {r.replica_id for r in source.replicas if not failed.isdisjoint(r.ranks)}
     shrunk = next(shrink_idle(source, failed, legal_tps, ranks_per_node), None)
@@ -364,10 +371,14 @@ def cost_repartitions(source, failed, legal_tps, ranks_per_node, stage_cost, sto
                         break
                     ordered = direction[offset:] + direction[:offset]
                     widths = tuple(map(len, ordered))
-                    if widths in seen:
+                    caps = layer_caps(ordered) if layer_caps else None
+                    if (widths, caps) in seen:
                         continue
-                    seen.add(widths)
-                    bottleneck, layers = _cost_split(ordered, source.num_layers, stage_cost)
+                    seen.add((widths, caps))
+                    split = _cost_split(ordered, source.num_layers, stage_cost, caps)
+                    if split is None:
+                        continue
+                    bottleneck, layers = split
                     changed = (rid, mb, tuple(_stages_for_groups(ordered, layers)))
                     candidate = spec[:index] + (changed,) + spec[index + 1:]
                     if candidate in ranked or len(ranked) < keep:

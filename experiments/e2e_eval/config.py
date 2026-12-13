@@ -41,7 +41,7 @@ INTERVALS = (600, 1800, 3600, 7200, 30960, 78480)
 
 
 RECOVERY_PROBE_ENV = ("NU_DISABLE_GRAD_OVERLAP", "NU_B7_REPLAY_RANK13", "NU_RECOVERY_KINETO", "NU_RECOVERY_REUSE_GROUPS",
-                      "NU_RECOVERY_DEFER_ABORT")
+                      "NU_RECOVERY_DEFER_ABORT", "NU_RECOVERY_SERIAL_ABORT", "NU_RECOVERY_SERIAL_WARMUP")
 
 
 def actual_intervals(world):
@@ -442,6 +442,10 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
 
 def validate_train_argv(spec: dict, args: list[str]) -> None:
     """Check actual worker argv, including --option=value spellings."""
+    if "index_cache_policy" in spec:
+        cache = [i for i, token in enumerate(args) if token.partition("=")[0] == "--data-cache-path"]
+        if len(cache) != 1 or args[cache[0]:cache[0]+2] != ["--data-cache-path", INDEX_CACHE]:
+            raise ValueError("evaluation requires the shared GPTDataset index cache")
     if spec["method"] != "soft":
         return
     options = [token.partition("=")[0] for token in args]
