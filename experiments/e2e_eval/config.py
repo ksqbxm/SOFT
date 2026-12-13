@@ -12,6 +12,7 @@ from pathlib import Path
 SCHEMA_VERSION = 3
 ATOMIC = "atomic256"
 ATOMIC_VERSION = 4
+P3_MODES = {"p3-pp4": 4, "p3-pp8": 8}
 PAPER_CKPT_INTERVAL = 20
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146"
@@ -110,6 +111,8 @@ def external_dir(value: str | Path) -> Path:
 
 
 def run_window(mode, case):
+    if mode in P3_MODES and case == "no_fault":
+        return [], 20, 0
     if mode == ATOMIC and case in CASES:
         # Native iteration counts already committed steps.
         if case == "continuous4":
@@ -156,12 +159,15 @@ def initial_layer_ranges(model: dict) -> list[list[int]]:
     return [list(pair) for pair in zip(bounds, bounds[1:])]
 
 
-def layout(model: dict, world: int, *, ranges=None) -> dict:
+def layout(model: dict, world: int, *, ranges=None, gbs=None) -> dict:
     """Emit the production v2 schema with contiguous physical replicas."""
     tp, pp = model["tp"], model["pp"]
     ranges = ranges or initial_layer_ranges(model)
+    replicas = world // (tp * pp)
+    if gbs is not None and (gbs <= 0 or gbs % replicas):
+        raise ValueError("initial GBS must divide evenly across replicas")
     return {"version": 2, "replicas": [
-        {"replica_id": d, "num_microbatches": 16, "stages": [
+        {"replica_id": d, "num_microbatches": 16 if gbs is None else gbs // replicas, "stages": [
             {"layers": ranges[p], "tp_size": tp,
              "ranks": list(range(d * tp * pp + p * tp, d * tp * pp + (p + 1) * tp))}
             for p in range(pp)]}
@@ -186,6 +192,10 @@ def snapshot_dir(spec):
 
 def model_preset(name: str, world: int, mode="formal") -> dict:
     model = MODELS[name]
+    if mode in P3_MODES:
+        if name != "32b" or world != 256:
+            raise ValueError("P3 requires 32b on 256 devices")
+        return dict(model, tp=8, pp=P3_MODES[mode])
     if world == 256:
         tp, pp = (4, 4) if mode == ATOMIC and name == "8b" else TOPOLOGY_256[name]
         return dict(model, tp=tp, pp=pp)
@@ -207,6 +217,13 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
     """Check batch, head, layer and fault invariants without GPU imports."""
     atomic = spec["mode"] == ATOMIC
     m, world = spec["model"], spec["world_size"]
+    feasibility = spec["mode"] in P3_MODES
+    if feasibility and (spec["method"] != "soft" or spec["case_id"] != "no_fault" or spec["faults"]
+                        or spec.get("diagnostic") is not False or spec.get("overlap_grad_reduce") is not False
+                        or spec.get("recovery_calibration_mode") != "build" or spec.get("image") != IMAGE
+                        or spec.get("repeat_id") != 0 or spec.get("env") != ENV
+                        or "reference_mtti_s" not in spec or "index_cache_policy" not in spec):
+        raise ValueError("P3 only permits one uncalibrated no-fault feasibility run with production flags")
     if world not in WORLD_SIZES or (world == 32 and spec["mode"] == "formal") or spec["method"] not in ("soft", "ckpt_restart"):
         raise ValueError("unsupported world size or method")
     if m != model_preset(spec["model_name"], world, spec["mode"]):
@@ -233,7 +250,7 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
                                      or spec["pin_resihp"] not in ("equal", "optimal", "top1")):
             raise ValueError("invalid ResiHP layout pin")
     if spec.get("index_cache_policy", "require") != "require" and not (
-            spec["index_cache_policy"] == "build" and (comparison or (spec.get("diagnostic") and spec["mode"] == "smoke"))):
+            spec["index_cache_policy"] == "build" and (feasibility or comparison or (spec.get("diagnostic") and spec["mode"] == "smoke"))):
         raise ValueError("building missing indices requires an explicit smoke diagnostic or ResiHP comparison")
     legacy = historical and "reference_mtti_s" not in spec
     expected_env = dict(ENV)
@@ -257,7 +274,7 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
                 or type(spec.get("diagnostic")) is not bool):
             raise ValueError("invalid MTTI or initial layer ranges")
         if spec.get("recovery_calibration_mode") not in ("require", "build") or (
-                spec["mode"] != "smoke" and (spec["recovery_calibration_mode"] != "require" or spec.get("diagnostic"))):
+                not feasibility and spec["mode"] != "smoke" and (spec["recovery_calibration_mode"] != "require" or spec.get("diagnostic"))):
             raise ValueError("formal evaluation requires calibration and timers off")
         if not atomic and spec["env"] != expected_env:
             raise ValueError("worker environment differs from evaluation settings")
@@ -271,7 +288,7 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
     tp, pp = m["tp"], m["pp"]
     if any(x % tp for x in (m["heads"], m["groups"], m["hidden"], m["ffn"])):
         raise ValueError("model dimensions must divide TP")
-    if m["layers"] % pp or world % (tp * pp) or spec["gbs"] != 16 * world // (tp * pp):
+    if m["layers"] % pp or world % (tp * pp) or spec["gbs"] != (128 if feasibility else 16 * world // (tp * pp)):
         raise ValueError("invalid initial layout / batch")
     _, end, interval = run_window(spec["mode"], spec["case_id"])
     if spec["train_iters"] != end or spec["checkpoint_interval"] != interval:
@@ -342,7 +359,7 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
              donor_report: bool = False) -> Path:
     """Generate a de-duplicated matrix; JSON files are also valid YAML."""
     output = external_dir(output)
-    if world not in WORLD_SIZES or repeats < 1 or mode not in ("formal", "smoke", ATOMIC):
+    if world not in WORLD_SIZES or repeats < 1 or mode not in ("formal", "smoke", ATOMIC, *P3_MODES):
         raise ValueError("invalid world size, repeats or mode")
     if (output / "manifest.json").exists():
         raise FileExistsError("manifest already exists; choose a new output directory")
@@ -370,7 +387,8 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                     run_id = f"{method}-{name}-{case}-r{repeat}"
                     faults = fault_trace(m, world, case, mode, fault_seed)
                     spec = dict(schema_version=version, run_id=run_id, method=method, model_name=name,
-                                model=m, world_size=world, gbs=16 * world // (m["tp"] * m["pp"]),
+                                model=m, world_size=world,
+                                gbs=128 if mode in P3_MODES else 16 * world // (m["tp"] * m["pp"]),
                                 repeat_id=repeat, mode=mode, case_id=case, seed=seed, faults=faults,
                                 fault_seed=fault_seed, checkpoint_interval=interval, train_iters=end,
                                 recompute=name in ("14b", "32b"),
@@ -397,7 +415,7 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                     spec["config_id"] = digest(spec)
                     directory = output / "configs" / run_id
                     write_json(directory / "spec.json", spec)
-                    write_json(directory / "layout.json", layout(m, world, ranges=spec["initial_layer_ranges"]))
+                    write_json(directory / "layout.json", layout(m, world, ranges=spec["initial_layer_ranges"], gbs=spec["gbs"]))
                     if faults:
                         write_json(directory / "faults.json", {"inject_faults": True, "faults": [
                             {"iteration": e["iteration"], "kill_ranks": e["kill_ranks"]} for e in faults]})
@@ -482,6 +500,10 @@ def validate_train_argv(spec: dict, args: list[str]) -> None:
     options = [token.partition("=")[0] for token in args]
     overlap_option = "--nonuniform-overlap-grad-reduce"
     formal = spec["mode"] != "smoke"
+    if spec["mode"] in P3_MODES:
+        validate_spec(spec)
+        if any(flag in options for flag in ("--nonuniform-parallel-prototype-elastic-config", "--save", "--load")):
+            raise ValueError("P3 cannot inject faults or access checkpoints")
     if formal and (spec.get("overlap_grad_reduce") is not False or spec.get("comparison_overlap", "off") != "off"
                    or "--overlap-grad-reduce" in options):
         raise ValueError("regenerate the formal spec and launch with gradient overlap off")
@@ -511,7 +533,8 @@ def validate_train_argv(spec: dict, args: list[str]) -> None:
             raise ValueError(f"expected one {key}")
         i = options.index(key)
         value = args[i].split("=", 1)[1] if "=" in args[i] else (args[i + 1] if i + 1 < len(args) else None)
-        if value != expected or (key == "--recovery-calibration-mode" and spec["mode"] != "smoke" and value != "require"):
+        if value != expected or (key == "--recovery-calibration-mode" and formal
+                                 and spec["mode"] not in P3_MODES and value != "require"):
             raise ValueError(f"{key} conflicts with the evaluation spec")
 
 

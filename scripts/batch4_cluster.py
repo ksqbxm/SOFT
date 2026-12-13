@@ -46,7 +46,8 @@ CONSTRUCTION = ("serial-all", "parallel-all", "serial-used", "parallel-used", "t
 ABORT = ("control", "parallel-abort", "defer-abort", "parallel-defer-abort")
 PHASE_A = ("groups", "c5", "s15", "b7")
 COMPARISONS = {"baseline32": 4, "prod32": 4, "prod64": 8, "pin-resihp": 4, "pin-top1": 4}
-NODE_COUNTS = dict(groups=8, c5=8, s15=4, b7=4, calibration=2, **COMPARISONS)
+CHAIN_PARTS = {"cal14": 2, "node0-check": 2, "t3-14b": 1, "p3-cpu": 1, "p3-pp4": 32, "p3-pp8": 32}
+NODE_COUNTS = dict(groups=8, c5=8, s15=4, b7=4, calibration=2, **COMPARISONS, **CHAIN_PARTS)
 
 
 def parse_parts(value):
@@ -135,8 +136,11 @@ class Collection:
         self.root = new_output(args.output, self.dry)
         self.plan, self.failures = [], {}
         self.overlap = getattr(args, "overlap", "off")
-        self.library = (getattr(args, "calibration_root", None) or self.root / "calibration/library").resolve()
         self.baseline_s = None
+        self.chain = bool(CHAIN_PARTS.keys() & set(args.only))
+        name = "cal14" if self.chain else "calibration"
+        self.library = (getattr(args, "calibration_root", None) or self.root / name / "library").resolve()
+        self.node0 = (getattr(args, "node0_verified", None) or self.root / "node0-check/verified.json").resolve()
         count = max(NODE_COUNTS[part] for part in args.only)
         if not self.dry:
             for path in (ROOT, self.root):
@@ -150,7 +154,7 @@ class Collection:
             self.nodes = getattr(args, "preview_nodes", None) or [f"node{i}" for i in range(count)]
         else:
             self.job, self.nodes, _ = preflight.select_idle(
-                self.root, count, args.jobid, args.nodelist)
+                self.root, count, args.jobid, args.nodelist, **({"excluded": ()} if self.chain else {}))
             print("TRUE_IDLE", self.job, self.nodes, flush=True)
             write_json(self.root / "source.json", dict(source=source_identity(), nodes=self.nodes))
 
@@ -158,6 +162,8 @@ class Collection:
         hosts = ",".join(self.nodes[:count])
         name = f"soft-b4-{self.job}-{len(self.plan)}"
         variables = dict(ENV, BATCH4_HOSTS=hosts)
+        if self.chain:
+            name += f"-{os.getpid()}"
         endpoint = None
         if command[0] == "torchrun" or command[:2] == ("scripts/e1_grid.py", "worker"):
             endpoint = Path(str(log) + ".rdzv.json")
@@ -172,6 +178,8 @@ class Collection:
                 "python3", str(Path(__file__).resolve()), "node", str(log),
                 self.nodes[0] if endpoint else "-", *docker[:docker.index(IMAGE)], "-e", "SLURMD_NODENAME", IMAGE, "python3",
                 "scripts/batch4_cluster.py", "worker", *map(str, command)]
+        if variables.get("ROCR_VISIBLE_DEVICES") == "":
+            argv.insert(1, "--gres=none")
         self.plan.append(dict(log=str(log), argv=argv))
         if not self.dry:
             log.parent.mkdir(exist_ok=True, parents=True)
@@ -189,8 +197,9 @@ class Collection:
 
     def calibration_repeat(self, path, run):
         nodes = 2 if "-2n-" in path.parent.name else 1
+        base = run.parents[2]
         for attempt in (1, 2):
-            trial = run if attempt == 1 else self.root / "calibration/retry" / path.parent.name / run.name
+            trial = run if attempt == 1 else base / "retry" / path.parent.name / run.name
             self.step(nodes, trial / "train.log", "scripts/e1_grid.py", "worker", path, trial, "--iters", 10,
                       env={"SOFT_INDEX_CACHE_POLICY": self.index_cache_policy})
             if self.dry:
@@ -206,19 +215,22 @@ class Collection:
                 continue
             if attempt == 2:
                 # Retain both sets of rank files. Never reuse a rendezvous marker.
-                rejected = self.root / "calibration/rejected" / path.parent.name / run.name
+                rejected = base / "rejected" / path.parent.name / run.name
                 rejected.parent.mkdir(parents=True, exist_ok=True)
                 run.rename(rejected)
                 trial.rename(run)
             (run / "done").touch(exist_ok=False)
             return
 
-    def calibration(self):
-        out = self.root / "calibration"
+    def calibration(self, part="calibration"):
+        large = part == "cal14"
+        out = self.root / part
         grid = "scripts/e1_grid.py"
-        self.step(1, out / "generate.log", grid, "generate", out / "grid", "--hbm-gib", 36, "--reduced")
-        paths = [out / "grid" / name / "layout.json"
-                 for name in ("fitting-1n-A", "fitting-2n-B", "fitting-2n-C", "holdout-2n-D")]
+        self.step(1, out / "generate.log", grid, "generate", out / "grid", "--hbm-gib", 36, "--reduced",
+                  *(("--model", "14b") if large else ()))
+        names = ([f"fitting-2n-14b-{suffix}" for suffix in "ABCD"] + ["holdout-2n-14b-E"] if large else
+                 ["fitting-1n-A", "fitting-2n-B", "fitting-2n-C", "holdout-2n-D"])
+        paths = [out / "grid" / name / "layout.json" for name in names]
         if not self.dry and list(map(Path, (out / "layouts.txt").read_text().splitlines())) != paths:
             raise ValueError("unexpected reduced calibration grid")
         for path in paths:
@@ -228,7 +240,8 @@ class Collection:
         self.step(1, out / "fit.log", "scripts/e1_fit.py", "--root", out)
         probes = out / "probes"
         bw, pg = probes / "p2p_bw.json", probes / "pg_cost.log"
-        self.step(2, probes / "bw.log", "torchrun", "multi/check_nodes/probe_p2p_bw.py", "--output", bw)
+        self.step(2, probes / "bw.log", "torchrun", "multi/check_nodes/probe_p2p_bw.py", "--output", bw,
+                  *(("--hidden-size", 5120, "--mbytes", 20) if large else ()))
         self.step(2, pg, "torchrun", "multi/check_nodes/probe_pg_cost.py")
         self.step(1, out / "timer.log", "scripts/check_timer_diff.py", "--root", out, "--p2p-bw-json", bw)
         self.step(1, out / "build.log", "scripts/build_calibration_library.py",
@@ -340,7 +353,7 @@ class Collection:
         print(name, flush=True)
         try:
             function(*args)
-        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError, StopIteration) as error:
+        except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError, StopIteration) as error:
             self.failures[name] = str(error) or type(error).__name__
             print(name, "failed", error, file=sys.stderr)
             if isinstance(error, launcher.CleanupError):
@@ -366,6 +379,9 @@ def archive(root, part):
         for path in sorted(paths):
             relative = path.relative_to(root)
             if set(relative.parts).intersection(("data_cache", "snapshots")):
+                continue
+            if part in CHAIN_PARTS and ((path.suffix == ".log" and path.name != "pg_cost.log")
+                                        or "attempts" in relative.parts):
                 continue
             if path.is_file() and not path.is_symlink():
                 bundle.add(path, arcname=str(relative), recursive=False)
@@ -396,6 +412,7 @@ def main():
     parser.add_argument("--soft-only", action="store_true", help="skip the two native S15 checkpoint controls")
     parser.add_argument("--donor-report", action="store_true", help="measure donor gradient waits for prod32")
     parser.add_argument("--calibration-root", type=Path, help="existing successful calibration/library for standalone runs")
+    parser.add_argument("--node0-verified", type=Path, help="verified.json from an independent node0-check")
     parser.add_argument("--overlap", choices=("off", "ask"), default="off",
                         help="production and pins use off; S15 diagnostics still run both settings")
     parser.add_argument("--build-missing-index", action="store_true",
@@ -404,6 +421,19 @@ def main():
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--checked-run", action="store_true")
     args = parser.parse_args()
+    if CHAIN_PARTS.keys() & set(args.only):
+        if not set(args.only) <= CHAIN_PARTS.keys() or args.output is None:
+            parser.error("select only chain stages and specify a fresh output root")
+        if args.calibration_root and "cal14" in args.only or args.node0_verified and "node0-check" in args.only:
+            parser.error("use the new stage outputs or explicit prior inputs, not both")
+        if not args.dry_run and source_identity()["dirty"]:
+            parser.error("a clean checkout is required")
+        if "t3-14b" in args.only:
+            earlier = args.only[:args.only.index("t3-14b")]
+            if not args.calibration_root and "cal14" not in earlier:
+                parser.error("T3 needs --calibration-root or a preceding cal14 stage")
+            if not args.node0_verified and "node0-check" not in earlier:
+                parser.error("T3 needs --node0-verified or a preceding node0-check")
     if args.donor_report and "prod32" not in args.only:
         parser.error("--donor-report requires prod32")
     comparisons = [name for name in args.only if name in COMPARISONS]
@@ -447,7 +477,7 @@ def main():
 
 
 def dataset_preflight(suite, parts):
-    if {"c5", "b7", "s15", "calibration", *COMPARISONS}.intersection(parts):
+    if {"c5", "b7", "s15", "calibration", "cal14", "p3-pp4", "p3-pp8", *COMPARISONS}.intersection(parts):
         log = suite.root / "preflight" / "helpers.log"
         print("Checking dataset helpers in the training image", log, flush=True)
         suite.step(1, log, "experiments/e2e_eval/dataset_helpers.py")
@@ -464,8 +494,12 @@ def run_matrix(suite, parts):
         write_json(suite.root / part / "collection.json", report)
         if not suite.dry:
             print(part, "FAILED" if failed else "OK", round(report["elapsed_s"], 1), "s", flush=True)
+            if failed and part in CHAIN_PARTS:
+                from scripts.chain_stages import failure_excerpt
+
+                failure_excerpt(suite.root / part)
             archive(suite.root, part)
-            if part == "calibration" and failed:
+            if failed and (part == "calibration" or part in CHAIN_PARTS):
                 break
     if suite.failures:
         raise SystemExit(f"Failed: {list(suite.failures)}")
@@ -474,6 +508,12 @@ def run_matrix(suite, parts):
 def run_part(suite, part):
     if part == "calibration":
         suite.collect("calibration", suite.calibration)
+    elif part == "cal14":
+        suite.collect(part, suite.calibration, part)
+    elif part in CHAIN_PARTS:
+        from scripts.chain_stages import collect
+
+        suite.collect(part, collect, suite, part)
     elif part in COMPARISONS:
         pins = {"pin-resihp": ("equal", "optimal"), "pin-top1": ("top1",)}.get(part, (None,))
         for pin in pins:

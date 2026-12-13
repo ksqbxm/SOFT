@@ -55,6 +55,12 @@ def _recovery_hbm_bytes_per_gpu() -> float:
     return min(budget, prealloc_gib * 2**30) if prealloc_gib > 0 else budget
 
 
+def _planner_hbm_limit(library) -> float:
+    """Apply the chain cap once, independently of the 8B B7 estimator."""
+    budget = _recovery_hbm_bytes_per_gpu()
+    return min(budget, 30.6 * 2**30) if library.get("model_name") == "14b" else budget
+
+
 def _validate_vocab_padding(args, layout) -> None:
     if getattr(args, "tokenizer_type", None) not in _LOCAL_TP_PADDED_TOKENIZERS:
         return
@@ -660,7 +666,7 @@ def _planner_decision(source_layout, failed, args, param_schema, budget_ms):
         hazard=stack.hazard,
         bw_lb=stack.bw_lb,
         legal_tps=stack.legal_tps,
-        hbm_bytes_per_gpu=_recovery_hbm_bytes_per_gpu(),
+        hbm_bytes_per_gpu=_planner_hbm_limit(library_data),
         stage_memory_bytes=_memory_estimator(args, source_layout, library_data),
         config=SearchConfig(
             budget_ms=budget_ms, max_evaluations=DEFAULT_MAX_EVALUATIONS, calibration=calibration_note,
@@ -672,7 +678,7 @@ def _planner_decision(source_layout, failed, args, param_schema, budget_ms):
     selected = next(row for row in decision.outcome.candidates
                     if row["layout"] == decision.new_layout.to_dict() and row["J"] == decision.outcome.best.j)
     print(json.dumps(dict(
-        event="recovery_search", truncated=decision.outcome.truncated,
+        event="recovery_search", truncated=decision.outcome.truncated, failed_ranks=sorted(failed),
         selected=dict(target=selected["layout"], **{k: selected[k] for k in (
             "predicted_peak_bytes", "predicted_step_s", "microbatches", "Q", "R", "J", "MTTI", "calibration",
         )}),
@@ -723,12 +729,22 @@ def install_recovery_engine(*, args, runtime):
     recovery HBM budget.
     """
     engine_name = str(getattr(args, "recovery_engine", ENGINE_STUB) or ENGINE_STUB)
-    # Launch-configuration fail-fast, both engines (checks only).
+    # Only a verified agent-owned store may outlive a sibling worker on node zero.
+    verified = False
+    proof = os.environ.get("SOFT_CHAIN_NODE0_RECEIPT")
+    library = getattr(args, "recovery_calibration_data", None) or {}
+    if proof and engine_name == ENGINE_PLANNER and library.get("model_name") == "14b":
+        from pathlib import Path
+
+        from experiments.e2e_eval.node0_evidence import checked_probe
+
+        verified = int(os.environ.get("LOCAL_WORLD_SIZE", "0")) == 8 and checked_probe(Path(proof))
     validate_fault_schedule(
         _scheduled_faults(args),
         iterations_to_skip=getattr(args, "iterations_to_skip", None),
         eval_iters=getattr(args, "eval_iters", 0),
         eval_interval=getattr(args, "eval_interval", None),
+        verified_agent_store=verified,
     )
     _validate_vocab_padding(args, runtime.topology.layout)
     if engine_name == ENGINE_STUB:
@@ -761,7 +777,7 @@ def install_recovery_engine(*, args, runtime):
             stage.num_layers, first=stage.layer_start == 0, last=stage.layer_end == layout.num_layers,
             model=shape,
         ) * shape.bytes_factor / stage.tp_size,
-        hbm_bytes_per_gpu=_recovery_hbm_bytes_per_gpu(),
+        hbm_bytes_per_gpu=_planner_hbm_limit(library),
         ranks_per_node=int(os.environ.get("LOCAL_WORLD_SIZE", 8)),
     )
     # Structural chain walk (permissive by construction): every scheduled

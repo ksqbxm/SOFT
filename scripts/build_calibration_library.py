@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the 8B planner library from measured E1, link and process-group artifacts."""
+"""Build a planner library from measured E1, link and process-group artifacts."""
 import argparse
 import json
 import math
@@ -82,6 +82,20 @@ def build(args):
     fit = read_json(args.e1_fit_json)
     timer = read_json(args.timer_diff_json)
     p2p = read_json(args.p2p_bw_json)
+    is_14b = fit.get("model_name") == "14b"
+    if is_14b:
+        from e1_grid import IMAGE, model_dims
+
+        dims = model_dims("14b")
+        if (not fit.get("reduced") or fit.get("diagnostic_priors") is not None
+                or fit["num_microbatches"] != 16 or fit["overlap_grad_reduce"] is not False
+                or fit["timing_log_level"] != 2 or fit["recompute_granularity"] != "full"
+                or fit["hardware_env"] != p2p["hw_env"] or fit["image"] != IMAGE
+                or p2p["world"] != 16 or p2p.get("mbytes") != 20 or args.recovery_measurement
+                or any(row.get("model_name") != "14b" or row["steps"] != 7 for row in timer.values())):
+            raise ValueError("expected independent 14B grid with full recompute and 20 MiB P2P measurements")
+    else:
+        dims = args
     if fit["hw_digest"] != hw or not timer or any(row["hw_digest"] != hw for row in timer.values()):
         raise ValueError("grid and build fingerprints must match")
     if not all(row.get("boundary_transport_accounted") and row.get("gradient_sync_accounted")
@@ -94,9 +108,9 @@ def build(args):
                 raise ValueError(f"incomplete compute fit: {phase}.{key}")
             if key == "theta_us_per_layer" and min(values.values()) <= 0:
                 raise ValueError(f"nonpositive layer cost: {phase}")
-    fingerprint = _model_fingerprint(args)
+    fingerprint = _model_fingerprint(dims)
     if fit["model_fingerprint"] != fingerprint:
-        raise ValueError("runtime model fingerprint differs from the 8B calibration target")
+        raise ValueError("runtime model fingerprint differs from the calibration target")
     world = defaultdict(list)
     for probe in [p2p, *(read_json(p) for p in args.world_probe_json)]:
         expected_env = {key: os.environ.get(key, "") for key in
@@ -136,11 +150,13 @@ def build(args):
         n, seconds = next(iter(rec["recovery_step_s_by_size"].items()))
         rec.update(recovery_step_world_size=int(n), recovery_step_s=seconds)
     if fit.get("reduced"):
-        from e1_grid import REDUCED, reduced_layout
+        from e1_grid import REDUCED, REDUCED_14B, reduced_layout
 
-        expected = {f"raw/{name}/r{i}" for name in REDUCED if name.startswith("fitting-") for i in (1, 2)}
-        holdout = timer.pop("raw/holdout-2n-D/r1")
-        if set(timer) != expected or p2p.get("boundary_payload_bytes") != 2**24 or set(
+        grid = REDUCED_14B if is_14b else REDUCED
+        expected = {f"raw/{name}/r{i}" for name in grid if name.startswith("fitting-") for i in (1, 2)}
+        holdout_name, = [name for name in grid if name.startswith("holdout-")]
+        holdout = timer.pop(f"raw/{holdout_name}/r1")
+        if set(timer) != expected or p2p.get("boundary_payload_bytes") != 2048 * dims.hidden_size * 2 or set(
                 p2p.get("boundary_broadcast_us", {})) != {"2", "4", "8"}:
             raise ValueError("missing reduced E1 fit run or TP2/4/8 activation broadcasts")
     data = dict(version=CALIBRATION_LIBRARY_VERSION, hw_digest=hw, model_fingerprint=fingerprint,
@@ -153,23 +169,38 @@ def build(args):
                 sources=[str(p) for p in (args.e1_fit_json, args.timer_diff_json, args.p2p_bw_json,
                                          args.pg_cost_log, *args.world_probe_json, *args.recovery_measurement)])
     if fit.get("reduced"):
-        # Score the unseen pipeline with the actual planner and frozen A/B/C
+        # Score the unseen pipeline with the actual planner and frozen training
         # residual. Training timers exclude optimizer and the commit barrier.
-        context = SimpleNamespace(**dict(vars(args), global_batch_size=32, bf16=True,
-                                         timing_log_level=2, overlap_grad_reduce=True))
+        context = SimpleNamespace(**dict(vars(dims), global_batch_size=16 if is_14b else 32, bf16=True,
+                                         timing_log_level=2, overlap_grad_reduce=not is_14b))
         cold = _cold_start_stack(context, survivors=16)
         calibrated, _ = _apply_calibration_overrides(cold, data)
-        layout = reduced_layout("holdout-2n-D")
+        layout = reduced_layout(holdout_name)
         measured = holdout["median_wall_us"] * 1e-6
         predicted = calibrated.qmodel.t_hat(layout)
         data.update(diagnostic_priors=fit["diagnostic_priors"],
-                    reduced_holdout=dict(layout="holdout-2n-D", observed_profile_s=measured,
+                    reduced_holdout=dict(layout=holdout_name, observed_profile_s=measured,
                                          cold_s=cold.qmodel.t_hat(layout), predicted_s=predicted,
                                          relative_q_error=measured / predicted - 1))
+    if is_14b:
+        data.update(
+            model_name="14b", hardware_env=fit["hardware_env"], image=fit["image"],
+            workload=dict(vars(dims), nodes=2, dp=1, global_batch_size=16, bf16=True,
+                          timing_log_level=2, overlap_grad_reduce=False, sequence_parallel=False),
+            provenance=dict(compute="measured_14b", boundary_transport="measured_20_mib",
+                            pipeline_residual="fitted_14b_A_to_D", group_sizes_measured=[2, 4, 8],
+                            world_sizes_measured=sorted(map(int, world)), other_group_and_world_sizes="prior",
+                            dp_gradient_sync="prior", cross_layout_sync="prior",
+                            recovery_step="prior", abort="prior", memory="prior"),
+            holdout_stage_median_relative_error=fit["holdout_stage_median_relative_error"],
+        )
     args.root.mkdir(exist_ok=True, parents=True)
     path = args.root / f"calibration_{fingerprint}_{hw}.json"
     with tempfile.NamedTemporaryFile("w", dir=args.root, delete=False, encoding="utf-8") as tmp:
         json.dump(data, tmp, allow_nan=False, sort_keys=True, indent=2)
+    # NamedTemporaryFile defaults to 0600. The host controller may run under
+    # a different UID from the container that produced this non-secret fit.
+    os.chmod(tmp.name, 0o644)
     os.replace(tmp.name, path)
     return path
 
@@ -183,7 +214,7 @@ if __name__ == "__main__":
     parser.add_argument("--world-probe-json", type=Path, action="append", default=[])
     parser.add_argument("--recovery-measurement", type=Path, action="append", default=[])
     parser.add_argument("--root", type=Path, default=REPO_ROOT / "experiments/e2e_eval/calibration")
-    # Only the 8B context has an E1 producer in this batch.
+    # Historical grids have no model_name field. 14B uses the fit's explicit target.
     parser.set_defaults(num_layers=36, hidden_size=4096, ffn_hidden_size=12288,
                         num_attention_heads=32, kv_channels=128, num_query_groups=8,
                         padded_vocab_size=152064, seq_length=2048, micro_batch_size=1, impl="local")

@@ -14,7 +14,7 @@ import sys
 import time
 from pathlib import Path
 
-from config import (ATOMIC, DATA, ROOT, TOKENIZER, read_json,
+from config import (ATOMIC, DATA, P3_MODES, ROOT, TOKENIZER, read_json,
                     validate_train_argv, write_json)
 
 
@@ -166,6 +166,11 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             effective = get_args()
             if "overlap_grad_reduce" in spec and effective.overlap_grad_reduce is not False:
                 raise ValueError("formal evaluation requires effective overlap_grad_reduce=False")
+            if spec.get("mode") in P3_MODES:
+                if (effective.timing_log_level != 0 or effective.global_batch_size != 128
+                        or effective.micro_batch_size != 1 or effective.train_iters != 20
+                        or getattr(effective, "nonuniform_parallel_profile_timers", False)):
+                    raise ValueError("P3 requires 20 steps, GBS128, MBS1, timers and profiling off")
             if "comparison_overlap" in spec:
                 if (effective.overlap_grad_reduce != (spec["comparison_overlap"] == "on")
                         or effective.timing_log_level != 0
@@ -187,7 +192,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                           "eod_mask_loss", "reset_position_ids", "reset_attention_mask",
                           "init_method_std", "fp16", "bf16", "accumulate_allreduce_grads_in_fp32",
                           "main_params_dtype", "main_grads_dtype", "exp_avg_dtype", "exp_avg_sq_dtype")
-                if "comparison_overlap" in spec:
+                if "comparison_overlap" in spec or spec.get("mode") in P3_MODES:
                     fields += ("overlap_grad_reduce", "timing_log_level", "nonuniform_parallel_profile_timers")
                 evidence = dict(input_sha256=fingerprint_inputs(), runtime=recorder.runtime_identity,
                                 effective_model={k: str(getattr(effective, k, None)) for k in fields})
@@ -196,6 +201,11 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                 write_json(Path(spec["output_dir"]) / "evidence.json", evidence)
             pending["previous_commit"] = time.perf_counter()
             ready_metrics = {}
+            if spec.get("mode") in P3_MODES:
+                import torch
+                ready_metrics.update(setup_peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+                                     setup_peak_reserved_bytes=torch.cuda.max_memory_reserved())
+                torch.cuda.reset_peak_memory_stats()
             if spec.get("mode") == ATOMIC and attempt["attempt"]:
                 if any(getattr(effective, flag, False) for flag in ("no_load_optim", "no_load_rng", "finetune")):
                     raise ValueError("restart must restore optimizer, scheduler and RNG")
@@ -276,7 +286,9 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             wall = now - pending["previous_commit"]
             recorder.emit("commit", **dict(state, duration_s=wall - pending["saved_s"]), commit_interval_s=wall,
                           train_step_s=state["duration_s"], consumed_samples=int(get_args().consumed_train_samples),
-                          peak_allocated_bytes=torch.cuda.max_memory_allocated())
+                          peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+                          **({"peak_reserved_bytes": torch.cuda.max_memory_reserved()}
+                             if spec.get("mode") in P3_MODES else {}))
             pending.update(previous_commit=now, saved_s=0.0, step=None)
             if spec.get("mode") == ATOMIC and rank == 0 and iteration == spec["train_iters"]:
                 write_json(Path(attempt["directory"]) / "terminal_commit.json", {"iteration": iteration}, fsync=True)

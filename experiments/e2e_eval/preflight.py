@@ -26,7 +26,7 @@ def allocation(table, count, jobid=None):
     return str(job), size, hosts
 
 
-def idle_nodes(output, expected, count):
+def idle_nodes(output, expected, count, *, excluded=BLACKLIST):
     states = {}
     for line in output.splitlines():
         parts = line.split()
@@ -35,7 +35,7 @@ def idle_nodes(output, expected, count):
         states[parts[0]] = parts[1]
     if set(states) != set(expected):
         raise ValueError("check_idle did not report the selected allocation exactly once")
-    idle = sorted(node for node in states if states[node] == "TRUE_IDLE" and node not in BLACKLIST)
+    idle = sorted(node for node in states if states[node] == "TRUE_IDLE" and node not in excluded)
     if len(idle) < count:
         raise ValueError(f"only {len(idle)} eligible idle nodes; need {count}")
     return idle[:count]
@@ -46,7 +46,7 @@ def idle_command(job, hosts, count):
             "--ntasks-per-node=1", "python3", IDLE_SCRIPT]
 
 
-def select_idle(run, count, jobid, nodelist):
+def select_idle(run, count, jobid, nodelist, *, excluded=BLACKLIST):
     table = subprocess.check_output(["squeue", "-h", "-u", getpass.getuser(), "-t", "RUNNING",
                                      "-o", "%i %D %N"], text=True)
     job, size, hosts = allocation(table, count, jobid)
@@ -62,7 +62,7 @@ def select_idle(run, count, jobid, nodelist):
                                                   stderr=result.stderr, exit_code=result.returncode))
     if result.returncode:
         raise ValueError(f"check_idle exited {result.returncode}")
-    return job, idle_nodes(result.stdout, nodes, count), argv
+    return job, idle_nodes(result.stdout, nodes, count, excluded=excluded), argv
 
 
 def devices(table):

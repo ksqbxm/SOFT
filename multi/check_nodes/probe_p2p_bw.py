@@ -99,6 +99,7 @@ def _enqueue_matmul_backlog(stream, iterations=200):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mbytes", type=int, default=512)
+    parser.add_argument("--hidden-size", type=int, choices=(4096, 5120), default=4096)
     parser.add_argument("--reps", type=int, default=3)
     parser.add_argument("--output", default="p2p_bw.json")
     parser.add_argument("--world-only", action="store_true")
@@ -197,9 +198,9 @@ def main():
                 args.mbytes / 1024 / (ms / 1e3), 3
             )
 
-    # Full-sized training activation for the fixed 8b calibration grid
-    # (2048 tokens x 4096 hidden x BF16). Warm the subgroup before sampling.
-    activation = torch.empty(2048 * 4096, device="cuda", dtype=torch.bfloat16)
+    # Full-sized training activation for the selected calibration grid
+    # (2048 tokens x hidden size x BF16). Warm the subgroup before sampling.
+    activation = torch.empty(2048 * args.hidden_size, device="cuda", dtype=torch.bfloat16)
     result["boundary_payload_bytes"] = activation.numel() * activation.element_size()
     result["boundary_broadcast_us"] = {}
     # --- broadcast primitive ------------------------------------------------

@@ -444,6 +444,31 @@ def add_step_metrics(m, commits):
         stage["gbs_consistent"] = all(e["gbs_consistent"] for e in rows) if rows else None
 
 
+def planner_observations(search, commits, events, start, end, active):
+    """Bind a coordinator prediction to this fault's observed steady steps and rank peaks."""
+    selected = search["selected"]
+    ranks = {r for rep in selected["target"]["replicas"] for s in rep["stages"] for r in s["ranks"]}
+    if ranks != set(active):
+        raise ValueError("controller prediction differs from the installed active ranks")
+    peaks = {}
+    for row in events:
+        if (row["event"] == "commit" and row["rank"] in ranks and start < row["iteration"] <= end):
+            rank = row["rank"]
+            peaks[rank] = max(peaks.get(rank, 0), row["peak_allocated_bytes"])
+    if set(peaks) != ranks:
+        raise ValueError("missing per-rank peak after recovery")
+    peak_rank = min(peaks, key=lambda r: (-peaks[r], r))
+    # Recovery is start+1. Exclude both aftermath commits, retain the raw window.
+    window = [c["commit_interval_s"] for c in commits if start + 3 < c["iteration"] <= end
+              and c["batch_verified"] and not c["recovery"] and not c["replay"]]
+    observed = statistics.median(window) if 5 <= len(window) <= 10 else None
+    predicted = selected["predicted_step_s"]
+    return dict(predicted_step_s=predicted, predicted_peak_bytes=selected["predicted_peak_bytes"],
+                observed_step_s=observed, step_relative_error=predicted / observed - 1 if observed else None,
+                peak_allocated_bytes_by_rank=peaks, peak_rank=peak_rank,
+                headroom_30_6_gib=30.6 - peaks[peak_rank] / 2**30, headroom_36_gib=36 - peaks[peak_rank] / 2**30)
+
+
 def parse_attempts(run: Path, spec: dict):
     """Reconstruct training only after a run passed preflight."""
     events, issues = read_events(run)
@@ -625,6 +650,17 @@ def parse_attempts(run: Path, spec: dict):
                 issues.append(f"idle ranks contradict active or failed ranks for event {k}")
             if any(e["active_ranks"] != rec["active_ranks"] for e in decisions):
                 issues.append(f"inconsistent active ranks for event {k}")
+            searches = [e for e in native["events"] if e["event"] == "recovery_search"
+                        and set(e.get("failed_ranks", ())) == targets]
+            if searches and spec["model_name"] == "14b":
+                try:
+                    search, = searches
+                    stop = (spec["faults"][k + 1]["iteration"] if k + 1 < len(spec["faults"])
+                            else spec["train_iters"])
+                    rec.update(planner_observations(search, commits, events, f["iteration"], stop,
+                                                    rec["active_ranks"]))
+                except (KeyError, ValueError, TypeError) as error:
+                    issues.append(f"invalid planner evidence at event {k}: {error}")
         start_seq = {e["rank"]: e["sequence"] for e in starts}
         explicit_abort = highwater == f["iteration"] and any(
             e["event"] == "error"

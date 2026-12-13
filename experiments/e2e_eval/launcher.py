@@ -93,7 +93,8 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
     if spec["config_id"] != digest({k: v for k, v in spec.items() if k != "config_id"}):
         raise ValueError("spec fingerprint mismatch")
     validate_spec(spec)
-    if read_json(spec_path.with_name("layout.json")) != layout(spec["model"], spec["world_size"], ranges=spec["initial_layer_ranges"]):
+    if read_json(spec_path.with_name("layout.json")) != layout(
+            spec["model"], spec["world_size"], ranges=spec["initial_layer_ranges"], gbs=spec["gbs"]):
         raise ValueError("layout does not match spec")
     if spec["faults"] and read_json(spec_path.with_name("faults.json")) != {
         "inject_faults": True, "faults": [{k: e[k] for k in ("iteration", "kill_ranks")} for e in spec["faults"]]

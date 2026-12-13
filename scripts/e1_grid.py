@@ -1,4 +1,4 @@
-"""Generate and launch the 8B E1 stage-service grid inside the training container."""
+"""Generate and launch the 8B or 14B E1 stage-service grid inside the training container."""
 import argparse
 import json
 import os
@@ -28,14 +28,44 @@ REDUCED = {
     "fitting-2n-C": [(8, 12), (8, 24)],
     "holdout-2n-D": [(1, 2), (1, 3), (2, 6), (4, 9), (8, 16)],
 }
+REDUCED_14B = {
+    "fitting-2n-14b-A": [(1, 1), (2, 4), (8, 24), (4, 10), (1, 1)],
+    "fitting-2n-14b-B": [(2, 4), (1, 2), (1, 4), (2, 10), (8, 16), (2, 4)],
+    "fitting-2n-14b-C": [(8, 17), (4, 13), (4, 10)],
+    "fitting-2n-14b-D": [(4, 9), (4, 9), (8, 22)],
+    "holdout-2n-14b-E": [(1, 2), (1, 3), (2, 6), (4, 11), (8, 18)],
+}
+
+
+def model_dims(model_name: str) -> SimpleNamespace:
+    """Expected tokenizer-padded architecture used by both the fit and the planner."""
+    m = MODELS[model_name]
+    return SimpleNamespace(num_layers=m["layers"], hidden_size=m["hidden"], ffn_hidden_size=m["ffn"],
+                           num_attention_heads=m["heads"], num_query_groups=m["groups"], kv_channels=m["kv"],
+                           padded_vocab_size={"8b": 152064, "14b": 152576}[model_name],
+                           recompute_granularity="full" if model_name == "14b" else None,
+                           seq_length=2048, micro_batch_size=1, impl="local")
+
+
+def e1_shape(model_name):
+    dims = model_dims(model_name)
+    return qwen3_8b_shape(hidden_size=dims.hidden_size, num_attention_heads=dims.num_attention_heads,
+                          num_query_groups=dims.num_query_groups, kv_channels=dims.kv_channels,
+                          ffn_hidden_size=dims.ffn_hidden_size, vocab_size=dims.padded_vocab_size,
+                          recompute_full=dims.recompute_granularity == "full")
 
 
 def reduced_layout(name):
-    """Pack a single 36-layer replica with no cross-node TP groups."""
-    stages = REDUCED[name]
+    """Pack a single replica with no cross-node TP groups."""
+    is_14b = name in REDUCED_14B
+    stages = (REDUCED_14B if is_14b else REDUCED)[name]
     ranks = {}
     start = 0
-    for i, (tp, _) in sorted(enumerate(stages), key=lambda r: -r[1][0]):
+    # In each 14B layout the TP8 group fills one node. Pack the other node
+    # in stage order so the first stage leads on rank zero even for TP1.
+    order = (sorted(enumerate(stages), key=lambda r: (r[1][0] == 8) != (stages[0][0] == 8))
+             if is_14b else sorted(enumerate(stages), key=lambda r: -r[1][0]))
+    for i, (tp, _) in order:
         ranks[i] = range(start, start + tp)
         start += tp
     # Megatron broadcasts do_train from global rank 0. In E1 only the
@@ -50,16 +80,17 @@ def reduced_layout(name):
     for i, (tp, count) in enumerate(stages):
         spec.append((start, start + count, tp, ranks[i]))
         start += count
-    return layout_from_spec([(0, 32, spec)])
+    return layout_from_spec([(0, 16 if is_14b else 32, spec)])
 
 
-def generate_reduced(root, hbm_gib):
-    """Check the B7 activation envelope with zero prior-state residency."""
+def generate_reduced(root, hbm_gib, model_name="8b"):
+    """Check the model's activation envelope with zero prior-state residency."""
     paths = []
-    for name in REDUCED:
+    for name in (REDUCED_14B if model_name == "14b" else REDUCED):
         layout = reduced_layout(name)
         replica, = layout.replicas
-        estimator = replica_stage_memory_estimator(qwen3_8b_shape(), 36, source=layout, resident_fraction=0)
+        estimator = replica_stage_memory_estimator(
+            e1_shape(model_name), MODELS[model_name]["layers"], source=layout, resident_fraction=0)
         peak = max(estimator.for_replica_stage(s, replica) for s in replica.stages)
         if peak > hbm_gib * 2**30:
             raise ValueError(f"{name}: estimated {peak / 2**30:.3f} GiB exceeds {hbm_gib} GiB")
@@ -99,21 +130,29 @@ def worker(layout, run, iters):
     os.environ.update(ENV)
     raw = json.loads(layout.read_text())
     nodes = sum(s["tp_size"] for r in raw["replicas"] for s in r["stages"]) // 8
-    spec = dict(model=dict(MODELS["8b"], tp=1, pp=1), gbs=32, method="soft",
-                recompute=False, mode="smoke", diagnostic=True, seed=1234, faults=[],
+    is_14b = layout.parent.name in REDUCED_14B
+    reduced = is_14b or layout.parent.name in REDUCED
+    model_name = "14b" if is_14b else "8b"
+    spec = dict(model=dict(MODELS[model_name], tp=1, pp=1), gbs=16 if is_14b else 32, method="soft",
+                recompute=is_14b, mode="smoke", diagnostic=True, seed=1234, faults=[],
                 train_iters=iters, recovery_calibration_mode="build",
                 recovery_mtti_seconds=1800 * 256 // (8 * nodes))
-    if layout.parent.name in REDUCED:
+    if is_14b:
+        spec["env"] = {"NU_DISABLE_GRAD_OVERLAP": "1"}
+    if reduced:
         check()
         if raw != reduced_layout(layout.parent.name).to_dict() or iters != 10:
             raise ValueError("reduced E1 requires the designated layout and ten iterations")
         spec["index_cache_policy"] = os.environ.setdefault("SOFT_INDEX_CACHE_POLICY", "require")
     args = train_argv(spec, layout.parent, run)
     if layout.parent.name in REDUCED:
-        args += ["--nonuniform-overlap-grad-reduce", "on", "--nonuniform-parallel-profile-timers-warmup", "3"]
+        args += ["--nonuniform-overlap-grad-reduce", "on"]
+    if reduced:
+        args += ["--nonuniform-parallel-profile-timers-warmup", "3"]
     # The normal tokenizer pads to the layout's TP LCM. Keep the 8b anchor
     # fixed even when calibration deliberately varies that LCM.
-    args += ["--padded-vocab-size", "152064"]
+    if not is_14b:
+        args += ["--padded-vocab-size", "152064"]
     args[args.index("--nonuniform-parallel-profile-timers-output") + 1] = str(run / "profile.jsonl")
     run.mkdir(parents=True, exist_ok=True)
     rank = int(os.environ["SLURM_PROCID"])
@@ -121,8 +160,12 @@ def worker(layout, run, iters):
         context = dict(hw_digest=hw_digest(seq_length=2048, micro_batch_size=1),
                        compile_disable=os.environ["TORCH_COMPILE_DISABLE"], nodes=nodes,
                        layout=layout.parent.name, argv=args, image=IMAGE)
-        if layout.parent.name in REDUCED:
+        if reduced:
             context["stages"] = raw["replicas"][0]["stages"]
+        if is_14b:
+            context.update(model_name=model_name, num_microbatches=spec["gbs"],
+                           hardware_env={k: os.environ.get(k, "") for k in
+                                         ("HSA_OVERRIDE_GFX_VERSION", "DTK_VERSION", "TORCH_COMPILE_DISABLE")})
         (run / "context.json").write_text(json.dumps(context, indent=2), encoding="utf-8")
     endpoint = os.environ.get("SOFT_STORE_ENDPOINT", run / "rendezvous.json")
     cmd = agent_command(sys.executable, endpoint, os.environ["MASTER_ADDR"], nodes, rank,
@@ -137,13 +180,17 @@ if __name__ == "__main__":
     grid.add_argument("root", type=Path)
     grid.add_argument("--hbm-gib", type=float, required=True)
     grid.add_argument("--reduced", action="store_true")
+    grid.add_argument("--model", choices=("8b", "14b"), default="8b")
     launch = sub.add_parser("worker")
     launch.add_argument("layout", type=Path)
     launch.add_argument("run", type=Path)
     launch.add_argument("--iters", type=int, default=10)
     opts = parser.parse_args()
     if opts.cmd == "generate":
-        paths = (generate_reduced if opts.reduced else generate)(opts.root.resolve(), opts.hbm_gib)
+        if opts.model == "14b" and not opts.reduced:
+            parser.error("14B E1 requires --reduced")
+        paths = (generate_reduced(opts.root.resolve(), opts.hbm_gib, opts.model) if opts.reduced
+                 else generate(opts.root.resolve(), opts.hbm_gib))
         (opts.root.parent / "layouts.txt").write_text("\n".join(paths) + "\n", encoding="utf-8")
     else:
         worker(opts.layout.resolve(), opts.run.resolve(), opts.iters)

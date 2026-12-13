@@ -10,8 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Megatron-LM"))
 
 from build_calibration_library import section_comm
 from e1_fit import records
+from e1_grid import e1_shape
 from megatron.core.recovery_decision.layout_gen import layout_from_spec
-from megatron.core.recovery_decision.model_shape import QWEN3_8B_SHAPE
 from megatron.core.recovery_decision.qmodel import (
     DEFAULT_GRADIENT_BYTES_PER_S, BoundaryTransport, gradient_finish)
 from megatron.core.recovery_decision.simulator import (ReplicaSimSpec,
@@ -23,8 +23,10 @@ def audit_run(run, comm):
     transport = BoundaryTransport(comm["p2p_intra_bytes_per_s"], comm["p2p_inter_bytes_per_s"],
                                   {int(tp): us for tp, us in comm.get("boundary_broadcast_us", {}).items()},
                                   comm.get("boundary_payload_bytes", 0))
-    # This audit replays the same fixed BF16 8b workload as e1_grid.
-    nbytes = 2048 * 4096 * 2
+    shape = e1_shape(context.get("model_name", "8b"))
+    nbytes = 2048 * shape.hidden_size * 2
+    if context.get("model_name") == "14b" and comm.get("boundary_payload_bytes") != nbytes:
+        raise ValueError("14B timer audit needs 20 MiB activation broadcasts")
     by_step = defaultdict(list)
     for row in records(run, context):
         if row["kind"] in ("stage_service", "step"):
@@ -53,7 +55,7 @@ def audit_run(run, comm):
                     if not service or len(service) != step["num_microbatches"] * service[0]["tp"]:
                         raise ValueError(f"{run}: incomplete {phase} service at step {iteration}, stage {stage}")
                     taus.append(median(r["duration_us"] for r in service
-                                       if "stages" not in context or r["microbatch"] != 31))
+                                       if "stages" not in context or r["microbatch"] != r["num_microbatches"] - 1))
                 phases.append(tuple(taus))
             nodes = [min(r["rank"] for r in stages[stage, "fwd"]) // 8 for stage in range(step["local_pp_size"])]
             widths = [stages[i, "fwd"][0]["tp"] for i in range(len(nodes))]
@@ -75,12 +77,13 @@ def audit_run(run, comm):
             specs.append((replica_id, step["num_microbatches"], stages_spec))
         wall = max(clocks.values())
         walls.append(wall)
-        synced = gradient_finish(layout_from_spec(specs), ready, QWEN3_8B_SHAPE,
+        synced = gradient_finish(layout_from_spec(specs), ready, shape,
                                  comm.get("gradient_bytes_per_s", DEFAULT_GRADIENT_BYTES_PER_S))
         accounted = max(map(max, synced)) * 1e6
         ratios.append(accounted / wall)
         residuals.append(wall - accounted)
-    return dict(hw_digest=context["hw_digest"], boundary_transport_accounted=True, gradient_sync_accounted=True,
+    return dict(hw_digest=context["hw_digest"], model_name=context.get("model_name", "8b"),
+                boundary_transport_accounted=True, gradient_sync_accounted=True,
                 rendezvous_accounted=True,
                 steps=len(ratios), median_wall_us=median(walls),
                 median_compute_ratio=median(ratios), median_wall_minus_compute_us=median(residuals))
@@ -92,7 +95,7 @@ if __name__ == "__main__":
     parser.add_argument("--p2p-bw-json", required=True, type=Path)
     args = parser.parse_args()
     comm = section_comm(json.loads(args.p2p_bw_json.read_text()))
-    # Reduced D is never used to set the residual. Preserve the original
+    # Reduced holdouts are never used to set the residual. Preserve the original
     # complete grid's holdout audit when no historical prior was imported.
     path = args.root / "e1_fit.json"
     fit = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}

@@ -332,11 +332,12 @@ def validate_fault_schedule(
     iterations_to_skip: Iterable[int] | None,
     eval_iters: int | None,
     eval_interval: int | None,
+    verified_agent_store: bool = False,
 ) -> None:
     """Refuse fault schedules the recovery experiment cannot run.
 
-    - No fault may kill rank 0; under torchrun no rank on node0 either (the
-      c10d store lives there).
+    - Rank 0 must survive. Other workers on the store node may only exit
+      after checking that the agent owns the rendezvous independently.
     - A fault fires after ``iteration`` completed steps, so ``iteration >= 1``;
       the last completed step ``iteration`` and the recovery step
       ``iteration + 1`` must not be skipped iterations.
@@ -352,7 +353,7 @@ def validate_fault_schedule(
     for index, event in enumerate(faults):
         if 0 in event.kill_ranks:
             raise ValueError(f"faults[{index}].kill_ranks must not contain rank 0")
-        if torchrun:
+        if torchrun and not verified_agent_store:
             node0 = sorted(rank for rank in event.kill_ranks if rank // local_world_size == 0)
             if node0:
                 raise ValueError(
