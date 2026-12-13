@@ -15,6 +15,7 @@ ATOMIC_VERSION = 4
 PAPER_CKPT_INTERVAL = 20
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146"
+INDEX_CACHE = "/public/home/qianyj1/harry/lxh/e2e_runs/data_cache"
 TOKENIZER = "/public/home/qianyj1/yuhui/models/Qwen3-8B"
 DATA = "/public/home/qianyj1/yuhui/data/qwen-alpaca/alpaca_text_document"
 MODELS = {
@@ -210,6 +211,9 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
         raise ValueError("unsupported world size or method")
     if m != model_preset(spec["model_name"], world, spec["mode"]):
         raise ValueError("model differs from the reference topology or dimensions")
+    if spec.get("index_cache_policy", "require") != "require" and not (
+            spec["index_cache_policy"] == "build" and spec.get("diagnostic") and spec["mode"] == "smoke"):
+        raise ValueError("building missing indices requires an explicit smoke diagnostic")
     legacy = historical and "reference_mtti_s" not in spec
     expected_env = dict(ENV)
     if spec.get("diagnostic") and not legacy and spec["mode"] == "smoke" and spec["method"] == "soft":
@@ -311,7 +315,8 @@ def parallel_identity(spec):
 def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "formal",
              models: tuple = tuple(MODELS), methods: tuple = METHODS, cases: tuple = CASES,
              seed: int = 1234, fault_seed: int = 1234, reference_mtti_s: int = 1800,
-             calibration_mode: str = "require", diagnostic: bool = False, s15_overlap=None) -> Path:
+             calibration_mode: str = "require", diagnostic: bool = False, s15_overlap=None,
+             index_cache_policy: str = "require") -> Path:
     """Generate a de-duplicated matrix; JSON files are also valid YAML."""
     output = external_dir(output)
     if world not in WORLD_SIZES or repeats < 1 or mode not in ("formal", "smoke", ATOMIC):
@@ -348,7 +353,8 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                                 recompute=name in ("14b", "32b"),
                                 image=IMAGE, env=env, output_dir=str(output / run_id),
                                 reference_mtti_s=reference_mtti_s, recovery_mtti_seconds=reference_mtti_s * (256 // world),
-                                recovery_calibration_mode=calibration_mode, diagnostic=diagnostic)
+                                recovery_calibration_mode=calibration_mode, diagnostic=diagnostic,
+                                index_cache_policy=index_cache_policy)
                     if s15_overlap is not None:
                         spec["s15_overlap"] = s15_overlap
                     spec["initial_layer_ranges"] = spec_ranges(spec)
@@ -390,7 +396,8 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
               "num-attention-heads": m["heads"], "tensor-model-parallel-size": m["tp"],
               "pipeline-model-parallel-size": m["pp"], "global-batch-size": spec["gbs"],
               "train-iters": spec["train_iters"], "seed": spec["seed"], "tokenizer-model": TOKENIZER,
-              "data-path": DATA, "data-cache-path": run_dir / "data_cache"}
+              "data-path": DATA,
+              "data-cache-path": INDEX_CACHE if "index_cache_policy" in spec else run_dir / "data_cache"}
     for key, value in values.items():
         args += [f"--{key}", str(value)]
     if spec["recompute"]:

@@ -13,6 +13,42 @@ from scripts import batch4_cluster as cluster
 from scripts.batch4_measurements import summarize
 
 
+def test_soft_retry_shared_index(monkeypatch, tmp_path):
+    out = tmp_path / "retry"
+    monkeypatch.setattr(sys, "argv", ["batch4_cluster.py", str(out), "--only", "s15,c5",
+                                      "--soft-only", "--build-missing-index", "--dry-run"])
+    monkeypatch.setattr(cluster.launcher.shutil, "which", lambda _: None)
+    monkeypatch.setenv("NU_B7_REPLAY_RANK13", "1")
+    cluster.main()
+    steps = json.loads((out / "collection.json").read_text())["steps"]
+    assert steps[0]["argv"][-1] == "experiments/e2e_eval/dataset_helpers.py"
+    assert len(steps) == 5
+    for row, count in zip(steps[1:], (4, 4, 4, 8)):
+        spec = json.loads(Path(row["spec"]).read_text())
+        assert spec["method"] == "soft" and "NU_B7_REPLAY_RANK13" not in spec["env"]
+        assert spec["world_size"] == count * 8 and spec["index_cache_policy"] == "build"
+        argv = row["result"]["training_argv"]
+        assert argv[argv.index("--data-cache-path")+1] == "/public/home/qianyj1/harry/lxh/e2e_runs/data_cache"
+
+
+def test_worktree_helpers(monkeypatch):
+    from experiments.e2e_eval import dataset_helpers as helpers
+
+    calls = []
+    monkeypatch.setattr(helpers, "check", lambda: None)
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: calls.append((argv, kw)))
+    helpers.ensure_helpers()
+    assert not calls
+
+    def missing():
+        raise ModuleNotFoundError("helpers_cpp")
+    monkeypatch.setattr(helpers, "check", missing)
+    helpers.ensure_helpers()
+    assert calls[0][0] == ["make", "-B", "-C", str(helpers.DATASETS)]
+    assert calls[1][0][:2] == ["python3", "-c"]
+    assert all(kw["check"] for _, kw in calls)
+
+
 def test_collection_matrix_and_artifacts(monkeypatch, tmp_path):
     output = tmp_path / "diagnostic"
     monkeypatch.setenv("NU_RECOVERY_DEFER_ABORT", "1")

@@ -134,7 +134,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
 
         diagnostics = RecoveryDiagnostics(recorder)
         diagnostics.install(space)
-        if spec["faults"]:
+        if spec["env"].get("NU_B7_REPLAY_RANK13") == "1":
             diagnostics.install_build_memory(space)
 
     @functools.wraps(original)
@@ -223,7 +223,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
 
     @functools.wraps(log)
     def training_log(*args, **kwargs):
-        result = diagnostics.span("training_log", log, *args, **kwargs) if diagnostics else log(*args, **kwargs)
+        result = diagnostics.span("training_log", diagnostics.training_log, log, *args, **kwargs) if diagnostics else log(*args, **kwargs)
         bound = log_signature.bind(*args, **kwargs)
         iteration = int(bound.arguments["iteration"])
         state = pending["step"]
@@ -269,7 +269,9 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                 recorder.emit("victim_exit", physical_rank=physical, event_id=event_id)
             if diagnostics and physical not in event.kill_ranks:
                 diagnostics.iteration = event.iteration + 1
-                diagnostics.rebuild_step = diagnostics.iteration
+                diagnostics.log_steps = (diagnostics.iteration, diagnostics.iteration + 1)
+                if spec["env"].get("NU_B7_REPLAY_RANK13") == "1":
+                    diagnostics.rebuild_step = diagnostics.iteration
                 diagnostics.gradient_storage.clear()
                 diagnostics.start_profile()
             return inject(event)
@@ -347,6 +349,8 @@ def main() -> None:
     rank = int(os.environ["RANK"])
     directory = Path(attempt["directory"])
     validate_train_argv(spec, train_args)
+    if "index_cache_policy" in spec:
+        os.environ["SOFT_INDEX_CACHE_POLICY"] = spec["index_cache_policy"]
     effective_env = {k: os.environ.get(k) for k in spec["env"]}
     if effective_env != spec["env"]:
         raise ValueError("worker environment differs from spec")

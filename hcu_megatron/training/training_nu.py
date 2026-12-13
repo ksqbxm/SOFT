@@ -2905,7 +2905,8 @@ def train(
     nonuniform_parallel_prototype_event_index = 0
     recovery_step_state = None
     recovery_peak_memory_pending = False
-    trace_memory = getattr(args, "nonuniform_parallel_profile_timers", False)
+    trace_memory = (getattr(args, "nonuniform_parallel_profile_timers", False)
+                    and os.getenv("NU_B7_REPLAY_RANK13") == "1")
     if trace_memory:
         from hcu_megatron.training.recovery_memory import \
             snapshot as memory_snapshot

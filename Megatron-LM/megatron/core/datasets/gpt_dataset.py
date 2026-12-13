@@ -439,6 +439,19 @@ class GPTDataset(MegatronDataset):
         else:
             cache_hit = False
 
+        # The SOFT evaluation launcher opts into an explicit shared-index policy.
+        policy = os.getenv("SOFT_INDEX_CACHE_POLICY")
+        if policy and path_to_cache and (
+            not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+        ):
+            print(
+                f"GPTDataset cache {'hit' if cache_hit else 'miss'} path={path_to_cache} "
+                f"key={base} policy={policy}",
+                flush=True,
+            )
+            if not cache_hit and policy != "build":
+                raise FileNotFoundError(f"missing shared dataset indices: {path_to_cache}/{base}")
+
         if not path_to_cache or (
             not cache_hit
             and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0)

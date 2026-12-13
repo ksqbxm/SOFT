@@ -2,6 +2,7 @@
 import functools
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -13,6 +14,7 @@ class RecoveryDiagnostics:
         self.profiler = None
         self.rebuild_step = None
         self.gradient_storage = {}
+        self.log_steps = None
         self.profile_requested = os.getenv("NU_RECOVERY_KINETO") == "1"
 
     def span(self, name, operation, *args, **kwargs):
@@ -23,6 +25,34 @@ class RecoveryDiagnostics:
             end = time.perf_counter_ns()
             self.recorder.emit("recovery_diagnostic_span", iteration=self.iteration, name=name,
                                start_ns=start, end_ns=end, pid=os.getpid())
+
+    def training_log(self, operation, *args, **kwargs):
+        """Trace only the recovery log and its first ordinary comparison on this thread."""
+        if self.log_steps is None or self.iteration not in self.log_steps or sys.getprofile():
+            return operation(*args, **kwargs)
+        names = {"reduce_max_stat_across_model_parallel_group", "all_reduce", "all_gather",
+                 "all_gather_into_tensor", "barrier", "elapsed", "log", "report_memory",
+                 "synchronize", "item", "print_rank_last"}
+        stack, spans = [], []
+
+        def record(frame, event, arg):
+            name = getattr(arg, "__name__", "") if event.startswith("c_") else frame.f_code.co_name
+            if name in names:
+                if event in ("call", "c_call"):
+                    stack.append((name, time.perf_counter_ns()))
+                elif event in ("return", "c_return", "c_exception") and stack:
+                    label, start = stack.pop()
+                    spans.append((label, start, time.perf_counter_ns()))
+
+        sys.setprofile(record)
+        try:
+            result = operation(*args, **kwargs)
+        finally:
+            sys.setprofile(None)
+        for name, start, end in spans:
+            self.recorder.emit("recovery_diagnostic_span", iteration=self.iteration,
+                               name="log." + name, start_ns=start, end_ns=end, pid=os.getpid())
+        return result
 
     def install(self, space):
         from megatron.core import nonuniform_parallel as nu

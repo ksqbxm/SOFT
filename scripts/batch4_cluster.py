@@ -111,6 +111,8 @@ def check_groups(base, world):
 class Collection:
     def __init__(self, args):
         self.dry = args.dry_run
+        self.soft_only = getattr(args, "soft_only", False)
+        self.index_cache_policy = "build" if getattr(args, "build_missing_index", False) else "require"
         self.root = new_output(args.output, self.dry)
         self.plan, self.failures = [], {}
         count = max(NODE_COUNTS[part] for part in args.only)
@@ -212,6 +214,7 @@ class Collection:
                 os.environ[switch] = "1"
             manifest = generate(directory, world, 1, "smoke", models=("8b",), cases=(case,),
                                 methods=(method,), diagnostic=True, calibration_mode="build",
+                                index_cache_policy=self.index_cache_policy,
                                 s15_overlap=name.split("/")[-1] if case == "no_fault" else None)
         finally:
             if switch:
@@ -299,6 +302,9 @@ def main():
     parser.add_argument("--nodelist")
     parser.add_argument("--only", type=parse_parts, default=PHASE_A,
                         help="ordered comma-separated stages, default groups,c5,s15,b7")
+    parser.add_argument("--soft-only", action="store_true", help="skip the two native S15 checkpoint controls")
+    parser.add_argument("--build-missing-index", action="store_true",
+                        help="permit rank 0 to build a missing shared index after logging its path and key")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--checked-run", action="store_true")
@@ -324,9 +330,19 @@ def main():
         print("Dry run", preview, flush=True)
         render = argparse.Namespace(**vars(args))
         render.dry_run, render.output, render.preview_nodes = True, preview, suite.nodes
-        run_matrix(Collection(render), args.only)
+        preview_suite = Collection(render)
+        dataset_preflight(preview_suite, args.only)
+        run_matrix(preview_suite, args.only)
         print("Starting steps", suite.root, flush=True)
+    dataset_preflight(suite, args.only)
     run_matrix(suite, args.only)
+
+
+def dataset_preflight(suite, parts):
+    if {"c5", "b7", "s15"}.intersection(parts):
+        log = suite.root / "preflight" / "helpers.log"
+        print("Checking dataset helpers in the training image", log, flush=True)
+        suite.step(1, log, "experiments/e2e_eval/dataset_helpers.py")
 
 
 def run_matrix(suite, parts):
@@ -361,6 +377,8 @@ def run_part(suite, part):
     elif part == "s15":
         suite.collect("s15/on", suite.train, "s15/on", 32)
         suite.collect("s15/off", suite.train, "s15/off", 32, "NU_DISABLE_GRAD_OVERLAP")
+        if suite.soft_only:
+            return
         for overlap in ("off", "on"):
             name = f"s15/ckpt/{overlap}"
             suite.collect(name, suite.train, name, 32, None, "ckpt_restart")
