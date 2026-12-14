@@ -217,7 +217,14 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
     """Derive an elastic schedule. Iterations here are lower bounds before CV extensions."""
     smoke = table["sequence_id"] == "smoke"
     dims = dict(MODELS["14b"], **(dict(layers=8, tp=4, pp=2) if smoke else dict(tp=8, pp=4)))
-    world = 16 if smoke else 256
+    scale = {f"T4-{n}": n for n in (64, 128, 256)}
+    world = 16 if smoke else scale.get(table["sequence_id"], 256)
+    timed = table["sequence_id"] == "A-11-short"
+    if (table.get("interval_s") != (600 if timed else None)
+            or (timed and len(table["events"]) != 4)
+            or (table["sequence_id"] in scale and [e["failed_ranks"] for e in table["events"]] != [[34]])
+            or ((timed or table["sequence_id"] in scale) and table["mtti_s"] != 600)):
+        raise ValueError("invalid T4/T5 schedule")
     if (table["initial_layout"] != layout(dims, world, gbs=128) or table["budget_gib"] != 30.6
             or table["gbs"] != 128 or table["mtti_s"] not in (600, 1200)
             or bool(table["calibration_digest"]) == smoke):
@@ -227,7 +234,7 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
               for i, e in enumerate(events)]
     spec = dict(schema_version=SCHEMA_VERSION, run_id=run.name, method="soft", model_name="14b",
                 model=dims, world_size=world, gbs=128, repeat_id=0, mode="chain", case_id=table["sequence_id"],
-                seed=1234, faults=faults, checkpoint_interval=0, train_iters=20+13*len(events),
+                seed=1234, faults=faults, checkpoint_interval=0, train_iters=1500 if timed else 20+13*len(events),
                 recompute=True, image=IMAGE, env=dict(ENV, SOFT_CHAIN_TABLE=str(run / "table.json")),
                 output_dir=str(run), recovery_mtti_seconds=table["mtti_s"], recovery_calibration_root=str(library),
                 recovery_calibration_mode="build" if smoke else "require", overlap_grad_reduce=False,

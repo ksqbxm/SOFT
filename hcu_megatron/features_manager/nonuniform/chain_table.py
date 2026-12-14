@@ -20,6 +20,7 @@ from experiments.e2e_eval.config import digest, read_json
 # ranks fixed even when c10d WORLD compacts the backend ranks after each fault.
 _worker = None
 _control = None
+_timed_coordinator = False
 
 
 def validate_table(table, initial, args, faults, capacity):
@@ -57,12 +58,17 @@ def validate_table(table, initial, args, faults, capacity):
 
 def install(args, layout, faults, schema, capacity, hbm):
     """Initialize the observer on a rank that remains live to the end of this path."""
-    global _control, _worker
+    global _control, _worker, _timed_coordinator
     path = Path(os.environ["SOFT_CHAIN_TABLE"])
     table = read_json(path)
     args._chain_targets, coordinator = validate_table(table, layout, args, faults, capacity)
     _control = dist.PrefixStore("nu-chain/", dist.distributed_c10d._get_default_store())
     if args.rank != coordinator:
+        return
+    # T5 replays a verified table with no online prediction. The coordinator
+    # still owns the completion signal if the rank-zero controller is parked.
+    _timed_coordinator = bool(table.get("interval_s"))
+    if _timed_coordinator:
         return
     fields = ("num_layers hidden_size num_attention_heads num_query_groups ffn_hidden_size kv_channels "
               "padded_vocab_size seq_length decoder_seq_length global_batch_size micro_batch_size "
@@ -99,6 +105,9 @@ def park_chain_controller():
 def finish_chain_shadow():
     """Drain remaining CPU comparisons outside the measured chain, then release rank zero."""
     global _worker
+    if _timed_coordinator:
+        _control.set("complete", "1")
+        return
     if _worker is not None:
         try:
             _notify(0)

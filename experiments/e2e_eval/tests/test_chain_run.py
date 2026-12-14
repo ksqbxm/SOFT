@@ -1,10 +1,12 @@
 """Controller preview, live window timing, paused training and shared-batch checks on CPU."""
 import sys
+import tarfile
 from types import SimpleNamespace as NS
 
 import pytest
 
-from experiments.e2e_eval.config import digest, read_json, write_json
+from experiments.e2e_eval.config import (MODELS, digest, layout, read_json,
+                                         write_json)
 from scripts import chain_run, t3_fast
 
 
@@ -41,7 +43,79 @@ def test_t3_parallel_and_import(tmp_path, monkeypatch):
         assert "/opt/hyhal:/opt/hyhal:ro" in cmd and all(x+"=" in cmd for x in batch.CPU_ENV)
 
 
-def test_prefix_and_commit_hooks(tmp_path, monkeypatch):
+def test_t5_checks_the_frozen_prefix_and_train_limit(tmp_path, monkeypatch):
+    trace, _ = t3_fast._trace("A-11")
+    table = dict(trace, tp=8, pp=4, model="14b", gbs=128, budget_gib=30.6, mtti_s=600,
+                 calibration_digest=digest("library"),
+                 initial_layout=layout(dict(MODELS["14b"], tp=8, pp=4), 256, gbs=128))
+    monkeypatch.setattr(chain_run, "load_path", lambda *a: table)
+    library = tmp_path / "library"
+    cut = chain_run.timed_path(tmp_path, library)
+    assert cut["interval_s"] == 600 and cut["source_table_sha256"] == digest(table)
+    assert [r["failed_ranks"] for r in cut["events"]] == [[34], [32], [204], [128]]
+    assert len(table["events"]) == 32
+    job = NS(root=tmp_path, job="1234", nodes=[f"n{i}" for i in range(32)], dry=True)
+    chain_run.measure(job, "T5", cut, library)
+    preview = read_json(tmp_path / "T5/preview.json")
+    argv = preview["training_argv"]
+    assert argv[argv.index("--train-iters")+1] == "1500"
+    assert len(preview["attempt"]["physical_ranks"]) == 256
+    table["events"][2]["offset"] = 0.
+    with pytest.raises(ValueError, match="prefix"):
+        chain_run.timed_path(tmp_path, library)
+
+
+@pytest.mark.parametrize("phase,labels", [("t5", ["T5"]), ("t4", ["T4-64", "T4-128", "T4-256"])])
+def test_one_package_per_validation_run(tmp_path, monkeypatch, phase, labels):
+    paths = tmp_path / "previous/report"
+    write_json(paths / "summary.json", {"gate_ok": True})
+    write_json(paths.parent / "inputs.json", {"library": str(tmp_path)})
+    root = tmp_path / ("soft_chain_" + phase)
+    monkeypatch.setattr(chain_run, "RUNS", tmp_path)
+    monkeypatch.setattr(chain_run, "source_identity", lambda: dict(dirty=False))
+    monkeypatch.setattr(chain_run, "load_path", lambda *a: t3_fast._trace("A-11")[0])
+    monkeypatch.setattr(chain_run, "fast_paths", lambda *a, **kw: paths)
+    monkeypatch.setattr(chain_run.shutil, "disk_usage", lambda _: NS(free=300_000_000_000))
+    monkeypatch.setattr(chain_run.batch, "Collection", lambda args: NS(root=args.output, dry=False))
+    monkeypatch.setitem(chain_run.batch.NODE_COUNTS, "chain", 32)
+    monkeypatch.setitem(chain_run.batch.CHAIN_PARTS, "chain", 32)
+    calls = []
+
+    def measure(suite, name, table, library, *, defer_package):
+        assert defer_package and library == tmp_path
+        calls.append(name)
+        run = suite.root / name / "run"
+        write_json(run / "chain_summary.json", {"status": "ok"})
+        write_json(run / "measurements/decision_table.json", table)
+        (run / "large.log").write_text("not evidence")
+
+    monkeypatch.setattr(chain_run, "measure", measure)
+    monkeypatch.setattr(sys, "argv", ["chain_run", phase, "--paths", str(paths), "--output", root.name,
+                                     "--jobid", "1234"])
+    chain_run.main()
+    assert calls == labels
+    archive = root.with_suffix(".tar.gz")
+    assert root.with_suffix(".tar.gz.sha256").read_text().split() == [chain_run.sha(archive), archive.name]
+    with tarfile.open(archive) as bundle:
+        for name in labels:
+            prefix = f"{root.name}/{name}/run/"
+            assert prefix + "chain_summary.json" in bundle.getnames()
+            assert prefix + "measurements/decision_table.json" in bundle.getnames()
+        assert not any(path.endswith(".log") for path in bundle.getnames())
+
+
+def test_scale_preview_reserves_three_cpu_workers(tmp_path, monkeypatch):
+    batch = chain_run.batch
+    monkeypatch.setitem(batch.NODE_COUNTS, "chain", 32)
+    monkeypatch.setitem(batch.CHAIN_PARTS, "chain", 32)
+    suite = batch.Collection(NS(only=("chain",), output=tmp_path / "out", dry_run=True))
+    chain_run.fast_paths(suite, tmp_path / "lib", False, scale=True)
+    cmd = suite.plan[-1]["argv"]
+    assert "--scale" in cmd and "--cpus-per-task=3" in cmd and "--gres=none" in cmd
+
+
+@pytest.mark.parametrize("timed", [False, True])
+def test_prefix_and_commit_hooks(tmp_path, monkeypatch, timed):
     """Drive two transitions through the real recorder hooks, using a simulated rank and clocks."""
     import chain_observer as observer
     import entrypoint
@@ -50,9 +124,13 @@ def test_prefix_and_commit_hooks(tmp_path, monkeypatch):
     events = [dict(offset=.25, predicted_recovery_peak_bytes=200, active_victims=[13]),
               dict(offset=.6, predicted_recovery_peak_bytes=200, active_victims=[10])]
     table = dict(events=events, mtti_s=600, initial_layout=dict(replicas=[dict(stages=[dict(ranks=[1])])]))
+    if timed:
+        table["interval_s"] = 600
+        events[:] = [dict(row, active_victims=row["failed_ranks"], predicted_recovery_peak_bytes=200)
+                     for row in chain_run.read_sequence(chain_run.FROZEN / "A-11-short.json")["events"]]
     events[-1]["active_ranks"] = [1, 3]
     write_json(tmp_path / "table.json", table)
-    batches = [[[j, 2048, digest(j)] for j in range(128*i, 128*i+128)] for i in range(40)]
+    batches = [[[j, 2048, digest(j)] for j in range(128*i, 128*i+128)] for i in range(270 if timed else 40)]
     hashes = list(map(digest, batches))
     write_json(tmp_path / "shared_samples.json", dict(batch_sha256=hashes))
     with pytest.raises(ValueError, match="step 2"):
@@ -82,7 +160,7 @@ def test_prefix_and_commit_hooks(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "megatron.core.tensor_parallel.random",
                         NS(_get_all_rng_states=lambda: (7,), _set_all_rng_states=restored.append))
     monkeypatch.setattr(entrypoint, "observe_forward", lambda fn, samples: samples)
-    cursor = NS(duration=2.)
+    cursor = NS(duration=10. if timed else 2.)
     space = dict(batches=batches, clock=clock, cursor=cursor, torch=torch, get_num_microbatches=lambda: 16,
                  get_active_nonuniform_parallel_runtime=lambda: NS(advance_membership_epoch=lambda **k: None))
     exec("""
@@ -101,21 +179,23 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(): pass
     entrypoint.install_hooks(space, spec, dict(physical_ranks=[0, 1], next_event=0, attempt=0), rec)
     controller = space["train_step"].chain
 
-    def signal():
-        clock.now += controller.reference * controller.current["offset"]
-        controller._signal()
+    def timer(delay, signal):
+        def start():
+            assert 0 <= delay <= controller.reference
+            clock.now += delay
+            signal()
+        return NS(start=start, join=lambda: None)
 
-    monkeypatch.setattr(observer, "threading", NS(Timer=lambda *a: NS(start=signal, join=lambda: None)))
+    monkeypatch.setattr(observer, "threading", NS(Timer=timer))
     prefix = []
 
     def partial(**kw):
         assert cfg.finalize_model_grads_func is None
         prefix.append(kw["num_microbatches"])
 
-    for i in range(36):
+    for i in range(len(hashes)):
         state = None
         if i == controller.next_iteration:
-            assert i in (20, 28)
             controller.before_iteration(i, object(), [NS(zero_grad_buffer=lambda: None)],
                                         NS(zero_grad=lambda: None), cfg, None, None, partial, None, None, cfg)
             assert cfg.finalize_model_grads_func == "finalize"
@@ -125,9 +205,20 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(): pass
         space["train_step"](None, i, state, cfg)
         cfg.consumed_train_samples += 128
         space["training_log"](i+1)
-    assert controller.done and restored == [7, 7] and prefix == [4, 9]
-    assert [e["iteration"] for e in emitted if e["event"] == "chain_fault"] == [21, 29]
-    assert [e["fault_index"] for e in emitted if e["event"] == "chain_recovery"] == [1, 2]
-    assert [digest(e["samples"]) for e in emitted if e["event"] == "commit"] == hashes[:36]
+        if controller.done:
+            break
+    assert controller.done and restored == [7] * len(events)
+    assert prefix == [int(16 * e["offset"]) for e in events]
+    marks = [e for e in emitted if e["event"] == "chain_fault"]
+    commits = [e for e in emitted if e["event"] == "commit"]
+    if timed:
+        origin = commits[19]["interval_end_s"]
+        assert len(commits) == 264
+        assert [m["injection_s"] - origin for m in marks] == [600, 1200, 1800, 2400]
+        assert all(m["scheduled_injection_s"] == m["injection_s"] for m in marks)
+    else:
+        assert len(commits) == 36 and [e["iteration"] for e in marks] == [21, 29]
+    assert [e["fault_index"] for e in emitted if e["event"] == "chain_recovery"] == list(range(1, len(events)+1))
+    assert [digest(e["samples"]) for e in commits] == hashes[:len(commits)]
     assert observer.next_window([1., 2., 1., 1., 1.], False) is None
     assert observer.next_window([1., 2.] * 5, True) < 0

@@ -1,4 +1,4 @@
-"""Compute eight independent sync14 traces or a two-fault, two-node smoke trace."""
+"""Compute sync14 decision paths for the main chains, T4 scale scan or two-node smoke."""
 
 import argparse
 import hashlib
@@ -17,11 +17,12 @@ from experiments.e2e_eval.node0_evidence import checked_probe
 
 FORMAL = ("A-11", "A-22", "A-33", "B-11")
 MTTIS = (600, 1200)
+SCALE = {f"T4-{world}": world for world in (64, 128, 256)}
 
 
 def path_file(root: Path, name: str, mtti: int) -> Path:
     """Find one table relative to the fresh output root."""
-    if (name not in FORMAL or mtti not in MTTIS) and (name, mtti) != ("smoke", 600):
+    if not ((name in FORMAL and mtti in MTTIS) or ((name == "smoke" or name in SCALE) and mtti == 600)):
         raise ValueError("unknown T3 path")
     pp = 2 if name == "smoke" else 4
     return root / "paths" / f"{name}-pp{pp}-mtti{mtti}-hbm30.6.json"
@@ -29,8 +30,14 @@ def path_file(root: Path, name: str, mtti: int) -> Path:
 
 def _trace(name):
     if name != "smoke":
-        file = FROZEN / f"{name}.json"
-        return read_sequence(file), hashlib.sha256(file.read_bytes()).hexdigest()
+        file = FROZEN / ("A-11.json" if name in SCALE else f"{name}.json")
+        trace = read_sequence(file)
+        if name in SCALE:
+            # Bind every scale to the same frozen input. Only the loss denominator changes.
+            world = SCALE[name]
+            first = dict(trace["events"][0], lost_fraction=1 / world)
+            trace.update(sequence_id=name, world_size=world, events=[first])
+        return trace, hashlib.sha256(file.read_bytes()).hexdigest()
     # Separate from the cross-system 256-card traces. Both losses hit live ranks on node one.
     trace = dict(sequence_id=name, world_size=16, gpus_per_node=8, repair=False, events=[
         dict(fault_index=i, kind="single_gpu", failed_ranks=[rank], offset=offset,
@@ -100,13 +107,13 @@ def _worker(output, name, mtti, data, verified):
     return row
 
 
-def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: bool) -> dict:
+def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: bool, *, scale: bool = False) -> dict:
     """Retain per-path evidence and compare 1200 s against 600 s without serializing the search."""
     from experiments.e2e_eval import chain_planner as cp
 
     start = time.monotonic()
     if smoke:
-        if library or node0_verified:
+        if library or node0_verified or scale:
             raise ValueError("smoke uses only scaled priors and node-one physical faults")
         data, verified, jobs = {}, False, [("smoke", 600)]
     else:
@@ -115,7 +122,7 @@ def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: 
         data, verified = cp.load_library(_library_path(library)), True
         if data["provenance"].get("cross_layout_sync") != "measured_14b_dp2" or "sync_probe" not in data:
             raise ValueError("expected the fitted sync14 library")
-        jobs = [(name, mtti) for name in FORMAL for mtti in MTTIS]
+        jobs = [(name, 600) for name in SCALE] if scale else [(name, mtti) for name in FORMAL for mtti in MTTIS]
     output.mkdir(parents=True, exist_ok=False)
     (output / "paths").mkdir()
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
@@ -129,7 +136,7 @@ def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: 
             print(row["file"], "elapsed_s", row["elapsed_s"], "gate_ok", row["gate_ok"], flush=True)
     rows.sort(key=lambda r: (r["sequence_id"], r["mtti_s"]))
     comparisons = []
-    if not smoke:
+    if not smoke and not scale:
         for name in FORMAL:
             ref, other = [read_json(path_file(output, name, m)) for m in MTTIS]
             comparisons.append(dict(sequence_id=name, **cp.compare(ref, other)))
@@ -147,7 +154,9 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--library", type=Path)
     parser.add_argument("--node0-verified", type=Path)
-    parser.add_argument("--smoke", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--smoke", action="store_true")
+    modes.add_argument("--scale", action="store_true", help="T4 first A-11 event at 64, 128 and 256 GPUs")
     result = run(**vars(parser.parse_args()))
     if not result["gate_ok"]:
         raise SystemExit("T3 blocked one or more paths. See summary.json.")

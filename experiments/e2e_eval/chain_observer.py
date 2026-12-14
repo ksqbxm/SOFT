@@ -42,7 +42,9 @@ class ChainObserver:
         self.hashes = read_json(Path(spec["output_dir"]) / "shared_samples.json")["batch_sha256"]
         self.initial, self.durations = [], []
         self.number = 0
-        self.next_iteration = 20
+        self.interval_s = self.table.get("interval_s")
+        self.deadline = None
+        self.next_iteration = None if self.interval_s else 20
         self.last_injected = None
         self.done = False
         self.idle = False
@@ -74,6 +76,19 @@ class ChainObserver:
             self.done = True
         elif answer > 0:
             self.reference = answer
+            if self.interval_s:
+                self.deadline = self.origin + (self.number + 1) * self.interval_s
+            else:
+                self.next_iteration = iteration
+
+    def _schedule_timed_step(self, iteration):
+        # All ranks must interrupt the same batch. Share only a decision, never a
+        # timestamp across clocks. Keep training until the target is one step away.
+        key = f"timed-{iteration}"
+        if self.rec.rank == self.leader:
+            due = self.deadline - time.perf_counter() <= self.reference
+            self.store.set(key, str(int(due)))
+        if int(self.store.get(key)):
             self.next_iteration = iteration
 
     def _check_initial(self):
@@ -92,7 +107,9 @@ class ChainObserver:
     def _start_timer(self):
         self.started = time.perf_counter()
         self.injection = None
-        self.timer = threading.Timer(self.current["offset"] * self.reference, self._signal)
+        delay = (self.current["offset"] * self.reference if self.deadline is None
+                 else max(0., self.deadline - self.started))
+        self.timer = threading.Timer(delay, self._signal)
         self.timer.start()
 
     def _publish_signal(self, prefix):
@@ -100,7 +117,9 @@ class ChainObserver:
         self.rec.emit("chain_fault", iteration=self.last_injected, fault_index=self.number,
                       reference_step_s=self.reference, injection_s=self.injection,
                       actual_offset_s=self.injection-self.started, prefix_microbatches=prefix,
-                      exit_ready_s=time.perf_counter(), requested_offset=self.current["offset"])
+                      exit_ready_s=time.perf_counter(), requested_offset=self.current["offset"],
+                      **({"scheduled_injection_s": self.deadline} if self.interval_s else {}))
+        self.deadline = None
 
     def before_iteration(self, iteration, scheduled, model, optimizer, config, forward, iterator,
                          schedule, groups, p2p, args):
@@ -210,6 +229,7 @@ class ChainObserver:
             self.initial.append(step["samples"])
             self.durations.append(end-start)
             if i == 20:
+                self.origin = end
                 self._check_initial()
                 self._boundary(i, statistics.median(self.durations[3:]))
         elif i == self.last_injected:
@@ -221,8 +241,12 @@ class ChainObserver:
                 record_chain_idle(self.number)
             else:
                 self.recovery(state, step["compute_start_s"], end)
-        elif i >= self.last_injected + 3:
+        elif self.deadline is None and i >= self.last_injected + 3:
             self.durations.append(end-start)
             if len(self.durations) >= 5:
                 self._boundary(i, next_window(self.durations, self.number == len(self.events)))
+        if self.deadline is not None:
+            self._schedule_timed_step(i)
+        if self.interval_s and not self.done and i >= len(self.hashes):
+            raise RuntimeError("T5 reached the shared cache limit before completing the last window")
         torch.cuda.reset_peak_memory_stats()

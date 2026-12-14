@@ -77,21 +77,25 @@ def _maxima(by_rank):
     return result
 
 
-def _cost(steps, wall, gbs, idle):
-    windows = _windows(steps, gbs)
+def _cost(steps, wall, gbs, idle, *, timed=False):
+    # A long T5 interval continues ordinary training after the same CV cut as a short chain.
+    _check(len(steps) >= 8, "expected 1 event step, 2 aftershocks and 5..10 steady steps")
+    stop = 8
+    while stop < 13 and _stats([s["duration_s"] for s in steps[3:stop]], gbs)["cv"] > .03:
+        stop += 1
+        _check(stop <= len(steps), "missing CV extension")
+    _check(timed or stop == len(steps), "unnecessary CV extension")
+    windows = _windows(steps[:stop], gbs)
     tk = windows["from_4"]["median_s"]
     first = steps[0]
     raw = windows["raw_steps_s"]
-    _check(8 <= len(raw) <= 13, "expected 1 event step, 2 aftershocks and 5..10 steady steps")
-    for end in range(8, len(raw)):
-        _check(_stats(raw[3:end], gbs)["cv"] > .03, "unnecessary CV extension")
     cv = windows["from_4"]["cv"]
-    _check(cv <= .03 or len(raw) == 13, "missing CV extension")
     credit = 0 if idle else first["samples"]
     q_post = gbs / tk
     base = max(0., wall - credit / q_post)
     excess = [max(0., t - tk) for t in raw[1:3]]
     return dict(windows=windows, t_k=raw[3:], observed_step_s=tk, cv_extended=len(raw) > 8, high_cv=cv > .03,
+                **({"extra_steps": len(steps) - stop} if timed else {}),
                 G_rec=credit, Q_post=q_post, R_wall_s=wall, R_eq_base_s=base, aftershock_s=raw[1:3],
                 aftershock_excess_s=excess, R_eq_s=0. if idle else base + sum(excess))
 
@@ -178,6 +182,14 @@ def _measure(summary, run, table, errors):
     first = collect(1, T0 + 1, active)
     _check(t0_ready, "missing live t0 sample verification")
     summary["t0"] = dict(batch_verified=t0_ready, windows=_windows(first, gbs), peak=memory(1, T0 + 1))
+    timed = "interval_s" in table
+    if timed:
+        summary["failed_fault_index"] = 1
+        before = marks[1]["iteration"] if 1 in marks else max(commits) + 1
+        collect(T0 + 1, before, active)
+        _check(not any(r["recovery"] for i in range(T0 + 1, before) for r in commits[i].values()),
+               "unexpected recovery before first fault")
+        previous_signal = first[-1]["end_s"]
     for plan in table["events"]:
         k = plan["fault_index"]
         summary["failed_fault_index"] = k
@@ -197,16 +209,25 @@ def _measure(summary, run, table, errors):
         _check(set(waits[begin]) == donors, f"missing or unexpected donor timing at fault {k}")
         observed = {str(r): v for r, v in waits[begin].items()}
         wall = 0. if idle else steps[0]["end_s"] - mark["injection_s"]
-        online = read_json(meta / "online" / f"{k}.json")
+        timing = {}
+        if timed:
+            online = match = None
+            timing = dict(scheduled_injection_s=mark["scheduled_injection_s"],
+                          actual_interval_s=mark["injection_s"] - previous_signal,
+                          injection_error_s=mark["injection_s"] - mark["scheduled_injection_s"])
+            previous_signal = mark["injection_s"]
+        else:
+            online = read_json(meta / "online" / f"{k}.json")
+            match = online["online_match"]
         summary["faults"].append(dict(
             plan, iteration=begin, injection_s=mark["injection_s"], reference_step_s=mark["reference_step_s"],
             actual_offset_s=mark["actual_offset_s"], prefix_microbatches=mark["prefix_microbatches"],
-            exit_ready_s=mark["exit_ready_s"], online=online, online_match=online["online_match"],
+            exit_ready_s=mark["exit_ready_s"], online=online, online_match=match, **timing,
             mtti_s=table["mtti_s"], phases=spans, wall_minus_phase_sum_s=wall - sum(spans.values()),
             donor_ranks=sorted(donors), donor_wait_by_rank_s=observed,
             donor_grad_wait_s=max(observed.values(), default=None), recovery_peak=memory(begin, begin+1),
             aftershock_peak=memory(begin+1, begin+3), steady_peak=memory(begin+3, end),
-            **_cost(steps, wall, gbs, idle)))
+            **_cost(steps, wall, gbs, idle, timed=timed)))
     _check(len(commits) == len(summary["steps"]) and len(marks) == len(table["events"]), "unexpected commits or faults")
     summary["failed_fault_index"] = None
 
@@ -240,8 +261,9 @@ def validate(report: dict) -> None:
         _check(set(by_rank) == set(map(str, active)) and _maxima(by_rank) == peak
                and all(v["reserved_bytes"] <= capacity[r] for r, v in by_rank.items()), "missing or bad rank peak")
 
+    timed = "interval_s" in report
     _check(report["t0"]["batch_verified"] and report["t0"]["windows"] == _windows(steps[:T0], gbs)
-           and faults[0]["iteration"] == T0+1, "invalid t0")
+           and (faults[0]["iteration"] > T0 if timed else faults[0]["iteration"] == T0+1), "invalid t0")
     check_peak(report["t0"]["peak"])
     alive = active.copy()
     for k, event in enumerate(faults, 1):
@@ -266,9 +288,19 @@ def validate(report: dict) -> None:
                f"bad T3 path at fault {k}")
         active = target
         online = event["online"]
-        _check(online["executed_layout"] == event["layout"] and online["status"]
-               and online["online_match"] == event["online_match"] == (online["online_layout"] == event["layout"])
-               and online["online_elapsed_s"] >= 0, f"invalid online comparison at fault {k}")
+        if timed:
+            origin = steps[T0-1]["end_s"]
+            previous_signal = origin if k == 1 else faults[k-2]["injection_s"]
+            signal, due = event["injection_s"], event["scheduled_injection_s"]
+            _check(report["interval_s"] == 600 and online is None and event["online_match"] is None
+                   and math.isclose(due, origin + k * report["interval_s"], abs_tol=1e-6, rel_tol=0)
+                   and signal >= due - 1e-6 and event["actual_interval_s"] == signal - previous_signal
+                   and event["injection_error_s"] == signal - due and (k < len(faults) or event["extra_steps"] == 0),
+                   f"invalid timed schedule at fault {k}")
+        else:
+            _check(online["executed_layout"] == event["layout"] and online["status"]
+                   and online["online_match"] == event["online_match"] == (online["online_layout"] == event["layout"])
+                   and online["online_elapsed_s"] >= 0, f"invalid online comparison at fault {k}")
         for name in ("recovery_peak", "aftershock_peak", "steady_peak"):
             check_peak(event[name])
         start = event["iteration"] - 1
@@ -283,7 +315,7 @@ def validate(report: dict) -> None:
                and event["exit_ready_s"] >= event["injection_s"],
                f"invalid injection timestamp at fault {k}")
         wall = 0. if idle else first["end_s"] - event["injection_s"]
-        derived = _cost(window, wall, gbs, idle)
+        derived = _cost(window, wall, gbs, idle, timed=timed)
         _check(all(event[key] == value for key, value in derived.items()), f"bad recovery loss or windows at fault {k}")
         phases, waits = event["phases"], event["donor_wait_by_rank_s"]
         _check(all(0 <= phases[p] <= wall + 1e-6 for p in PHASES)
@@ -304,6 +336,8 @@ def _build(run, table, failure=None):
                   mtti_s=table["mtti_s"], calibration_digest=table.get("calibration_digest"),
                   sequence_sha256=table.get("sequence_sha256"), planned_faults=len(table["events"]),
                   status="ok", failed_fault_index=None, errors=[], steps=[], faults=[])
+    if "interval_s" in table:
+        report["interval_s"] = table["interval_s"]
     try:
         _measure(report, run, table, report["errors"])
     except (OSError, ValueError, ArithmeticError, TypeError, KeyError, IndexError) as error:
@@ -360,7 +394,7 @@ def verify(run: Path) -> dict:
 
 
 
-def synthetic(run: Path) -> dict:
+def synthetic(run: Path, *, timed: bool = False) -> dict:
     """Exercise two consecutive reconfigurations with artificial timing and hash witnesses only."""
     run.mkdir(parents=True, exist_ok=False)
     records = run / "attempts/0/events"
@@ -386,10 +420,17 @@ def synthetic(run: Path) -> dict:
     start = 10.
     emit(0, "chain_t0_verified", steps=T0, samples=2560)
     times = [6., 4., 3.] + [2.]*17 + [7., 2.5, 2.1] + [2.]*5 + [8., 2., 2., 2.16] + [2.]*5
+    first, second = 21, 29
+    if timed:
+        table["interval_s"] = 600
+        origin = start + sum(times[:T0])
+        times[28:28] = [2.]*289 + [.5]
+        times[20:20] = [2.]*299 + [1.625]
+        first, second = first + 300, second + 300 + 290
     for i, duration in enumerate(times, 1):
-        recovery = i in (21, 29)
+        recovery = i in (first, second)
         if recovery:
-            k, victim, new = (1, 11, layout(2)) if i == 21 else (2, 9, layout(1))
+            k, victim, new = (1, 11, layout(2)) if i == first else (2, 9, layout(1))
             alive.remove(victim)
             active = _ranks(new, 128, 8)
             table["events"].append(dict(fault_index=k, offset=.25, kind="single_gpu", failed_ranks=[victim],
@@ -399,11 +440,13 @@ def synthetic(run: Path) -> dict:
                 strategy="reconfigure", Q=64, predicted_step_s=2., layout=new))
             emit(0, "chain_fault", fault_index=k, iteration=i, injection_s=start+.5, requested_offset=.25,
                  reference_step_s=2.,
-                 actual_offset_s=.5, prefix_microbatches=1, exit_ready_s=start+.55)
+                 actual_offset_s=.5, prefix_microbatches=1, exit_ready_s=start+.55,
+                 **({"scheduled_injection_s": origin + 600*k} if timed else {}))
             emit(0, "chain_recovery", fault_index=k, **dict.fromkeys(PHASES, .2))
             emit(1, "recovery_diagnostic_span", iteration=i, name="donor_grad_sync", gpu_wait_ms=100.)
-            write_json(run / f"online/{k}.json", dict(online_match=k == 1, executed_layout=new, status="selected",
-                       online_layout=new if k == 1 else layout(2), online_elapsed_s=.01))
+            if not timed:
+                write_json(run / f"online/{k}.json", dict(online_match=k == 1, executed_layout=new, status="selected",
+                           online_layout=new if k == 1 else layout(2), online_elapsed_s=.01))
         batch = [[j, 2048, digest(j)] for j in range((i-1)*128, i*128)]
         batches.append(digest(batch))
         for r in active:
@@ -440,7 +483,7 @@ def main() -> None:
         print("fault_injection", json.dumps(report["fault_injection"], sort_keys=True))
     print(report["sequence_id"], report["status"], "steps", len(report["steps"]), "faults",
           len(report["faults"]), "online mismatches",
-          [e["fault_index"] for e in report["faults"] if not e["online_match"]])
+          [e["fault_index"] for e in report["faults"] if e["online_match"] is False])
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""CPU decision paths for 256-card T3 (calibrated 14B) and P3 (32B priors).
+"""CPU decision paths for T3/T4 (calibrated 14B) and P3 (32B priors).
 
 Use the same candidate stream as online, with the evaluation cap but no
 machine-speed-dependent deadline. Never assign idle ranks or failed ranks
@@ -71,9 +71,9 @@ def parameter_schema(args: SimpleNamespace) -> dict:
     }
 
 
-def initial_layout(model: str, pp: int) -> NonuniformParallelLayout:
-    """Build TP8, with GBS 128 at both DP8 and DP4."""
-    raw = layout(dict(MODELS[model], tp=8, pp=pp), 256, gbs=128)
+def initial_layout(model: str, pp: int, world_size: int = 256) -> NonuniformParallelLayout:
+    """Build TP8 at the requested scale while keeping GBS fixed at 128."""
+    raw = layout(dict(MODELS[model], tp=8, pp=pp), world_size, gbs=128)
     return NonuniformParallelLayout.from_dict(raw)
 
 
@@ -246,7 +246,7 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
         raw = layout(dict(MODELS[model], layers=8, tp=4, pp=pp), 16, gbs=128)
         source = NonuniformParallelLayout.from_dict(raw)
     else:
-        source = initial_layout(model, pp)
+        source = initial_layout(model, pp, sequence["world_size"])
     schema = parameter_schema(args)
     events = []
     path = dict(model=model, tp=4 if smoke else 8, pp=pp, dp=len(source.replicas), layers=args.num_layers,

@@ -56,6 +56,48 @@ def test_injection_policy_verifies_legacy_without_rewriting(tmp_path):
         verify(run)
 
 
+def test_timed_chain_keeps_all_steps_and_closes_early_windows(tmp_path):
+    run = tmp_path / "timed"
+    report = synthetic(run, timed=True)
+    first, second = report["faults"]
+    assert report["interval_s"] == 600 and report["total_samples"] == 627 * 128
+    assert [first["iteration"], second["iteration"]] == [321, 619]
+    assert first["actual_interval_s"] == pytest.approx(600.125)
+    assert second["actual_interval_s"] == pytest.approx(600.1)
+    assert second["injection_error_s"] == pytest.approx(.225)
+    assert first["extra_steps"] == 290 and second["extra_steps"] == 0
+    assert not first["cv_extended"] and second["cv_extended"]
+    assert len(first["t_k"]) == 5 and first["R_eq_s"] == pytest.approx(5.1)
+    assert all(e["online"] is None and e["online_match"] is None for e in report["faults"])
+
+    for field in ("scheduled_injection_s", "actual_interval_s", "injection_error_s"):
+        second[field] += 1
+        with pytest.raises(ValueError, match="schedule"):
+            validate(report)
+        second[field] -= 1
+    second["injection_s"] -= .25
+    second["actual_interval_s"] -= .25
+    second["injection_error_s"] -= .25
+    with pytest.raises(ValueError, match="schedule"):
+        validate(report)
+
+    table = read_json(run / "measurements/decision_table.json")
+    path = run / "attempts/0/events/rank-0.jsonl"
+    rows = list(map(json.loads, path.read_text().splitlines()))
+    for i in (28, 500):
+        filler = next(row for row in rows if row["event"] == "commit" and row["iteration"] == i)
+        filler["skipped"] = True
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        assert f"invalid commit at step {i}" in aggregate(run, table)["failure_reason"]
+        filler["skipped"] = False
+
+    for path in (run / "attempts/0/events").glob("*.jsonl"):
+        rows = list(map(json.loads, path.read_text().splitlines()))
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows if row.get("iteration", 0) <= 28))
+    incomplete = aggregate(run, table, "training stopped before first signal")
+    assert incomplete["failed_fault_index"] == 1 and incomplete["total_samples"] == 28 * 128
+
+
 def test_idle_and_cv_limit():
     steps = [dict(duration_s=1.0, samples=128) for _ in range(13)]
     steps[3]["duration_s"] = 3.

@@ -1,12 +1,15 @@
 """Regression checks of scaled multievent planning, admission and worker isolation."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from experiments.e2e_eval import chain_planner as cp
-from experiments.e2e_eval.config import IMAGE, write_json
+from experiments.e2e_eval.config import IMAGE, read_json, write_json
 from experiments.e2e_eval.planner_cpu.nonuniform_parallel_migration import \
     build_migration_plan
 from experiments.e2e_eval.tests.test_chain_planner import _library
+from scripts import chain_run
 from scripts import t3_fast as fast
 
 
@@ -62,3 +65,43 @@ def test_fast_formal_grid_requires_sync14_and_frozen_events(tmp_path, monkeypatc
     assert not (tmp_path / "T3").exists()
     with pytest.raises(ValueError, match="unknown T3"):
         fast.path_file(tmp_path, "A-11", 300)
+    with pytest.raises(ValueError, match="sync14"):
+        fast.run(tmp_path / "scale", library, probe, False, scale=True)
+
+
+def test_scale_replays_one_frozen_fault_at_each_world_size(tmp_path, monkeypatch):
+    library = _library(tmp_path, monkeypatch)
+    data = cp.load_library(library)
+    data["sync_probe"] = dict(model="14b", nodes=4, dp=2, global_batch_size=32,
+                              fit="narrow", holdout="holdout", base_digest=cp.digest(data),
+                              gradient_bytes_per_s=20e9, control_exposed_s=.2,
+                              fit_exposed_s=.35, holdout_exposed_s=.31)
+    data["provenance"]["cross_layout_sync"] = "measured_14b_dp2"
+    data["comm"]["gradient_bytes_per_s"] = 20e9
+    write_json(library, data)
+    monkeypatch.setattr(fast, "checked_probe", lambda _: True)
+    root = tmp_path / "scale"
+    summary = fast.run(root, library, None, False, scale=True)
+    assert summary["gate_ok"] and summary["event_count"] == summary["path_count"] == 3
+    trace, sha = fast._trace("A-11")
+    for world in (64, 128, 256):
+        name = f"T4-{world}"
+        table = fast.load_path(root, name, 600, library)
+        suite = SimpleNamespace(root=tmp_path, nodes=[f"n{i}" for i in range(32)], job="1234", dry=True)
+        chain_run.measure(suite, name, table, library)
+        preview = read_json(tmp_path / name / "preview.json")
+        srun = preview["srun"]
+        assert srun[srun.index("-w")+1].split(",") == suite.nodes[:world // 8]
+        assert len(preview["attempt"]["physical_ranks"]) == world
+        assert table["sequence_sha256"] == sha
+        assert (table["tp"], table["pp"], table["dp"]) == (8, 4, world // 32)
+        source = cp.NonuniformParallelLayout.from_dict(table["initial_layout"])
+        assert len(source.active_ranks) == world
+        assert all(rep.num_microbatches == 128 // table["dp"] for rep in source.replicas)
+        row, = table["events"]
+        assert row["active_victims"] == [34] and row["lost_fraction"] == 1 / world
+        assert row["positions"] == [{"node_index": 4, "local_gpu": 2}]
+        assert row["offset"] == trace["events"][0]["offset"]
+        assert set(row["active_ranks"] + row["idle_ranks"]) == set(range(world)) - {34}
+        with pytest.raises(ValueError, match="unknown T3"):
+            fast.path_file(root, name, 1200)

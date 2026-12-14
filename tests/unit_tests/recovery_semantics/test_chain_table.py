@@ -74,11 +74,14 @@ def test_reject_stale_or_unsafe_path(bad):
         chain.validate_table(table, source, args, faults, 64 * 2**30)
 
 
-def test_live_cpu_observer_and_release_of_rank_zero(tmp_path, monkeypatch):
+@pytest.mark.parametrize("timed", [False, True])
+def test_live_cpu_observer_and_release_of_rank_zero(tmp_path, monkeypatch, timed):
     from experiments.e2e_eval.chain_planner import parameter_schema
 
     table, source, args, faults = scenario()
     args.rank = 8
+    if timed:
+        table["interval_s"] = 600
     path = tmp_path / "table.json"
     path.write_text(json.dumps(table), encoding="utf-8")
     monkeypatch.setenv("SOFT_CHAIN_TABLE", str(path))
@@ -91,6 +94,10 @@ def test_live_cpu_observer_and_release_of_rank_zero(tmp_path, monkeypatch):
         chain._notify(3)
     finally:
         chain.finish_chain_shadow()
+    if timed:
+        assert observer is None and not (tmp_path / "online").exists()
+        assert chain._control.check(["complete"])
+        return
     assert observer.returncode == 0
     chain.park_chain_controller()
     for i, row in enumerate(table["events"], 1):

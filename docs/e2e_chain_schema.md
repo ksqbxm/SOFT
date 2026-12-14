@@ -18,7 +18,7 @@ SOFT 在 `measurements/` 下保留如下复算材料。
 | `events.jsonl` | 原始逐卡记录，按 rank 文件合并。跨卡的行顺序没有时间含义。每行有 rank、clock_id、attempt 和 event。 |
 | `decision_table.json` | T3 决策表，含冻结事件、初始布局、校准摘要和各次预测值。 |
 | `shared_samples.json` | 共享缓存目录、cache.json 摘要和期望逐批摘要。 |
-| `online/K.json` | 第 K 次故障的后台在线重算和实际执行的离线布局。 |
+| `online/K.json` | 第 K 次故障的后台在线重算和实际执行的离线布局。T5 只测量，不生成此文件。 |
 
 校验器先检查汇总字段和公式，再对 SOFT 使用上述材料从头复算，并要求与汇总一致。解析失败、缺失证据、OOM、跳步、样本不符、时间或峰值异常均不得算作成功。不会补零或跳过失败后继续生成测量。除明确注明为 SOFT 专用的底层证据外，比较系统沿用以下时间、单位、样本和恢复损失定义，各自标明策略、控制面及可用的诊断字段。
 
@@ -50,6 +50,15 @@ SOFT 在 `measurements/` 下保留如下复算材料。
 - `phases` 含 `detect_s`、`abort_s`、`decide_s`、`world_rebuild_s`、`group_build_s`、`state_transfer_s`、`barrier_s`、`recovery_step_wall_s`。均取同一个幸存者，状态搬运指本卡可观测的传输。`barrier_s` 单列迁移后、恢复步前的活动组同步屏障，已含在恢复墙钟内，与注入安全点等待和恢复步内的 donor 梯度等待分开。在线重算不计入查表决策。`wall_minus_phase_sum_s` 为恢复墙钟减去这些阶段之和，可能含未标记时间或阶段重叠，保留符号。
 - `donor_wait_by_rank_s` 为各实际 donor 的梯度同步 GPU 暴露时间，`donor_grad_wait_s` 取最大值。包含同步本身的通信，属于恢复步内的诊断子区间，不另加到墙钟。没有 donor 时为 null。
 - `capacity_bytes` 是各卡实测硬件容量。SOFT 放行要求各事件的 `predicted_recovery_peak_bytes` 不超过硬件，稳态预测距 30.6 GiB 至少 1 GiB。`t0.peak` 以及每次事件的 `recovery_peak`、`aftershock_peak`、`steady_peak` 分别覆盖初始窗口、事件首步、后两步和稳态。按每次提交重置分配器计数器。每窗含 `by_rank` 中所有活动卡的 allocated_bytes、reserved_bytes 以及 `max_allocated_bytes`、`allocated_rank`、`max_reserved_bytes`、`reserved_rank`。并列取最小物理 rank。
+
+## T4 规模扫描与 T5 实时间隔
+
+两项沿用主链的共享缓存、GBS 128、每步证据和恢复计费。每项单独生成一个压缩包和同名 `.sha256`。包内每条路径的 `run/` 含 `chain_summary.json` 与 `measurements/`。
+
+- T4 依次使用同一 32 节点列表的前 8、16、32 个节点，TP8×PP4，DP2、4、8。三个初始布局每副本分别分配 64、32、16 个 microbatch。每个规模独立从第 1 条样本开始，首次故障均取冻结 A-11 第 1 个事件（节点 4、本地卡 2、rank 34），保留原偏移，丢卡比例按各自规模计算。控制器用主链的 sync14 库、600 秒 MTTI 和 30.6 GiB 为三个规模分别生成并核验决策表，再逐个测量。
+- T5 在 256 卡上读取已验证的 A-11/600 表的前四项，逐项核对 `A-11-short.json`。表中的代价列沿用主链，`source_table_sha256` 保存源表摘要。不额外算预测，`online` 和 `online_match` 均为 null。
+- T5 顶层 `interval_s=600`。以第 20 步提交时刻为起点，目标 `scheduled_injection_s` 为起点加上故障编号乘 600 秒。中间持续训练，恢复也占用这段时间。计时幸存者在距目标不超过一个实测参考步时通知所有活动卡选定下一步。冻结 `offset` 仍决定未提交前缀的 microbatch 数，定时器按墙钟目标触发。实际触发由 `injection_s` 给出，`actual_interval_s` 是相邻两次信号的时间差（第一次相对起点），`injection_error_s` 是实际减目标。步长抖动或调度可能导致晚到，原样保留，后续目标不顺延。安全点退出和检测时间口径不变。
+- T5 的前 20 步和各事件的 8 至 13 步统计窗口与主链相同。首个故障前和各窗口结束后至下一次故障之间的普通步均进入 `steps`、总样本和总墙钟，事件的 `extra_steps` 记录窗口结束后的普通步数。`steady_peak` 覆盖该事件第 4 步至下一次故障前的全部步。最后一次故障完成统计窗口即结束。若达到 1,500 步仍未完成，保留失败证据，不回绕缓存。
 
 ## 窗口和计费
 
