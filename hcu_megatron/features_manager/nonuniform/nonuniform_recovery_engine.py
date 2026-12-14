@@ -365,7 +365,10 @@ def install_recovery_engine(*, args, runtime, model=None):
     verified = False
     proof = os.environ.get("SOFT_CHAIN_NODE0_RECEIPT")
     library = getattr(args, "recovery_calibration_data", None) or {}
-    if proof and engine_name == ENGINE_PLANNER and library.get("model_name") == "14b":
+    # The directed 16-rank chain smoke has no library and exits rank 7.
+    # It needs exactly the same independent agent-store receipt as the full chain.
+    chain = os.environ.get("SOFT_CHAIN_TABLE")
+    if proof and engine_name == ENGINE_PLANNER and (chain or library.get("model_name") == "14b"):
         from pathlib import Path
 
         from experiments.e2e_eval.node0_evidence import checked_probe
@@ -427,7 +430,7 @@ def install_recovery_engine(*, args, runtime, model=None):
                 f"survivors of the previous fault: {unknown}"
             )
         survivors -= failed
-    if os.environ.get("SOFT_CHAIN_TABLE"):
+    if chain:
         from .chain_table import install
 
         # ParameterSpec encodes logical shapes, not TP-local sizes. Capture

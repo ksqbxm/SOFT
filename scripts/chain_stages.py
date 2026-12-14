@@ -1,17 +1,72 @@
 """First phase of the chain protocol. Imported by the allocation controller."""
 
+import hashlib
 import json
 import math
-import statistics
 from collections import defaultdict, deque
 from pathlib import Path
 
-from experiments.e2e_eval.config import (P3_MODES, ROOT, generate, read_json,
-                                         write_json)
+from experiments.e2e_eval.chain_report import _peaks, _windows
+from experiments.e2e_eval.config import (P3_MODES, ROOT, digest, generate,
+                                         read_json, write_json)
+from experiments.e2e_eval.dp_exposure import calibrate_dp8
 from experiments.e2e_eval.node0_evidence import validate_receipt
 
 GIB = 2**30
 CPU_ENV = {"ROCR_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "", "CUDA_VISIBLE_DEVICES": ""}
+
+
+def _t0_report(run, spec, report, steps):
+    source = read_json(run / "provenance.json")["source"]
+    contract = spec["contract"]
+    if (source["dirty"] or contract["padded_vocab_size"] != 152576
+            or digest(contract) != spec["execution_contract_digest"]):
+        raise ValueError("unverified t0 execution contract or dirty source")
+    receipt = read_json(run / "shared_samples.json")
+    commits = {i: {r: steps[r][i] for r in range(256)} for i in range(1, 21)}
+    sync = calibrate_dp8(commits, commit=source["commit"], cache_sha256=receipt["cache_sha256"],
+                         rank_mapping=contract["rank_mapping"], execution_contract_digest=digest(contract))
+    gbs = spec["gbs"]
+    intervals = [dict(iteration=c["iteration"], start_s=c["interval_start_s"],
+                      end_s=c["interval_end_s"], duration_s=c["commit_interval_s"],
+                      samples=gbs, commit_wall_ns=c["wall_ns"])
+                 for c in (group[0] for group in commits.values())]
+    windows = _windows(intervals, gbs)
+    for key, first in (("all", 1), ("from_2", 2), ("from_4", 4)):
+        windows[key]["peak"] = _peaks(row for i, group in commits.items() if i >= first for row in group.values())
+    # sync14's homogeneous DP2 control has different shard sizes and is a check only.
+    old_predicted = 3694469120 / sync["bandwidth_bytes_per_s"]
+    old_observed = 0.27553723144531284
+    steady = windows["from_4"]
+    report.update(clock="rank0_perf_counter_s", intervals=intervals, windows=windows, steady_window="from_4",
+                  median_s=steady["median_s"], cv=steady["cv"], cv_percent=100 * steady["cv"],
+                  samples_per_s=steady["samples_per_s"], seq_length=2048, micro_batch_size=1,
+                  peak_reserved_rank=windows["all"]["peak"]["reserved_rank"], dp_sync=sync,
+                  sync14_dp2_check=dict(max_grad_bytes=3694469120, predicted_s=old_predicted,
+                                        observed_s=old_observed, relative_error=old_predicted / old_observed - 1))
+    for card in report["cards"]:
+        card["reserved_headroom_30_6_gib"] = 30.6 - card["peak_reserved_bytes"] / GIB
+        card["reserved_headroom_36_gib"] = 36 - card["peak_reserved_bytes"] / GIB
+    print("T0 seconds 2..20", windows["from_2"]["median_s"], "4..20", steady["median_s"],
+          "steady CV percent", 100 * steady["cv"], "DP8 exposed seconds", sync["exposed_s"], flush=True)
+
+
+def _publish_t0(out, spec, report):
+    """Package the independently verifiable DP8 calibration and ckpt M1 reference."""
+    sync = report["dp_sync"]
+    reference = report["windows"]["from_2"]
+    median = reference["median_s"]
+    m1 = dict(window=list(range(2, 21)), median_s=median, cv=reference["cv"],
+              lower_s=.95 * median, upper_s=1.05 * median, workload_id=spec["workload_id"],
+              execution_contract_digest=sync["execution_contract_digest"], cache_sha256=sync["cache_sha256"],
+              commit=sync["commit"], padded_vocab_size=sync["padded_vocab_size"])
+    artifacts = {"t0.json": report, "m1.json": m1, "dp_sync.json": sync,
+                 "layout.json": spec["contract"]["initial_layout"], "rank_mapping.json": sync["rank_mapping"]}
+    with (out / "SHA256SUMS").open("x", encoding="ascii", newline="\n") as stream:
+        for name, data in artifacts.items():
+            path = out / name
+            write_json(path, data)
+            print(hashlib.sha256(path.read_bytes()).hexdigest(), name, sep="  ", file=stream)
 
 
 def memory_report(run: Path) -> dict:
@@ -21,6 +76,10 @@ def memory_report(run: Path) -> dict:
     spec = read_json(run / "spec.json")
     pp = P3_MODES[spec["mode"]]
     t0 = spec["mode"] == "t0-14b"
+    tp, gbs = (4, 1024) if t0 else (8, 128)
+    dp = 256 // (tp * pp)
+    if t0 and spec["gbs"] != gbs:
+        raise ValueError("wrong t0 global batch size")
     if (result["status"] != "ok" or result["config_id"] != spec["config_id"]
             or result["overlap_grad_reduce"] is not False):
         raise ValueError(f"incomplete or mismatched P3 run {run}")
@@ -36,7 +95,7 @@ def memory_report(run: Path) -> dict:
             if kind == "commit":
                 i = event["iteration"]
                 if (i in steps[rank] or event["skipped"] or event["recovery"]
-                        or event["consumed_samples"] != i * 128):
+                        or event["consumed_samples"] != i * gbs):
                     raise ValueError(f"invalid P3 commit rank {rank} step {i}")
                 steps[rank][i] = event
             else:
@@ -57,14 +116,17 @@ def memory_report(run: Path) -> dict:
             commit = steps[rank][i]
             if t0:
                 start, end = commit["interval_start_s"], commit["interval_end_s"]
+                if (commit.get("rank_location") != spec["contract"]["rank_mapping"][rank]
+                        or commit.get("padded_vocab_size") != 152576):
+                    raise ValueError(f"invalid T0 rank mapping or vocab rank {rank} step {i}")
                 if (not math.isfinite(start) or not math.isfinite(end) or end <= start
                         or not math.isclose(end - start, commit["commit_interval_s"])
                         or (i > 1 and start != steps[rank][i - 1]["interval_end_s"])):
                     raise ValueError(f"invalid T0 interval rank {rank} step {i}")
             a, r = commit["peak_allocated_bytes"], commit["peak_reserved_bytes"]
-            if not (0 < a <= r <= capacity and a >= allocated and r >= reserved):
+            if not 0 < a <= r <= capacity or not t0 and (a < allocated or r < reserved):
                 raise ValueError(f"invalid P3 peak rank {rank} step {i}")
-            allocated, reserved = a, r
+            allocated, reserved = max(a, allocated), max(r, reserved)
         cards.append(dict(
             rank=rank, node_index=rank // 8, local_gpu=rank % 8, hostname=device["hostname"],
             setup_peak_allocated_bytes=setup["setup_peak_allocated_bytes"],
@@ -75,27 +137,14 @@ def memory_report(run: Path) -> dict:
             capacity_minus_reserved_bytes=capacity - reserved,
         ))
     peak = max(cards, key=lambda c: c["peak_allocated_bytes"])
-    report = dict(status="ok", model="14b" if t0 else "32b", tp=8, pp=pp, dp=32 // pp, gbs=128,
-                  microbatches=4 * pp, steps=20, samples=2560, config_id=spec["config_id"],
+    report = dict(status="ok", model="14b" if t0 else "32b", tp=tp, pp=pp, dp=dp, gbs=gbs,
+                  microbatches=gbs // dp, steps=20, samples=20 * gbs, config_id=spec["config_id"],
                   peak_rank=peak["rank"], peak_allocated_bytes=peak["peak_allocated_bytes"],
                   peak_reserved_bytes=max(c["peak_reserved_bytes"] for c in cards),
                   headroom_30_6_gib=peak["headroom_30_6_gib"], headroom_36_gib=peak["headroom_36_gib"],
                   cards=cards)
     if t0:
-        rows = [steps[0][i] for i in range(1, 21)]
-        times = [c["commit_interval_s"] for c in rows]
-        median = statistics.median(times)
-        cv = statistics.pstdev(times) / statistics.mean(times)
-        report.update(clock="rank0_perf_counter_s", median_s=median, cv=cv, cv_percent=100 * cv,
-                      samples_per_s=128 / median, seq_length=2048, micro_batch_size=1,
-                      peak_reserved_rank=max(cards, key=lambda c: c["peak_reserved_bytes"])["rank"],
-                      intervals=[dict(iteration=c["iteration"], start_s=c["interval_start_s"],
-                                      end_s=c["interval_end_s"], duration_s=c["commit_interval_s"],
-                                      samples=128, commit_wall_ns=c["wall_ns"]) for c in rows])
-        for card in cards:
-            card["reserved_headroom_30_6_gib"] = 30.6 - card["peak_reserved_bytes"] / GIB
-            card["reserved_headroom_36_gib"] = 36 - card["peak_reserved_bytes"] / GIB
-        print("T0 median seconds", median, "CV percent", 100 * cv, flush=True)
+        _t0_report(run, spec, report, steps)
     write_json(folder / ("t0.json" if t0 else "p3_memory.json"), report)
     return report
 
@@ -150,6 +199,8 @@ def collect(suite, part: str) -> None:
             if result["status"] != "ok":
                 raise ValueError(str(result))
             summary = memory_report(Path(result["run_dir"]))
+            if part == "t0-14b":
+                _publish_t0(out, read_json(path), summary)
             print(part, "peak rank", summary["peak_rank"], "GiB", summary["peak_allocated_bytes"] / GIB)
     else:
         raise ValueError(part)

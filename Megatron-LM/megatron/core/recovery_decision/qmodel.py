@@ -17,6 +17,7 @@ the E1 fit emits them.
 """
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 from ..nonuniform_parallel_layout import NonuniformParallelLayout, ReplicaStage
 from .model_shape import ModelShape, stage_param_count
@@ -168,6 +169,54 @@ def gradient_finish(
         end = start
     return clocks
 
+@lru_cache(maxsize=8192)
+def _last_backward(spec):
+    # The timing signature includes all link directions, service times and MB counts.
+    return tuple(ops[-1].end for ops in simulate_replica(spec).ops)
+
+
+@dataclass(frozen=True)
+class DPSync:
+    """FP32 gradients on TP shards, including replicated layer norms and Q/K norms."""
+
+    bandwidth: float
+    sharded_per_layer: int
+    replicated_per_layer: int
+    vocab_matrix: int
+    final_norm: int
+
+    @classmethod
+    def from_args(cls, args, shape):
+        bandwidth = args.dp_sync["bandwidth_bytes_per_s"]
+        if not 0 < bandwidth < float("inf"):
+            raise ValueError("invalid DP gradient bandwidth")
+        h = args.hidden_size
+        return cls(bandwidth, int(shape.decoder_params_per_layer) - 2*h, 2*(h + args.kv_channels),
+                   int(shape.embedding_params), h)
+
+    @lru_cache(maxsize=4096)
+    def payload(self, layers, tp, first, last):
+        weights = self.sharded_per_layer * layers + self.vocab_matrix * (int(first) + int(last))
+        return 4 * (weights // tp + self.replicated_per_layer * layers + self.final_norm * int(last))
+
+    def sizes(self, layout):
+        return [(self.payload(stage.num_layers, stage.tp_size, i == 0, i == len(rep.stages)-1),
+                 rep.replica_id, i, stage.tp_ranks)
+                for rep in layout.replicas for i, stage in enumerate(rep.stages)]
+
+    def describe(self, layout):
+        sizes = self.sizes(layout)
+        peak = max(v[0] for v in sizes)
+        return dict(max_grad_bytes=peak, mean_grad_bytes=sum(b*len(rs) for b, _, _, rs in sizes) /
+                    len(layout.active_ranks), max_grad_ranks=sorted(r for b, _, _, rs in sizes if b == peak for r in rs),
+                    max_grad_stages=[[rid, i] for b, rid, i, _ in sizes if b == peak],
+                    bandwidth_bytes_per_s=self.bandwidth, dp=len(layout.replicas),
+                    exposed_s=self.seconds(len(layout.replicas), peak))
+
+    def seconds(self, dp, peak):
+        return peak * (2 * (dp - 1) / dp) / self.bandwidth
+
+
 class QModel:
     """The four-outlet scorer over one fault context's candidate layouts."""
 
@@ -188,6 +237,7 @@ class QModel:
         c_sync_s: float = 0.0,
         t_residual_s: float = 0.0,
         grad_bytes_per_s: float | None = None,
+        dp_sync: DPSync | None = None,
     ):
         self.core = core
         self.tau_fwd = tau_fwd
@@ -204,6 +254,7 @@ class QModel:
         self.rho_sync = rho_sync
         self.c_sync_s = c_sync_s
         self.t_residual_s = t_residual_s
+        self.dp_sync = dp_sync
         self.grad_bytes_per_s = grad_bytes_per_s
         if grad_bytes_per_s is not None and not 0 < grad_bytes_per_s < float("inf"):
             raise ValueError("gradient bandwidth must be finite and positive")
@@ -266,7 +317,6 @@ class QModel:
 
     def _stage_ready(self, layout: NonuniformParallelLayout) -> list[tuple[float, ...]]:
         """Finish of each stage's last backward, before inter-replica sync."""
-        ready = {}
         clocks = []
         for replica in layout.replicas:
             first_last = [
@@ -289,9 +339,7 @@ class QModel:
                 num_microbatches=replica.num_microbatches, link_latency=links, backward_link_latency=backward_links,
                 relay_latency=tuple(self.boundary_s(left, right, relay_only=True) for left, right in boundaries),
             )
-            if spec not in ready:
-                ready[spec] = tuple(ops[-1].end for ops in simulate_replica(spec).ops)
-            clocks.append(ready[spec])
+            clocks.append(_last_backward(spec))
         return clocks
 
     def t_compute(self, layout: NonuniformParallelLayout) -> float:
@@ -312,9 +360,16 @@ class QModel:
             ]
         return gradient_finish(layout, ready, self.workload.model_shape, self.grad_bytes_per_s, hops)
 
-    def baseline_sync_s(self, dp: int) -> float:
-        """Use the same ordinary DP exposure for every multi-replica candidate."""
-        return self.rho_sync * self.c_sync_s if dp > 1 else 0.0
+    def baseline_sync_s(self, dp: int, *, spec=None, layout=None) -> float:
+        """Use the identical peak shard in the admissible bound and the full score."""
+        if self.dp_sync is None or dp == 1:
+            return self.rho_sync * self.c_sync_s if dp > 1 else 0.0
+        if spec is not None:
+            peak = max(self.dp_sync.payload(hi-lo, tp, i == 0, i == len(stages)-1)
+                       for _, _, stages in spec for i, (lo, hi, tp, _) in enumerate(stages))
+        else:
+            peak = max(entry[0] for entry in self.dp_sync.sizes(layout))
+        return self.dp_sync.seconds(dp, peak)
 
     def step_components(self, layout: NonuniformParallelLayout) -> dict[str, float]:
         """Return additive seconds, exposing only sync beyond the slowest replica."""
@@ -323,7 +378,7 @@ class QModel:
         synced = self.synchronized_ready(layout, ready)
         finish = max(map(max, synced))
         return dict(compute_s=compute, cross_layout_sync_s=finish - compute,
-                    baseline_sync_s=self.baseline_sync_s(len(layout.replicas)), residual_s=self.t_residual_s)
+                    baseline_sync_s=self.baseline_sync_s(len(layout.replicas), layout=layout), residual_s=self.t_residual_s)
 
     def t_hat(self, layout: NonuniformParallelLayout) -> float:
         """Outlet 3: full scorer T-hat (seconds)."""

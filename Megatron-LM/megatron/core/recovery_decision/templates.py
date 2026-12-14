@@ -87,7 +87,7 @@ def _landing_placements(evicted, base, legal_tps, forbid, failed, ranks_per_node
             yield clone
 
 
-def _node_groups(stages, survivors, max_tp, legal_tps, ranks_per_node):
+def _node_groups(stages, survivors, max_tp, legal_tps, ranks_per_node, *, allow_idle=False):
     """Pack each physical node, preferring existing complete TP groups."""
     available = set(survivors)
     groups = []
@@ -102,7 +102,7 @@ def _node_groups(stages, survivors, max_tp, legal_tps, ranks_per_node):
                 chunk = tuple(local[offset:offset + width])
                 groups.append(chunk)
                 available.difference_update(chunk)
-    return tuple(groups) if not available else ()
+    return tuple(groups) if allow_idle or not available else ()
 
 
 def _layer_split(widths, num_layers):
@@ -311,7 +311,49 @@ def _cost_split(groups, num_layers, stage_cost, caps=None):
     return max(cost(i, n) for i, n in enumerate(layers)), layers
 
 
-def shrink_idle(source, failed, legal_tps, ranks_per_node):
+def global_uniform_repairs(source, failed, ranks_per_node, initial_pp, stage_cost, *, force_pp=None):
+    """Minimax TP4 cuts at every feasible DP and PP, with two deterministic placements.
+
+    Reuse intact groups with the most local layers first or pack in physical
+    order. Each prefix of whole replicas is a distinct candidate. The full
+    constraint checker excludes any cut that strands optimizer shards.
+    """
+    survivors = set(source.active_ranks) - failed
+    if force_pp is not None:
+        # Exercise control-only rank zero and multi-worker exits in the 16-card smoke.
+        if force_pp != 1 or initial_pp != 2 or survivors != set(range(16)) - {7}:
+            raise ValueError("directed placement is only valid for the first smoke fault")
+        groups = ((1, 2, 3, 4), (8, 9, 10, 11), (12, 13, 14, 15))
+        yield tuple((i, 1, ((0, source.num_layers, 4, group),)) for i, group in enumerate(groups))
+        return
+
+    stages = [stage for _, _, rep in spec_of(source) for stage in rep]
+    intact = _node_groups(stages, survivors, 4, (4,), ranks_per_node, allow_idle=True)
+    compact = _node_groups((), survivors, 4, (4,), ranks_per_node, allow_idle=True)
+    old = {ranks: (lo, hi) for lo, hi, tp, ranks in stages if tp == 4}
+    max_pp = min(source.num_layers, len(intact), initial_pp * 2)
+    for pp in range((initial_pp + 1) // 2, max_pp + 1):
+        _, layers = _cost_split(intact[:pp], source.num_layers, stage_cost)
+        remaining = list(intact)
+        slots = _stages_for_groups(intact[:pp], layers)
+        reuse = []
+        for _ in range(len(intact) // pp):
+            for lo, hi, _, _group in slots:
+                def score(group):
+                    start, end = old.get(group, (0, 0))
+                    return (lo == start and hi == end, min(hi, end) - max(lo, start))
+                best = max(remaining, key=score)
+                remaining.remove(best)
+                reuse.append(best)
+        for groups in (reuse, compact):
+            result = []
+            for rid in range(len(groups) // pp):
+                placed = groups[rid * pp:(rid + 1) * pp]
+                result.append((rid, 1, tuple(_stages_for_groups(placed, layers))))
+                yield tuple(result)
+
+
+def shrink_idle(source, failed, legal_tps, ranks_per_node, *, allow_node0_idle=False):
     """Keep the largest legal surviving subset of each affected TP group."""
     base = _clone(spec_of(source))
     for _rid, _mb, stages in base:
@@ -323,15 +365,15 @@ def shrink_idle(source, failed, legal_tps, ranks_per_node):
             if not widths:
                 return
             width = max(widths)
-            if any(r < ranks_per_node for r in kept[width:]):
+            if not allow_node0_idle and any(r < ranks_per_node for r in kept[width:]):
                 return
             stage[2:] = [width, kept[:width]]
     yield canonical_spec(base)
 
 
-def proportional_shrink_idle(source, failed, legal_tps, ranks_per_node):
+def proportional_shrink_idle(source, failed, legal_tps, ranks_per_node, *, allow_node0_idle=False):
     """Rebalance each damaged replica in proportion to its surviving TP widths."""
-    for spec in shrink_idle(source, failed, legal_tps, ranks_per_node):
+    for spec in shrink_idle(source, failed, legal_tps, ranks_per_node, allow_node0_idle=allow_node0_idle):
         changed = _clone(spec)
         for replica, row in zip(source.replicas, changed):
             if not failed.isdisjoint(replica.ranks):
@@ -341,13 +383,14 @@ def proportional_shrink_idle(source, failed, legal_tps, ranks_per_node):
         yield canonical_spec(changed)
 
 
-def cost_repartitions(source, failed, legal_tps, ranks_per_node, stage_cost, stop, layer_caps=None):
+def cost_repartitions(source, failed, legal_tps, ranks_per_node, stage_cost, stop, layer_caps=None,
+                      *, allow_node0_idle=False):
     """Emit both directions and all rotations. Only the search can bound J."""
     damaged = {r.replica_id for r in source.replicas if not failed.isdisjoint(r.ranks)}
     seeds = (spec for kind, spec in surgical_candidates(
         source, failed, legal_tps=legal_tps, ranks_per_node=ranks_per_node
     ) if kind in ("joint_repair", "replica_rearrange"))
-    shrunk = shrink_idle(source, failed, legal_tps, ranks_per_node)
+    shrunk = shrink_idle(source, failed, legal_tps, ranks_per_node, allow_node0_idle=allow_node0_idle)
     # Cache layer cuts, never discard placements with equal TP widths.
     # Their node boundaries and migration sources need not be equivalent.
     splits = {}

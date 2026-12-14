@@ -91,11 +91,19 @@ def main():
     cases = {}
     for name in fast.FORMAL:
         if args.legacy:
-            old = read_json(fast.path_file(args.legacy, name, 600))
+            old = read_json(args.legacy / "paths" / f"{name}-pp4-mtti600-hbm30.6.json")
             if old["calibration_digest"] != cp.digest(library):
                 raise ValueError("legacy calibration mismatch")
             cases[name, "legacy"] = account(old, library, legacy=True)
-        table = fast.load_path(args.standard, name, 600, args.library)
+        # This historical ablation uses the TP8/PP4, GBS128 DP2-constant control.
+        file = f"paths/{name}-pp4-mtti600-hbm30.6.json"
+        table = read_json(args.standard / file)
+        row, = [r for r in read_json(args.standard / "summary.json")["paths"] if r["file"] == file]
+        if (not row["gate_ok"] or row["digest"] != cp.digest(table)
+                or table["calibration_digest"] != cp.digest(library) or table["gbs"] != 128
+                or table["sequence_sha256"] != fast._trace(name)[1]
+                or table["provenance"].get("dp_gradient_sync") != "measured_dp2_constant"):
+            raise ValueError("expected validated historical TP8 PP4 control")
         cases[name, "standard"] = account(table, library)
     jobs = [(name, variant, library) for name in fast.FORMAL for variant in ("hide", "bf16")]
     with ProcessPoolExecutor(max_workers=len(jobs)) as pool:

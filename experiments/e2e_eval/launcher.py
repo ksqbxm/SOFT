@@ -125,13 +125,19 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
             run.mkdir(parents=True, exist_ok=False)
         from shared_samples import CACHE, applies, verify
 
+        cyclic = spec["mode"] in ("chain", "t0-14b") and spec["gbs"] in (256, 1024)
+        if cyclic:
+            if not applies(spec):
+                raise ValueError("missing shared sample contract")
+            write_json(run / "layout.json", spec["contract"]["initial_layout"])
+            write_json(run / "rank_mapping.json", spec["contract"]["rank_mapping"])
         if applies(spec):
-            if spec["seed"] != 1234 or spec["train_iters"] > 1500:
+            if spec["seed"] != 1234 or (not cyclic and spec["train_iters"] > 1500):
                 raise ValueError("14B evaluation outside shared sample contract")
             checksum = verify(CACHE)
             batches = read_json(CACHE / "cache.json")["batch_sha256"]
             write_json(run / "shared_samples.json", dict(directory=str(CACHE), cache_sha256=checksum,
-                                                        batch_sha256=batches[:spec["train_iters"]]))
+                                                        batch_sha256=batches if cyclic else batches[:spec["train_iters"]]))
         # Host parsing publishes combined events alongside the container's rank profiles.
         if spec.get("diagnostic"):
             (run / "measurements").mkdir()

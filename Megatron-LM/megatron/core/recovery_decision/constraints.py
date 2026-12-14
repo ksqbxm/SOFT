@@ -95,6 +95,7 @@ class RecoveryConstraintChecker:
         hbm_bytes_per_gpu: float | None = None,
         ranks_per_node: int = 8,
         stage_memory_bytes: Callable[[ReplicaStage], float] | None = None,
+        allow_node0_idle: bool = False,
     ) -> None:
         if global_batch_size <= 0:
             raise ValueError(f"global_batch_size must be positive, got {global_batch_size}")
@@ -103,6 +104,7 @@ class RecoveryConstraintChecker:
         if ranks_per_node < 1:
             raise ValueError("ranks_per_node must be positive")
         self.ranks_per_node = ranks_per_node
+        self.allow_node0_idle = allow_node0_idle
         self._coverage = {}
         self.source = source
         self.failed_ranks = frozenset(failed_ranks)
@@ -212,7 +214,7 @@ class RecoveryConstraintChecker:
                 )
             )
         idle = self.survivors - placed
-        if any(rank < self.ranks_per_node for rank in idle):
+        if not self.allow_node0_idle and any(rank < self.ranks_per_node for rank in idle):
             violations.append(Violation(ALL_RANKS_PLACED, "cannot idle survivors on TCPStore node 0"))
         elif idle and not self._covered(self.failed_ranks | idle):
             violations.append(Violation(COVERAGE_GAP, "fault and idle ranks leave state uncovered"))

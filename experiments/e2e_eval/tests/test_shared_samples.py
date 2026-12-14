@@ -102,6 +102,10 @@ def test_cache_training_and_verification(tmp_path, monkeypatch):
             raise AssertionError("training fell back to the short dataset")
 
     entrypoint.tag_training_samples(Train, cache)
+    wrapped = Train()[count + 7]
+    assert wrapped["_e2e_sample_id"] == 7 and torch.equal(wrapped["tokens"], t[:-1] + 7)
+    with pytest.raises(ValueError, match="logical sample"):
+        Train()[-1]
     batches = (torch.utils.data.default_collate([Train()[i]]) for i in range(shared.GBS))
     samples = []
     for i, item in enumerate(entrypoint.consumed_batches(batches, samples)):
@@ -132,6 +136,41 @@ def test_scope():
     assert shared.applies(dict(args, mode="chain"))
     assert not shared.applies(dict(args, model_name="32b"))
     assert not shared.applies(dict(args, gbs=32))
+    assert shared.applies(dict(args, mode="t0-14b", model=dict(tp=4, pp=8), gbs=1024))
+    assert shared.applies(dict(args, mode="chain", model=dict(tp=4, pp=2), gbs=256))
+
+
+def test_cyclic_blocks_and_per_replica_order():
+    import parse_logs
+
+    # The 188th commit wraps midway through the second replica.
+    batch = [[i % 192000, 2048, "a" * 64] for i in range(187 * 1024, 188 * 1024)]
+    hashes = [""] * 1500
+    for j in range(0, 1024, 128):
+        hashes[batch[j][0] // 128] = digest(batch[j:j+128])
+    assert batch[511][0] == 191999 and batch[512][0] == 0
+    assert shared.verify_batch(batch, 188, 1024, hashes) == digest(batch)
+    assert shared.verify_batch(batch, 188 + 375, 1024, hashes) == digest(batch)
+    with pytest.raises(ValueError, match="IDs or order"):
+        shared.verify_batch(sorted(batch), 188, 1024, hashes)
+    layout = dict(replicas=[dict(replica_id=r, num_microbatches=m, stages=[dict(ranks=[1-r])])
+                            for r, m in enumerate((430, 594))])
+    events = [dict(event="commit", attempt=0, iteration=188, skipped=False, recovery=False,
+                   duration_s=1, commit_interval_s=1, consumed_samples=188*1024, samples=rows,
+                   rank=r, rank_location=[1-r, 0, 0], padded_vocab_size=152576)
+              for r, rows in enumerate((batch[430:], batch[:430]))]
+    issues = []
+    parse_logs.committed_batches(events, 1024, issues, hashes, layout)
+    assert not issues
+    batch[800][2] = "b" * 64
+    parse_logs.committed_batches(events, 1024, issues, hashes, layout)
+    assert "shared cache content" in issues[-1]
+    events[0]["padded_vocab_size"] = 152064
+    with pytest.raises(ValueError, match="vocabulary"):
+        shared.committed_rows(events, layout)
+    events[0].update(padded_vocab_size=152576, rank_location=[0, 0, 0])
+    with pytest.raises(ValueError, match="rank mapping"):
+        shared.committed_rows(events, layout)
 
 
 def historical_run(root, suffix, status="ok"):

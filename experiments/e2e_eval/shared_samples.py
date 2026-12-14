@@ -3,9 +3,9 @@ import hashlib
 from pathlib import Path
 
 if __package__:
-    from .config import DATA, TOKENIZER, read_json
+    from .config import DATA, TOKENIZER, digest, read_json
 else:
-    from config import DATA, TOKENIZER, read_json
+    from config import DATA, TOKENIZER, digest, read_json
 
 RUNS = Path("/public/home/qianyj1/harry/lxh/e2e_runs")
 CACHE = RUNS / "soft_samples_14b_s1234_n192000_v1"
@@ -16,8 +16,50 @@ TOKENIZER_SHA256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492
 
 def applies(spec):
     """Include initial and recovered 14B evaluation layouts, independent of live DP."""
-    return (spec["method"] == "soft" and spec["model_name"] == "14b" and spec["gbs"] == GBS
-            and (spec.get("mode") == "chain" or (spec["model"]["tp"], spec["model"]["pp"]) == (8, 4)))
+    if spec["method"] != "soft" or spec["model_name"] != "14b":
+        return False
+    mode = spec.get("mode")
+    if spec["gbs"] == GBS:
+        return mode == "chain" or (spec["model"]["tp"], spec["model"]["pp"]) == (8, 4)
+    return mode in ("chain", "t0-14b") and spec["gbs"] in (256, 1024)
+
+
+def verify_batch(batch, step, gbs, hashes):
+    """Compare one logical step (one-based) to the immutable 128-row cache blocks."""
+    if step < 1 or gbs <= 0 or gbs % GBS or len(batch) != gbs:
+        raise ValueError(f"invalid shared batch at step {step}")
+    start = (step - 1) * gbs
+    for offset in range(0, gbs, GBS):
+        first = (start + offset) % COUNT
+        rows = batch[offset:offset + GBS]
+        if [row[0] for row in rows] != list(range(first, first + GBS)):
+            raise ValueError(f"shared sample IDs or order differ at step {step}, offset {offset}")
+        block = first // GBS
+        if block >= len(hashes) or digest(rows) != hashes[block]:
+            raise ValueError(f"shared cache content differs at step {step}, block {block}")
+    return digest(batch)
+
+
+def committed_rows(group, layout):
+    """Check actual rank placement and concatenate witnesses by logical replica offset."""
+    rows = {r["rank"]: r for r in group}
+    samples = []
+    expected = set()
+    for replica in layout["replicas"]:
+        for stage, segment in enumerate(replica["stages"]):
+            for tp, rank in enumerate(segment["ranks"]):
+                row = rows.get(rank)
+                location = [replica["replica_id"], stage, tp]
+                if not row or row.get("rank_location") != location or row.get("padded_vocab_size") != VOCAB:
+                    raise ValueError(f"invalid rank mapping or vocabulary on rank {rank}")
+                expected.add(rank)
+                count = replica["num_microbatches"] if stage == tp == 0 else 0
+                if len(row["samples"]) != count:
+                    raise ValueError(f"wrong sample count on rank {rank}")
+                samples.extend(row["samples"])
+    if expected != rows.keys() or len(rows) != len(group):
+        raise ValueError("unexpected input ranks")
+    return samples
 
 
 def sha(path):
@@ -74,6 +116,11 @@ class SharedRows:
                 raise ValueError(f"bad shared array {key}")
             self.rows[key] = a
         self.mask = None
+
+    def physical_id(self, idx):
+        if idx is None or idx < 0:
+            raise ValueError(f"invalid logical sample ID {idx}")
+        return idx % len(self.rows["sample_ids"])
 
     def get(self, dataset, idx):
         import torch

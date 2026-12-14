@@ -1,5 +1,6 @@
 """Exercise the new admission checks, allocation plan and per-rank P3 report without GPUs."""
 
+import hashlib
 import json
 import tarfile
 from pathlib import Path
@@ -8,8 +9,10 @@ from types import SimpleNamespace
 import pytest
 
 from experiments.e2e_eval import config
+from experiments.e2e_eval.dp_exposure import exposure, validate_dp_sync
 from scripts import batch4_cluster as cluster
-from scripts.chain_stages import GIB, failure_excerpt, memory_report
+from scripts.chain_stages import (GIB, _publish_t0, failure_excerpt,
+                                  memory_report)
 
 
 def test_controller_matrix(tmp_path):
@@ -61,13 +64,20 @@ def test_t0_14b_plan(tmp_path):
     assert spec["model_name"] == "14b" and not spec["faults"]
     assert spec["env"]["NU_PREALLOC_VRAM_GB"] == "36" and spec["env"]["TORCH_COMPILE_DISABLE"] == "1"
     for key, value in (("num-layers", "40"), ("seq-length", "2048"), ("micro-batch-size", "1"),
-                       ("global-batch-size", "128"), ("train-iters", "20"), ("recompute-granularity", "full"),
-                       ("tensor-model-parallel-size", "8"), ("pipeline-model-parallel-size", "4"),
+                       ("global-batch-size", "1024"), ("train-iters", "20"), ("recompute-granularity", "full"),
+                       ("tensor-model-parallel-size", "4"), ("pipeline-model-parallel-size", "8"),
+                       ("make-vocab-size-divisible-by", "256"),
                        ("recovery-calibration-mode", "build"), ("nonuniform-overlap-grad-reduce", "off")):
         assert args[args.index("--" + key) + 1] == value
     assert not any("profil" in x or "timing" in x or "elastic-config" in x for x in args)
     replicas = config.read_json(Path(trial["spec"]).with_name("layout.json"))["replicas"]
-    assert len(replicas) == 8 and all(r["num_microbatches"] == 16 for r in replicas)
+    assert len(replicas) == 8 and all(r["num_microbatches"] == 128 for r in replicas)
+    assert spec["contract"]["padded_vocab_size"] == 152576
+    assert spec["contract"]["rank_mapping"] == [[r // 32, r // 4 % 8, r % 4] for r in range(256)]
+    assert spec["contract"]["initial_layout"]["replicas"] == replicas
+    assert spec["execution_contract_digest"] == config.digest(spec["contract"])
+    with pytest.raises(ValueError):
+        config.validate_train_argv(spec, args + ["--padded-vocab-size", "152064"])
     for override in (dict(faults=[1]), dict(model_name="32b"), dict(recovery_calibration_mode="require")):
         with pytest.raises(ValueError):
             config.validate_spec(dict(spec, **override))
@@ -76,7 +86,16 @@ def test_t0_14b_plan(tmp_path):
 @pytest.mark.parametrize("mode", ["p3-pp8", "t0-14b"])
 def test_p3_memory_requires_all_ranks_and_steps(tmp_path, mode):
     folder = tmp_path / "measurements"
-    config.write_json(tmp_path / "spec.json", dict(mode=mode, config_id="p3"))
+    t0 = mode == "t0-14b"
+    gbs = 1024 if t0 else 128
+    spec = dict(mode=mode, gbs=gbs, config_id="p3")
+    if t0:
+        raw = config.layout(config.model_preset("14b", 256, mode), 256, gbs=gbs)
+        contract = dict(padded_vocab_size=152576, rank_mapping=config.rank_mapping(raw, 256), initial_layout=raw)
+        spec.update(contract=contract, execution_contract_digest=config.digest(contract), workload_id="b" * 64)
+        config.write_json(tmp_path / "provenance.json", dict(source=dict(commit="a"*40, dirty=False)))
+        config.write_json(tmp_path / "shared_samples.json", dict(cache_sha256="c"*64))
+    config.write_json(tmp_path / "spec.json", spec)
     config.write_json(folder / "measurements.json", dict(status="ok", config_id="p3", overlap_grad_reduce=False))
     with (folder / "events.jsonl").open("w") as stream:
         for rank in range(256):
@@ -85,21 +104,65 @@ def test_p3_memory_requires_all_ranks_and_steps(tmp_path, mode):
             emit("runtime", memory_bytes=64*GIB, hostname=str(rank//8), physical_rank=rank, local_device=rank%8)
             emit("train_ready", setup_peak_allocated_bytes=4*GIB, setup_peak_reserved_bytes=36*GIB)
             for step in range(1, 21):
-                emit("commit", iteration=step, skipped=False, recovery=False, consumed_samples=128*step,
-                     interval_start_s=step * 2, interval_end_s=step * 2 + 2, commit_interval_s=2,
-                     wall_ns=step * 2000000000, peak_allocated_bytes=(31 if rank == 244 else 24)*GIB, peak_reserved_bytes=36*GIB)
+                extra = {}
+                if t0:
+                    sync = dict(ready_s=.5 if rank == 5 else .25, done_s=.75 if rank == 9 else .625,
+                                grad_bytes=2048 if rank == 0 else 1024)
+                    extra.update(rank_location=contract["rank_mapping"][rank], padded_vocab_size=152576,
+                                 dp_sync=sync)
+                heavy = rank == 244 and (not t0 or step == 1)
+                emit("commit", iteration=step, skipped=False, recovery=False, consumed_samples=gbs*step,
+                     interval_start_s=step*(step-1)//2, interval_end_s=step*(step+1)//2, commit_interval_s=step,
+                     wall_ns=step*2000000000, peak_allocated_bytes=(31 if heavy else 24)*GIB,
+                     peak_reserved_bytes=36*GIB, **extra)
     result = memory_report(tmp_path)
-    if mode == "t0-14b":
-        assert result["model"] == "14b" and result["median_s"] == 2 and result["cv"] == 0
+    if t0:
+        assert result["model"] == "14b" and result["median_s"] == 12 and result["cv"] > 0
         assert len(result["intervals"]) == 20 and (folder / "t0.json").is_file()
         assert result["cards"][0]["reserved_headroom_36_gib"] == 0
+        assert result["windows"]["from_2"]["peak"]["max_allocated_bytes"] == 24*GIB
+        assert result["windows"]["all"]["median_s"] == 10.5
+        _publish_t0(tmp_path, spec, result)
+        m1 = config.read_json(tmp_path / "m1.json")
+        assert m1["median_s"] == 11 and m1["lower_s"] == pytest.approx(10.45)
+        assert m1["upper_s"] == pytest.approx(11.55)
+        assert config.read_json(tmp_path / "layout.json") == raw
+        assert config.read_json(tmp_path / "rank_mapping.json") == contract["rank_mapping"]
+        for line in (tmp_path / "SHA256SUMS").read_text().splitlines():
+            checksum, name = line.split()
+            assert checksum == hashlib.sha256((tmp_path / name).read_bytes()).hexdigest()
+        record = validate_dp_sync(config.read_json(tmp_path / "dp_sync.json"))
+        assert record["max_grad_bytes"] == 2048 and record["mean_grad_bytes"] == 1028
+        assert record["exposed_s"] == .25 and record["bandwidth_bytes_per_s"] == 2048*1.75/.25
+        assert result["sync14_dp2_check"]["predicted_s"] == 3694469120 / record["bandwidth_bytes_per_s"]
+        for override in [dict(samples=record["samples"][1:]), dict(bandwidth_bytes_per_s=1),
+                         dict(padded_vocab_size=152064), dict(commit=""), dict(rank_mapping=[])]:
+            with pytest.raises(ValueError):
+                validate_dp_sync(dict(record, **override))
     assert len(result["cards"]) == 256 and result["peak_rank"] == 244
     assert result["headroom_30_6_gib"] == pytest.approx(-.4)
-    assert result["headroom_36_gib"] == 5 and result["samples"] == 2560
+    assert result["headroom_36_gib"] == 5 and result["samples"] == 20 * gbs
     path = folder / "events.jsonl"
     path.write_text("\n".join(path.read_text().splitlines()[:-1]))
     with pytest.raises(ValueError, match="rank 255"):
         memory_report(tmp_path)
+
+
+@pytest.mark.parametrize("world", [64, 128, 256])
+def test_t4_dp_exposure_against_t0(world):
+    commits = {i: {r: dict(dp_sync=dict(ready_s=1, done_s=1.25 if i >= 4 else 2, grad_bytes=500))
+                   for r in range(world)} for i in range(1, 21)}
+    result = exposure(commits, world, bandwidth=2000)
+    dp = world // 32
+    assert result["exposed_s"] == .25
+    assert result["predicted_s"] == 500*2*(dp-1)/dp/2000
+    assert result["relative_error"] == result["predicted_s"]/.25-1
+    commits[3][1]["dp_sync"]["grad_bytes"] = 1
+    with pytest.raises(ValueError, match="bytes changed"):
+        exposure(commits, world, bandwidth=2000)
+    del commits[3][1]
+    with pytest.raises(ValueError, match="rank evidence"):
+        exposure(commits, world, bandwidth=2000)
 
 
 def test_first_allocation_skips_only_busy_nodes():

@@ -9,31 +9,12 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
-from config import (
-    ATOMIC,
-    PAPER_CKPT_INTERVAL,
-    atomic_window,
-    digest,
-    parallel_identity,
-    parse_json,
-    read_json,
-    surviving_ranks,
-    validate_spec,
-    write_json,
-)
-from evidence import (
-    active_after,
-    boolean,
-    fields,
-    formal_window,
-    net_pause,
-    rank_list,
-    seconds,
-    string,
-    uint,
-    validate_event,
-    workload_evidence,
-)
+from config import (ATOMIC, PAPER_CKPT_INTERVAL, atomic_window, digest,
+                    parallel_identity, parse_json, read_json, surviving_ranks,
+                    validate_spec, write_json)
+from evidence import (active_after, boolean, fields, formal_window, net_pause,
+                      rank_list, seconds, string, uint, validate_event,
+                      workload_evidence)
 
 ITERATION = re.compile(r"iteration\s+(\d+)/\s*\d+.*?elapsed time per iteration \(ms\):\s*(\d+(?:\.\d+)?)")
 
@@ -46,7 +27,7 @@ def lines(path: Path):
         yield from stream
 
 
-def committed_batches(events, gbs, issues, expected_batches=None):
+def committed_batches(events, gbs, issues, expected_batches=None, layout=None):
     """One complete, unique batch per attempt/step. Replays must match the first commit."""
     by_step = defaultdict(list)
     for e in events:
@@ -64,15 +45,25 @@ def committed_batches(events, gbs, issues, expected_batches=None):
             for r in group
         ):
             issues.append(f"invalid optimizer commit at attempt {attempt}, step {iteration}")
-        if any([s[0] for s in r["samples"]] != sorted(s[0] for s in r["samples"]) for r in group):
-            issues.append(f"out-of-order samples at attempt {attempt}, step {iteration}")
-        batch = sorted(sample for r in group for sample in r["samples"])
-        start = (iteration - 1) * gbs
-        if [s[0] for s in batch] != list(range(start, start + gbs)):
-            issues.append(f"consumed batch IDs differ at attempt {attempt}, step {iteration}")
-        if expected_batches is not None and (
-                not 1 <= iteration <= len(expected_batches) or digest(batch) != expected_batches[iteration - 1]):
-            issues.append(f"shared cache content differs at attempt {attempt}, step {iteration}")
+        if layout is not None:
+            from shared_samples import committed_rows, verify_batch
+
+            batch = []
+            try:
+                batch = committed_rows(group, layout)
+                verify_batch(batch, iteration, gbs, expected_batches or [])
+            except ValueError as exc:
+                issues.append(f"attempt {attempt}, step {iteration}: {exc}")
+        else:
+            if any([s[0] for s in r["samples"]] != sorted(s[0] for s in r["samples"]) for r in group):
+                issues.append(f"out-of-order samples at attempt {attempt}, step {iteration}")
+            batch = sorted(sample for r in group for sample in r["samples"])
+            start = (iteration - 1) * gbs
+            if [s[0] for s in batch] != list(range(start, start + gbs)):
+                issues.append(f"consumed batch IDs differ at attempt {attempt}, step {iteration}")
+            if expected_batches is not None and (
+                    not 1 <= iteration <= len(expected_batches) or digest(batch) != expected_batches[iteration - 1]):
+                issues.append(f"shared cache content differs at attempt {attempt}, step {iteration}")
         replay = iteration in original
         if replay and batch != original[iteration]:
             issues.append(f"replay batch content differs at attempt {attempt}, step {iteration}")
@@ -489,7 +480,8 @@ def parse_attempts(run: Path, spec: dict):
     primary = [e for e in events if e["rank"] == 0]
     receipt = run / "shared_samples.json"
     expected = read_json(receipt)["batch_sha256"] if receipt.is_file() else None
-    by_step, commits, anchors = committed_batches(events, spec["gbs"], issues, expected)
+    layout = spec["contract"].get("initial_layout") if spec.get("mode") == "t0-14b" else None
+    by_step, commits, anchors = committed_batches(events, spec["gbs"], issues, expected, layout)
     highwater = 0
     for commit in commits:
         if not commit["batch_verified"] or commit["iteration"] > highwater + 1:

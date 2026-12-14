@@ -187,11 +187,11 @@ def _apply_calibration_overrides(stack, lib_data, *, world_size=None, survivor_c
         # The control is exposed time already. Only the excess fits the cross-layout term.
         c_sync_s = float(lib_data["sync_probe"]["control_exposed_s"])
         rho_sync = 1.0
-        provenance["dp_gradient_sync"] = "measured_dp2_constant"
+        provenance["dp_gradient_sync"] = "peak_bytes_ring" if qm.dp_sync else "measured_dp2_constant"
     comm = lib_data.get("comm") or {}
     qmodel = QModel(
         core=qm.core, workload=qm.workload, gbs=qm.gbs, node_size=qm.node_size,
-        c_sync_s=c_sync_s, tau_fwd=tau_fwd, tau_bwd=tau_bwd,
+        dp_sync=qm.dp_sync, c_sync_s=c_sync_s, tau_fwd=tau_fwd, tau_bwd=tau_bwd,
         link_latency_us=float(comm.get("link_intra_us", qm.link_latency_us)),
         inter_node_link_latency_us=comm.get("link_inter_us", qm.inter_node_link_latency_us),
         boundary_transport=BoundaryTransport(
@@ -317,6 +317,7 @@ def _cold_start_stack(args, *, survivors: int) -> _ColdStartStack:
     from .qmodel import (
         DEFAULT_GRADIENT_BYTES_PER_S,
         BoundaryTransport,
+        DPSync,
         PhysicalCore,
         QModel,
         StageTau,
@@ -398,6 +399,7 @@ def _cold_start_stack(args, *, survivors: int) -> _ColdStartStack:
         link_latency_us=0.0, node_size=node_size,
         boundary_transport=BoundaryTransport(DEFAULT_P2P_SPEC_BYTES_PER_S, DEFAULT_P2P_SPEC_BYTES_PER_S, {}),
         grad_bytes_per_s=DEFAULT_GRADIENT_BYTES_PER_S,
+        dp_sync=DPSync.from_args(args, shape) if getattr(args, "dp_sync", None) else None,
     )
     return _ColdStartStack(
         qmodel=qmodel,

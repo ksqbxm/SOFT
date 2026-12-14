@@ -1,0 +1,89 @@
+"""CPU-only reduction of no-overlap DP synchronization evidence for t0 and T4."""
+
+import math
+import re
+import statistics
+
+_STEPS = range(1, 21)
+_WINDOW = range(4, 21)
+_DP8 = dict(schema="soft-dp8-v1", tp=4, pp=8, dp=8, gbs=1024, padded_vocab_size=152576)
+
+
+def _reduce(samples, sizes, bandwidth):
+    world = len(sizes)
+    if world not in (64, 128, 256) or any(type(n) is not int or n <= 0 for n in sizes):
+        raise ValueError("invalid DP gradient byte counts")
+    if [row["iteration"] for row in samples] != list(_STEPS):
+        raise ValueError("DP evidence must cover steps 1..20")
+    for row in samples:
+        ready, done = row["ready_s"], row["done_s"]
+        if (not 0 <= ready < done or not math.isfinite(done)
+                or row["exposed_s"] != done - ready
+                or any(row[key] not in range(world) for key in ("ready_rank", "done_rank"))):
+            raise ValueError(f"invalid DP exposure at step {row['iteration']}")
+    dp = world // 32
+    size = max(sizes)
+    traffic = size * 2 * (dp - 1) / dp
+    observed = statistics.median(row["exposed_s"] for row in samples if row["iteration"] in _WINDOW)
+    result = dict(dp=dp, max_grad_bytes=size, mean_grad_bytes=statistics.mean(sizes),
+                  max_grad_ranks=[r for r, n in enumerate(sizes) if n == size], grad_bytes_by_rank=sizes,
+                  window=list(_WINDOW), samples=samples, exposed_s=observed)
+    if bandwidth is None:
+        if dp != 8:
+            raise ValueError("only t0 DP8 can calibrate DP bandwidth")
+        bandwidth = traffic / observed
+    else:
+        if not math.isfinite(bandwidth) or bandwidth <= 0:
+            raise ValueError("invalid t0 DP bandwidth")
+        predicted = traffic / bandwidth
+        result.update(predicted_s=predicted, relative_error=(predicted - observed) / observed)
+    result["bandwidth_bytes_per_s"] = bandwidth
+    return result
+
+
+def exposure(commits, world, bandwidth=None):
+    """Subtract the last ready from the last done, using local offsets from step start."""
+    samples, sizes = [], None
+    for i in _STEPS:
+        ranks = commits.get(i, {})
+        if set(ranks) != set(range(world)):
+            raise ValueError(f"incomplete DP rank evidence at step {i}")
+        rows = [ranks[r].get("dp_sync") for r in range(world)]
+        for rank, row in enumerate(rows):
+            if (not row or not 0 <= row["ready_s"] <= row["done_s"]
+                    or not math.isfinite(row["done_s"])):
+                raise ValueError(f"invalid DP evidence at step {i} rank {rank}")
+        current = [row["grad_bytes"] for row in rows]
+        if sizes is not None and current != sizes:
+            raise ValueError(f"DP gradient bytes changed at step {i}")
+        sizes = current
+        ready_rank = max(range(world), key=lambda r: rows[r]["ready_s"])
+        done_rank = max(range(world), key=lambda r: rows[r]["done_s"])
+        ready, done = rows[ready_rank]["ready_s"], rows[done_rank]["done_s"]
+        samples.append(dict(iteration=i, ready_rank=ready_rank, done_rank=done_rank,
+                            ready_s=ready, done_s=done, exposed_s=done - ready))
+    return _reduce(samples, sizes, bandwidth)
+
+
+def validate_dp_sync(record):
+    """Recompute bandwidth from all 20 step observations and the physical per-rank sizes."""
+    for field, length in (("commit", 40), ("cache_sha256", 64), ("execution_contract_digest", 64)):
+        if not re.fullmatch("[0-9a-f]{%d}" % length, str(record.get(field, ""))):
+            raise ValueError(f"invalid DP8 {field}")
+    if (any(record.get(k) != v for k, v in _DP8.items())
+            or record.get("rank_mapping") != [[r // 32, r // 4 % 8, r % 4] for r in range(256)]):
+        raise ValueError("wrong DP8 execution contract")
+    try:
+        expected = _reduce(record["samples"], record["grad_bytes_by_rank"], bandwidth=None)
+    except (TypeError, KeyError) as exc:
+        raise ValueError("malformed DP8 evidence") from exc
+    if any(record.get(k) != v for k, v in expected.items()):
+        raise ValueError("inconsistent DP8 calibration")
+    return record
+
+
+def calibrate_dp8(commits, *, commit, cache_sha256, rank_mapping, execution_contract_digest):
+    record = dict(_DP8, commit=commit, cache_sha256=cache_sha256, rank_mapping=rank_mapping,
+                  execution_contract_digest=execution_contract_digest)
+    record.update(exposure(commits, 256))
+    return validate_dp_sync(record)

@@ -14,13 +14,15 @@ from megatron.core.nonuniform_parallel_recovery_policy import (
     RecoveryAction, RecoveryDecision)
 from megatron.core.recovery_decision.stack import _model_fingerprint
 
-from experiments.e2e_eval.config import digest, read_json
+from experiments.e2e_eval.config import digest, read_json, write_json
 
 # The subprocess owns no device or process group. Keep the logical training
 # ranks fixed even when c10d WORLD compacts the backend ranks after each fault.
 _worker = None
 _control = None
 _timed_coordinator = False
+_parking = None
+_last_fault = 0
 
 
 def validate_table(table, initial, args, faults, capacity):
@@ -60,11 +62,15 @@ def validate_table(table, initial, args, faults, capacity):
 
 def install(args, layout, faults, schema, capacity, hbm):
     """Initialize the observer on a rank that remains live to the end of this path."""
-    global _control, _worker, _timed_coordinator
+    global _control, _worker, _timed_coordinator, _parking, _last_fault
     path = Path(os.environ["SOFT_CHAIN_TABLE"])
     table = read_json(path)
     args._chain_targets, coordinator = validate_table(table, layout, args, faults, capacity)
     _control = dist.PrefixStore("nu-chain/", dist.distributed_c10d._get_default_store())
+    _parking, _last_fault = None, 0
+    if table.get("allow_node0_idle") and coordinator != 0:
+        index = next(row["fault_index"] for row in table["events"] if 0 not in row["active_ranks"])
+        _parking = (path.parent / "measurements/control_plane.json", index, coordinator, len(faults))
     if args.rank != coordinator:
         return
     # T5 replays a verified table with no online prediction. The coordinator
@@ -89,6 +95,9 @@ def install(args, layout, faults, schema, capacity, hbm):
 
 
 def _notify(index):
+    global _last_fault
+    if index:
+        _last_fault = index
     if _worker is not None:
         _worker.stdin.write(f"{index}\n")
         _worker.stdin.flush()
@@ -101,14 +110,36 @@ def record_chain_idle(fault_index):
 
 def park_chain_controller():
     """Keep the node-zero agent alive even if all its training workers retire."""
-    _control.wait(["complete"], timedelta(hours=8))
+    # Keep a long blocking wait off the old communicators' store connection.
+    store = _control.clone()
+    if _parking:
+        if _last_fault != _parking[1]:
+            raise RuntimeError("rank zero left training at an unexpected fault")
+        store.set("parked", str(os.getpid()))
+    store.wait(["complete"], timedelta(hours=8))
+    if _parking:
+        store.set("released", str(os.getpid()))
+
+
+def _release_controller():
+    """Request a final response from the parked worker, outside all measurement windows."""
+    _control.set("complete", "1")
+    if not _parking or sys.exc_info()[0] is not None:
+        return
+    path, index, coordinator, expected = _parking
+    _control.wait(["parked", "released"], timedelta(seconds=20))
+    pid = int(_control.get("parked"))
+    if int(_control.get("released")) != pid or _last_fault != expected:
+        raise RuntimeError("incomplete rank-zero control-plane handshake")
+    write_json(path, dict(status="ok", rank=0, pid=pid, parked_after_fault=index,
+                          coordinator=coordinator, completed_faults=_last_fault), fsync=True)
 
 
 def finish_chain_shadow():
     """Drain remaining CPU comparisons outside the measured chain, then release rank zero."""
     global _worker
     if _timed_coordinator:
-        _control.set("complete", "1")
+        _release_controller()
         return
     if _worker is not None:
         try:
@@ -121,7 +152,7 @@ def finish_chain_shadow():
                 _worker.kill()
                 _worker.wait()
             _worker = None
-            _control.set("complete", "1")
+            _release_controller()
 
 
 def lookup(source, failed, args, store):

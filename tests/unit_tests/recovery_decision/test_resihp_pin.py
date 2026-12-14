@@ -3,13 +3,16 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from experiments.e2e_eval import pin_resihp as pin
-from test_calibrated_costs import DEFAULT_MTTI, fixture_decision, fixture_schema, fixture_stack
-
-from megatron.core.nonuniform_parallel_recovery_policy import unavailable_source_ranks
+from megatron.core.nonuniform_parallel_recovery_policy import \
+    unavailable_source_ranks
 from megatron.core.recovery_decision.layout_gen import layout_from_spec
-from megatron.core.recovery_decision.model_shape import replica_stage_memory_estimator
+from megatron.core.recovery_decision.model_shape import \
+    replica_stage_memory_estimator
 from megatron.core.recovery_decision.templates import shrink_idle
+from test_calibrated_costs import (DEFAULT_MTTI, fixture_decision,
+                                   fixture_schema, fixture_stack)
+
+from experiments.e2e_eval import pin_resihp as pin
 
 
 def context():
@@ -74,7 +77,7 @@ def test_equal_and_optimal_use_real_objective_and_normal_first_step():
 def test_free_search_logs_exact_selected_predictions(monkeypatch, capsys):
     source, stack, fixture, memory, schema = context()
     args = SimpleNamespace(global_batch_size=32, micro_batch_size=1)
-    monkeypatch.setattr(pin.engine, "_memory_estimator", lambda *args: memory)
+    monkeypatch.setattr("megatron.core.recovery_decision.online._memory_estimator", lambda *args: memory)
     monkeypatch.setattr(pin.engine, "_planner_inputs", lambda *args: (stack, fixture, "fixture"))
     monkeypatch.setattr(pin.engine, "_recovery_hbm_bytes_per_gpu", lambda: 36 * 2**30)
     decision = pin.engine._planner_decision(source, {13}, args, schema, 2000)

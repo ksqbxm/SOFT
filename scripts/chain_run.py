@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from experiments.e2e_eval.config import (chain_spec, digest, read_json,
                                          source_identity, write_json)
+from experiments.e2e_eval.dp_exposure import validate_dp_sync
 from experiments.e2e_eval.faults.gen_sequences import FROZEN, read_sequence
 from experiments.e2e_eval.shared_samples import CACHE, sha
 from experiments.e2e_eval.store_launch import check_exchange
@@ -20,9 +21,8 @@ from scripts.t3_fast import FORMAL, MTTIS, SCALE, load_path
 
 RUNS = batch.RUNS
 PROBE = RUNS / "soft_chain_20261214_p1/node0-check/verified.json"
-JOBS = {name: (name, 600) for name in FORMAL}
 EVIDENCE = ["run/" + name for name in (
-    "chain_summary.json", "measurements", "evidence.json", "spec.json", "provenance.json",
+    "table.json", "layout.json", "rank_mapping.json", "chain_summary.json", "measurements", "evidence.json", "spec.json", "provenance.json",
     "shared_samples.json", "execution.json", "failure_excerpt.json", "attempts/0/rendezvous.json")]
 
 
@@ -48,6 +48,7 @@ def manifest(root, table, library):
     path = root / "config/spec.json"
     write_json(path, spec)
     write_json(path.with_name("layout.json"), table["initial_layout"])
+    write_json(path.with_name("rank_mapping.json"), spec["contract"]["rank_mapping"])
     write_json(path.with_name("faults.json"), dict(inject_faults=True, faults=[
         dict(iteration=e["iteration"], kill_ranks=e["kill_ranks"]) for e in spec["faults"]]))
     return path
@@ -111,11 +112,11 @@ def measure(suite, label, table, library, *, defer_package=False):
             package(root, EVIDENCE)
 
 
-def fast_paths(suite, library, smoke, *, scale=False):
+def fast_paths(suite, library, smoke, *, scale=False, dp_sync=None):
     """Use isolated CPU workers, one per decision path."""
     out = suite.root / "report"
     suite.step(1, suite.root / "imports.log", "scripts/cpu_import_smoke.py", "chain", env=CPU_ENV, timeout=300)
-    extra = ("--smoke",) if smoke else ("--library", library, "--node0-verified", PROBE)
+    extra = ("--node0-verified", PROBE) + (("--smoke",) if smoke else ("--library", library, "--dp-sync", dp_sync))
     if scale:
         extra += ("--scale",)
     expected_paths, expected_events = (3, 3) if scale else (1, 2) if smoke else (8, 228)
@@ -136,6 +137,65 @@ def fast_paths(suite, library, smoke, *, scale=False):
     return out
 
 
+def chain_jobs(paths, library, only=None):
+    """Select all 600 s chains and only genuinely different 1200 s layouts."""
+    jobs = {}
+    for name in FORMAL:
+        base, other = (load_path(paths, name, m, library) for m in MTTIS)
+        jobs[name] = base
+        if any(a["layout"] != b["layout"] for a, b in zip(base["events"], other["events"], strict=True)):
+            jobs[name + "-1200"] = other
+    if only:
+        if only not in jobs:
+            raise ValueError(f"{only} duplicates the 600 s layout path or is not an admitted chain")
+        return {only: jobs[only]}
+    return jobs
+
+
+def checked_dp(path: Path):
+    record = validate_dp_sync(read_json(path))
+    if path.name != "dp_sync.json":
+        raise ValueError("expected t0-14b/dp_sync.json")
+    receipt = (path.parent / "SHA256SUMS").read_text().splitlines()
+    if f"{sha(path)}  {path.name}" not in receipt:
+        raise ValueError("DP evidence does not match t0 checksums")
+    if (record["commit"] != source_identity()["commit"]
+            or record["cache_sha256"] != sha(CACHE / "cache.json")):
+        raise ValueError("t0 and launch must use the same commit and shared samples")
+    return record
+
+
+def completed(previous, label, table, library):
+    """Trust a prior result only after recomputing its report and checking the sealed package."""
+    from chain_report import verify
+
+    root = previous / label
+    run = root / "run"
+    archive = previous / (label + ".tar.gz")
+    if not root.exists():
+        return None
+    try:
+        if (run.resolve() != run or archive.resolve() != archive
+                or read_json(run / "spec.json") != chain_spec(run, table, library)
+                or read_json(run / "measurements/decision_table.json") != table
+                or read_json(run / "table.json") != table
+                or read_json(run / "provenance.json")["source"]["commit"] != source_identity()["commit"]
+                or read_json(run / "shared_samples.json")["cache_sha256"] != sha(CACHE / "cache.json")
+                or verify(run)["status"] != "ok"):
+            raise ValueError("incomplete or incompatible chain")
+        checksum = sha(archive)
+        if Path(str(archive) + ".sha256").read_text().split() != [checksum, archive.name]:
+            raise ValueError("bad archive checksum")
+        with tarfile.open(archive) as bundle:
+            for file in ("chain_summary.json", "spec.json", "measurements/decision_table.json"):
+                if bundle.extractfile(f"{label}/run/{file}").read() != (run / file).read_bytes():
+                    raise ValueError("archived evidence differs")
+        return dict(archive=str(archive), sha256=checksum)
+    except (OSError, EOFError, KeyError, TypeError, ValueError, tarfile.TarError) as exc:
+        print("RESTART", root, str(exc), flush=True)
+        return None
+
+
 def main():
     """Take only a new output basename and an explicitly identified allocation."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -144,7 +204,9 @@ def main():
     parser.add_argument("--library", type=Path, help="fitted sync14/library")
     parser.add_argument("--paths", type=Path, help="new T3 report directory")
     parser.add_argument("--smoke", type=Path, help="successful two-node smoke output")
-    parser.add_argument("--only", choices=tuple(JOBS))
+    parser.add_argument("--only", choices=FORMAL + tuple(n+"-1200" for n in FORMAL))
+    parser.add_argument("--dp-sync", type=Path, help="measured DP8 evidence from t0-14b")
+    parser.add_argument("--resume-from", type=Path, action="append", default=[], help="previous main output root")
     parser.add_argument("--jobid", default=os.getenv("SLURM_JOB_ID"))
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -153,10 +215,30 @@ def main():
     if args.phase == "t3" and args.library is None:
         args.library = Path(input("Absolute path of fitted sync14/library: ").strip())
     supplement = args.phase in ("t4", "t5")
+    if args.phase != "main" and (args.resume_from or args.only):
+        parser.error("--only and --resume-from apply only to main")
+    for previous in args.resume_from:
+        if (not previous.is_absolute() or previous.resolve() != previous or not previous.is_dir()
+                or previous.parent != RUNS or not previous.name.startswith("soft_chain_")):
+            parser.error("--resume-from must name an existing soft_chain_ run under e2e_runs")
+    if (args.phase == "t3") != bool(args.dp_sync):
+        parser.error("provide --dp-sync only for T3")
     if supplement and (not args.paths or args.only or args.library):
         parser.error("T4/T5 require --paths from the main T3 run and use its library")
-    if (args.phase == "main" or supplement) and args.paths and args.library is None:
-        args.library = Path(read_json(args.paths.parent / "inputs.json")["library"])
+    if args.phase == "main" or supplement:
+        if not args.paths:
+            parser.error("supply the new T3 --paths")
+        inputs = read_json(args.paths.parent / "inputs.json")
+        args.library = Path(inputs["library"])
+        args.dp_sync = Path(inputs["dp_sync"])
+        summary = read_json(args.paths / "summary.json")
+        if (not summary["gate_ok"] or digest(checked_dp(args.dp_sync)) != summary["dp_sync_digest"]
+                or read_json(args.paths.parent / "source.json")["source"]["commit"] != source_identity()["commit"]):
+            raise ValueError("blocked T3 or mismatched t0/commit")
+    elif args.phase == "t3":
+        if not args.dp_sync.is_absolute():
+            parser.error("use an absolute t0 DP evidence path")
+        checked_dp(args.dp_sync)
     if args.phase != "smoke" and (not args.library or not args.library.is_absolute() or not args.library.is_dir()):
         parser.error("--library needs an absolute sync14/library directory")
     if args.phase == "main":
@@ -171,13 +253,8 @@ def main():
                 or read_json(proof / "shared_samples.json")["cache_sha256"] != sha(CACHE / "cache.json")
                 or read_json(proof / "provenance.json")["source"]["commit"] != source_identity()["commit"]):
             raise ValueError("two-node smoke did not validate this cache and commit")
-        if not read_json(args.paths / "summary.json")["gate_ok"]:
-            raise ValueError("new T3 gate blocked")
-        tables = {label: load_path(args.paths, name, mtti, args.library)
-                  for label, (name, mtti) in JOBS.items() if not args.only or args.only == label}
+        tables = chain_jobs(args.paths, args.library, args.only)
     if supplement:
-        if not read_json(args.paths / "summary.json")["gate_ok"]:
-            raise ValueError("T3 gate blocked")
         if args.phase == "t5":
             tables = {"T5": timed_path(args.paths, args.library)}
         else:
@@ -191,13 +268,13 @@ def main():
     batch.NODE_COUNTS["chain"] = batch.CHAIN_PARTS["chain"] = count
     suite = batch.Collection(SimpleNamespace(output=RUNS / args.output, dry_run=args.dry_run,
                                            jobid=jobid, nodelist=None, only=("chain",)))
-    if args.phase == "t3" or supplement:
-        inputs = dict(library=str(args.library), node0_verified=str(PROBE))
-        if supplement:
+    if args.phase != "smoke":
+        inputs = dict(library=str(args.library), node0_verified=str(PROBE), dp_sync=str(args.dp_sync))
+        if args.paths:
             inputs["paths"] = str(args.paths)
         write_json(suite.root / "inputs.json", inputs)
     if args.phase in ("t3", "smoke", "t4"):
-        out = fast_paths(suite, args.library, args.phase == "smoke", scale=args.phase == "t4")
+        out = fast_paths(suite, args.library, args.phase == "smoke", scale=args.phase == "t4", dp_sync=args.dp_sync)
         if args.phase == "t3" or args.dry_run:
             return
         if args.phase == "t4":
@@ -210,7 +287,14 @@ def main():
         for name, table in tables.items():
             if not suite.dry and shutil.disk_usage(RUNS).free < 200_000_000_000:
                 raise RuntimeError("less than 200 GB available")
-            measure(suite, name, table, args.library, defer_package=supplement)
+            for previous in args.resume_from:
+                evidence = completed(previous, name, table, args.library)
+                if evidence:
+                    write_json(suite.root / f"{name}.resumed.json", evidence)
+                    print("SKIP VERIFIED", name, evidence, flush=True)
+                    break
+            else:
+                measure(suite, name, table, args.library, defer_package=supplement)
     finally:
         if supplement and not suite.dry:
             names = ["source.json", "inputs.json", "report", "steps.json"]

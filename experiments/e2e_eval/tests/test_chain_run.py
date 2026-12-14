@@ -10,7 +10,8 @@ from experiments.e2e_eval.config import (MODELS, digest, layout, read_json,
 from scripts import chain_run, t3_fast
 
 
-def test_two_node_launch_preview(tmp_path):
+def test_two_node_launch_preview(tmp_path, monkeypatch):
+    monkeypatch.setattr(t3_fast, "checked_probe", lambda _: True)
     out = tmp_path / "paths"
     t3_fast.run(out, None, None, True)
     table = t3_fast.load_path(out, "smoke", 600, None)
@@ -19,7 +20,10 @@ def test_two_node_launch_preview(tmp_path):
     preview = read_json(tmp_path / "smoke/preview.json")
     argv = preview["training_argv"]
     assert argv[argv.index("--nonuniform-overlap-grad-reduce")+1] == "off"
-    assert argv[argv.index("--global-batch-size")+1] == "128"
+    assert argv[argv.index("--global-batch-size")+1] == "256"
+    assert argv[argv.index("--make-vocab-size-divisible-by")+1] == "256"
+    assert argv[argv.index("--train-iters")+1] == "38"
+    assert "SOFT_CHAIN_NODE0_RECEIPT" in preview["environment"]
     assert "--nonuniform-parallel-prototype-elastic-config" in argv
     assert not any("profile" in arg or "timing-log" in arg for arg in argv)
     assert preview["environment"]["TORCH_COMPILE_DISABLE"] == "1"
@@ -34,7 +38,7 @@ def test_t3_parallel_and_import(tmp_path, monkeypatch):
     monkeypatch.setitem(batch.NODE_COUNTS, "chain", 1)
     monkeypatch.setitem(batch.CHAIN_PARTS, "chain", 1)
     suite = batch.Collection(NS(only=("chain",), output=tmp_path / "out", dry_run=True))
-    chain_run.fast_paths(suite, tmp_path / "lib", False)
+    chain_run.fast_paths(suite, tmp_path / "lib", False, dp_sync=tmp_path / "dp_sync.json")
     check, work = (x["argv"] for x in suite.plan)
     assert check[-2:] == ["scripts/cpu_import_smoke.py", "chain"]
     assert "--cpus-per-task=8" in work
@@ -45,9 +49,9 @@ def test_t3_parallel_and_import(tmp_path, monkeypatch):
 
 def test_t5_checks_the_frozen_prefix_and_train_limit(tmp_path, monkeypatch):
     trace, _ = t3_fast._trace("A-11")
-    table = dict(trace, tp=8, pp=4, model="14b", gbs=128, budget_gib=30.6, mtti_s=600,
+    table = dict(trace, tp=4, pp=8, model="14b", gbs=1024, padded_vocab_size=152576, budget_gib=30.6, mtti_s=600,
                  calibration_digest=digest("library"),
-                 initial_layout=layout(dict(MODELS["14b"], tp=8, pp=4), 256, gbs=128))
+                 initial_layout=layout(dict(MODELS["14b"], tp=4, pp=8), 256, gbs=1024))
     monkeypatch.setattr(chain_run, "load_path", lambda *a: table)
     library = tmp_path / "library"
     cut = chain_run.timed_path(tmp_path, library)
@@ -68,11 +72,13 @@ def test_t5_checks_the_frozen_prefix_and_train_limit(tmp_path, monkeypatch):
 @pytest.mark.parametrize("phase,labels", [("t5", ["T5"]), ("t4", ["T4-64", "T4-128", "T4-256"])])
 def test_one_package_per_validation_run(tmp_path, monkeypatch, phase, labels):
     paths = tmp_path / "previous/report"
-    write_json(paths / "summary.json", {"gate_ok": True})
-    write_json(paths.parent / "inputs.json", {"library": str(tmp_path)})
+    write_json(paths / "summary.json", {"gate_ok": True, "dp_sync_digest": digest({"a": 1})})
+    write_json(paths.parent / "inputs.json", {"library": str(tmp_path), "dp_sync": "x"})
+    write_json(paths.parent / "source.json", {"source": {"commit": "same"}})
+    monkeypatch.setattr(chain_run, "checked_dp", lambda _: {"a": 1})
     root = tmp_path / ("soft_chain_" + phase)
     monkeypatch.setattr(chain_run, "RUNS", tmp_path)
-    monkeypatch.setattr(chain_run, "source_identity", lambda: dict(dirty=False))
+    monkeypatch.setattr(chain_run, "source_identity", lambda: dict(dirty=False, commit="same"))
     monkeypatch.setattr(chain_run, "load_path", lambda *a: t3_fast._trace("A-11")[0])
     monkeypatch.setattr(chain_run, "fast_paths", lambda *a, **kw: paths)
     monkeypatch.setattr(chain_run.shutil, "disk_usage", lambda _: NS(free=300_000_000_000))
@@ -109,7 +115,7 @@ def test_scale_preview_reserves_three_cpu_workers(tmp_path, monkeypatch):
     monkeypatch.setitem(batch.NODE_COUNTS, "chain", 32)
     monkeypatch.setitem(batch.CHAIN_PARTS, "chain", 32)
     suite = batch.Collection(NS(only=("chain",), output=tmp_path / "out", dry_run=True))
-    chain_run.fast_paths(suite, tmp_path / "lib", False, scale=True)
+    chain_run.fast_paths(suite, tmp_path / "lib", False, scale=True, dp_sync=tmp_path / "dp_sync.json")
     cmd = suite.plan[-1]["argv"]
     assert "--scale" in cmd and "--cpus-per-task=3" in cmd and "--gres=none" in cmd
 
@@ -147,18 +153,22 @@ def test_prefix_and_commit_hooks(tmp_path, monkeypatch, timed, interrupt):
                      for row in chain_run.read_sequence(chain_run.FROZEN / "A-11-short.json")["events"]]
     events[-1]["active_ranks"] = [1, 3]
     write_json(tmp_path / "table.json", table)
-    batches = [[[j, 2048, digest(j)] for j in range(128*i, 128*i+128)] for i in range(270 if timed else 40)]
-    hashes = list(map(digest, batches))
+    gbs = 1024 if timed else 256
+    batches = [[[j % 192000, 2048, "a" * 64] for j in range(gbs*i, gbs*(i+1))] for i in range(270 if timed else 40)]
+    hashes = [digest(batch[j:j+128]) for batch in batches for j in range(0, gbs, 128)][:1500]
     write_json(tmp_path / "shared_samples.json", dict(batch_sha256=hashes))
     with pytest.raises(ValueError, match="step 2"):
-        observer.check_initial([batches], hashes[:1]+["wrong"]+hashes[2:])
+        block = gbs // 128
+        observer.check_initial([batches], hashes[:block]+["wrong"]+hashes[block+1:], gbs)
     spec = dict(output_dir=str(tmp_path), env={"SOFT_CHAIN_TABLE": str(tmp_path / "table.json")},
-                table_digest=digest(table), mode="chain", method="soft", gbs=128,
-                faults=[], contract=dict(recompute=None), overlap_grad_reduce=False)
+                table_digest=digest(table), mode="chain", method="soft", gbs=gbs, case_id="smoke",
+                faults=[], contract=dict(recompute=None, padded_vocab_size=152576, rank_mapping=[None, [0, 0, 0]]),
+                overlap_grad_reduce=False)
     emitted = []
     rec = NS(rank=1, runtime_identity=dict(memory_bytes=512),
              emit=lambda ev, **kw: emitted.append(dict(event=ev, **kw)))
-    cfg = NS(consumed_train_samples=0, timing_log_level=0, overlap_grad_reduce=False, global_batch_size=128,
+    cfg = NS(consumed_train_samples=0, timing_log_level=0, overlap_grad_reduce=False, global_batch_size=gbs,
+             nonuniform_parallel_rank=NS(replica_id=0, stage_id=0, tp_rank=0),
              micro_batch_size=1, padded_vocab_size=152576, sequence_parallel=False, recovery_mtti_seconds=600,
              seq_length=2048, decoder_seq_length=2048, finalize_model_grads_func="finalize")
     clock = NS(now=10.)
@@ -217,7 +227,7 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(): pass
         if interrupt:
             raise RuntimeError("prefix failed")
 
-    for i in range(len(hashes)):
+    for i in range(len(batches)):
         state = None
         if i == controller.next_iteration:
             inputs = (i, object(), [NS(zero_grad_buffer=lambda: None)], NS(zero_grad=lambda: None),
@@ -238,7 +248,7 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(): pass
                 "decision_end_ns", "world_start_ns", "world_end_ns", "groups_end_ns"), clock.perf_counter_ns()))
             state.timings_ns.update(donor=0, transfer_ns=0, barrier_ns=0)
         space["train_step"](None, i, state, cfg)
-        cfg.consumed_train_samples += 128
+        cfg.consumed_train_samples += gbs
         space["training_log"](i+1)
         if controller.done:
             break
@@ -248,12 +258,59 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(): pass
     commits = [e for e in emitted if e["event"] == "commit"]
     if timed:
         origin = commits[19]["interval_end_s"]
-        assert len(commits) == 264
+        assert len(commits) == 262
         assert [m["injection_s"] - origin for m in marks] == [600, 1200, 1800, 2400]
         assert all(m["scheduled_injection_s"] == m["injection_s"] for m in marks)
     else:
-        assert len(commits) == 36 and [e["iteration"] for e in marks] == [21, 29]
+        assert len(commits) == 32 and [e["iteration"] for e in marks] == [21, 27]
     assert [e["fault_index"] for e in emitted if e["event"] == "chain_recovery"] == list(range(1, len(events)+1))
-    assert [digest(e["samples"]) for e in commits] == hashes[:len(commits)]
+    assert [e["samples"] for e in commits] == batches[:len(commits)]
+    assert observer.next_window([1., 1.], False) is None
+    assert observer.next_window([1., 1., 1.], False) == 1.
     assert observer.next_window([1., 2., 1., 1., 1.], False) is None
-    assert observer.next_window([1., 2.] * 5, True) < 0
+    assert observer.next_window([1., 2.] * 3, True) < 0
+
+
+def test_deduplicate_paths_by_placements_and_microbatches(monkeypatch):
+    def load(_, name, mtti, library):
+        mb = 129 if (name, mtti) == ("A-22", 1200) else 128
+        return dict(events=[dict(layout=dict(mb=mb), J=mtti * 10)])
+
+    monkeypatch.setattr(chain_run, "load_path", load)
+    jobs = chain_run.chain_jobs(None, None)
+    assert set(jobs) == set(t3_fast.FORMAL) | {"A-22-1200"}
+    assert list(chain_run.chain_jobs(None, None, "A-22")) == ["A-22"]
+    assert list(chain_run.chain_jobs(None, None, "A-22-1200")) == ["A-22-1200"]
+    with pytest.raises(ValueError, match="duplicates"):
+        chain_run.chain_jobs(None, None, "A-11-1200")
+
+
+def test_resume_needs_matching_table_samples_and_verified_archive(tmp_path, monkeypatch):
+    import chain_report
+
+    root = tmp_path / "A-11"
+    run = root / "run"
+    cache = tmp_path / "cache"
+    write_json(cache / "cache.json", {"id": 1234})
+    monkeypatch.setattr(chain_run, "CACHE", cache)
+    monkeypatch.setattr(chain_run, "source_identity", lambda: dict(commit="same"))
+    monkeypatch.setattr(chain_run, "chain_spec", lambda run, table, library: dict(digest=digest(table)))
+    table = {"mtti_s": 600}
+    write_json(run / "spec.json", dict(digest=digest(table)))
+    write_json(run / "provenance.json", dict(source=dict(commit="same")))
+    write_json(run / "shared_samples.json", dict(cache_sha256=chain_run.sha(cache / "cache.json")))
+    write_json(run / "measurements/decision_table.json", table)
+    write_json(run / "table.json", table)
+    write_json(run / "chain_summary.json", dict(status="ok"))
+    monkeypatch.setattr(chain_report, "verify", lambda run: read_json(run / "chain_summary.json"))
+    assert not chain_run.completed(tmp_path, "A-11", table, None)
+    chain_run.package(root, chain_run.EVIDENCE)
+    assert chain_run.completed(tmp_path, "A-11", table, None)["sha256"] == chain_run.sha(tmp_path / "A-11.tar.gz")
+    assert not chain_run.completed(tmp_path, "A-11", {"mtti_s": 1200}, None)
+    write_json(run / "chain_summary.json", dict(status="failed"))
+    assert not chain_run.completed(tmp_path, "A-11", table, None)
+    write_json(run / "chain_summary.json", dict(status="ok"))
+    (tmp_path / "A-11.tar.gz.sha256").write_text("bad")
+    assert not chain_run.completed(tmp_path, "A-11", table, None)
+    with pytest.raises(FileExistsError):
+        chain_run.package(root, chain_run.EVIDENCE)

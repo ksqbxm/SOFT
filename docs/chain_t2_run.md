@@ -1,46 +1,68 @@
-# SOFT 14B 链式测量操作说明
+# SOFT 14B TP4×PP8 链式实验
 
-在 zz-login02 的同一份干净工作树运行下面的命令。每次先执行 `df -h /public/home/qianyj1`。只有 e2e_runs 所在盘可用空间至少 200 GB 才能启动。控制器要求已有的分配编号，调用 check_idle.py 后只启动自己的 step。目录名称均相对于 `/public/home/qianyj1/harry/lxh/e2e_runs`，不能复用。只停止自己启动的 step，不取消共享分配。
+在 zz-login02 的干净工作树内使用同一提交。开始前执行 `df -h /public/home/qianyj1`，确认 e2e_runs 所在盘至少有 200 GB 空闲。只使用已有分配，在提示时输入自己的分配编号。控制器执行 check_idle.py，srun 的 stdin 连接 /dev/null。只起 step，不取消共享作业。中断用当前前台控制器的 Ctrl+C，必要时只终止已确认属于本次的子进程或 step。原目录全部保留。
 
-## 先验证程序
+默认使用 /public/home/qianyj1/harry/lxh/e2e_runs 下的共享样本、soft_chain_20261214_p1/node0-check/verified.json 和 soft_chain_sync14_8cbd981/sync14/library。下列示例使用新的输出名。每项结束核对同名 .tar.gz.sha256。CPU 自测可单独运行。
+
+## ① 两节点冒烟，约 5–12 分钟
 
 ```bash
+df -h /public/home/qianyj1
 python3 -B experiments/e2e_eval/chain_report.py --self-test
+python3 -B scripts/chain_run.py smoke --output soft_chain_smoke_gbs1024
 ```
 
-合成样本应输出 37 个提交、2 次故障、第 2 次在线与离线路径不同。独立验证器会重算全部时间与样本证据。该命令无需显卡、数据集和外部标定。
+自测为合成记录。集群冒烟用 8 层、TP4×PP2×DP2、GBS 256。20 步后依次注入 rank 7 和 10，冻结偏移 0.25 和 0.6。首次定向使用 3 个 TP4 单段副本，停车 rank 0，不声明定向事件最优。第二次恢复不召回。确认 10 秒内完成端点交换，查看 smoke/run/measurements/control_plane.json 的 PID、停车事件和最后应答，以及 smoke/run/chain_summary.json。安全点前缀保留致命数值检查并还原状态，不模拟集合通信中途强杀。
 
-## 两节点实跑
+## ② t0，32 节点，约 7–12 分钟
 
 ```bash
 df -h /public/home/qianyj1
-python3 -B scripts/chain_run.py smoke --output soft_chain_t2_smoke_v1
+python3 -B scripts/batch4_cluster.py /public/home/qianyj1/harry/lxh/e2e_runs/soft_chain_t0_gbs1024 --only t0-14b --checked-run --build-missing-index
 ```
 
-先在无设备的容器检查 CPU 导入，再以先验生成缩小版决策表。控制器渲染 GPU 参数到 smoke/preview.json，随后在 16 卡上跑一次连续训练，保留 14B 的隐藏维度和词表，缩为 8 层、TP4×PP2×DP2。20 步后依次注入 rank 13 和 10，偏移 0.25、0.6，通常 36 步，CV 超限最多 46 步。两次都按表使用受损副本的非均匀布局。查看 smoke/run/chain_summary.json 和 smoke.tar.gz.sha256。此路径只验证执行与证据。
+20 步，TP4×PP8×DP8，GBS1024。全重算、关闭编译、重叠、timer 和 profile。检查 t0-14b/SHA256SUMS，转发 m1.json、layout.json、rank_mapping.json 给 ckpt。实测 DP8 暴露见 dp_sync.json，旧 sync14 DP2 反推误差见 t0.json。暴露按 4–20 步中位数，用最大梯度字节乘 1.75 除以实测时间得到带宽，T4 的 DP2 和 DP4 只做验证。[四仓交接](handoff_gbs1024.md)
 
-故障前未提交的前缀直接执行调度器。它在两次正常训练迭代之间使用 Megatron 的 DISABLED 模式，保留致命 NaN 和 Inf 检查，退出时还原重跑模式、统计计数和随机状态。按安全点退出的注入方式不变。汇总优先列出报告异常的 rank 和异常文本，并附上缺失的故障或提交证据。
-
-## sync14 拟合后并行计算 T3
+## ③ T3，单节点 CPU，预计 5–15 分钟
 
 ```bash
 df -h /public/home/qianyj1
-python3 -B scripts/chain_run.py t3 --output soft_chain_t2_fast_v1
+python3 -B scripts/chain_run.py t3 --output soft_chain_fast_gbs1024 --library /public/home/qianyj1/harry/lxh/e2e_runs/soft_chain_sync14_8cbd981/sync14/library --dp-sync /public/home/qianyj1/harry/lxh/e2e_runs/soft_chain_t0_gbs1024/t0-14b/dp_sync.json
 ```
 
-按提示输入拟合成功的 sync14/library 绝对目录，也可用 --library 指定。使用已有的 soft_chain_20261214_p1/node0-check/verified.json。只起单节点 CPU 步骤，预检后请求 8 个 CPU，4 个序列乘 2 档 MTTI，每条路径内按序展开，保持评估上限和决策公式。旧矩阵按路径串行，每条路径还依赖上次故障的目标布局。用 report/summary.json 对照各条 elapsed_s、evaluations、available_cpus、workers 和总 elapsed_s。15 分钟为目标，排队和节点负载会影响实测。报告含 228 次故障，B-11 为 18 个事件。对照 report/comparisons.json，1200 秒只供 CPU 比较。每个序列只执行 600 秒主链。实测库的同构 DP2 同步暴露时间对所有多副本候选等额计入，跨布局项只拟合额外暴露。详见 [同步分析和补测](sync14_overlap.md)。
+检查 report/summary.json 的 gate_ok、8 条路径、228 次事件和 report/comparisons.json。仅接受同提交、同缓存的 DP8 实测。全局候选从存活且尚在训练的卡中在节点内组 TP4，按物理位置紧凑放置或优先复用原层。枚举 PP4–16 和每种 PP 的所有正整数可用 DP，按段服务时间 min-max 切层，再用统一分配器选 microbatch。沿用 J、R、30.6 GiB 稳态预算和瞬时上限。放行另需稳态至少 1 GiB 余量，瞬时峰值低于或等于硬件减 1 GiB。上界包含与完整评分相同的普通 DP 同步时间。证明范围为当次有限模板池，触发安全上限须查看实际间隙。跨故障的累计效果需要逐路径比较，局部改进不能保证末次吞吐更高。
 
-稳态上限为 30.6 GiB，至少留出 1 GiB。恢复时每个存活 rank 检查旧状态、新装状态、迁移目标和通信缓冲。训练状态按每参数 18 字节、迁移目标按 14 字节。通信按分相搬运量保守累计，阶段 wait 完成后才构建新模型，取安装与搬运两阶段中较高的一项，加上仍存活的旧状态与迁移目标，最后与稳态取大值。离线采用 8cbd981 冒烟的 16 张卡最小容量 68,702,699,520 B，扣除 1 GiB 后为 62.984375 GiB。超限候选无法成为当前最优解，也不能剪掉后续的安全候选。逐事件记录 recovery_filtered 和 min_rejected_recovery_peak_bytes。训练入口还要逐卡比对实际容量并保留同样的余量。旧表需重算。这是分配量估计，不能保证避免工作区、碎片和分配器保留造成的 OOM。
-
-## 正式四条路径
+## ④ 主链，32 节点，每条约 1 小时
 
 ```bash
 df -h /public/home/qianyj1
-python3 -B scripts/chain_run.py main --output soft_chain_t2_main_v1 --paths ../e2e_runs/soft_chain_t2_fast_v1/report --smoke ../e2e_runs/soft_chain_t2_smoke_v1
+python3 -B scripts/chain_run.py main --output soft_chain_main_gbs1024 --paths /public/home/qianyj1/harry/lxh/e2e_runs/soft_chain_fast_gbs1024/report --smoke /public/home/qianyj1/harry/lxh/e2e_runs/soft_chain_smoke_gbs1024
 ```
 
-入口复验同提交、同缓存的两节点报告，加载 T3 保存的 library 路径，核对摘要、冻结序列和显存门槛。256 卡，TP8×PP4×DP8，GBS128，seq2048，mbs1，全重算，关闭梯度重叠、编译、诊断计时器和 profile。使用新目录并加 --only A-11、A-22、A-33 或 B-11 可以单独跑。每条链使用独立的一次连续训练。A 系列通常 276 步，最多 436 步。B-11 通常 164 步，最多 254 步。
+默认执行 A-11、A-22、A-33、B-11 的 600 秒表，仅当某序列的有序布局或 microbatch 路径有差异时增加其 1200 秒链。每条立即单独生成档案和校验值。加 `--only A-11` 单跑。差异链用例如 `--only A-22-1200`。中断后换新输出名并追加 `--resume-from /public/home/qianyj1/harry/lxh/e2e_runs/soft_chain_main_gbs1024`，可多次指定不同来源。复核表、提交、缓存、spec、原始记录、汇总及压缩包后生成对应 .resumed.json。只跳过完整链，失败链从头重测，包保留在原目录。线上有界搜索只留证据，实际执行离线表。每个恢复步后保留 2 个余波步、3–6 个稳态步。
 
-恢复前，幸存者对表项和源布局进行一致性检查。独立无设备子进程使用运行时参数结构和在线时限重算同一源布局，只输出对照。在线超时、失败或不一致不会改写目标。计费和时钟定义见 [数据协议](e2e_chain_schema.md)。当前恢复路径在进入恢复步前已有重建与同步屏障，不能把 donor 在该屏障的等待归到梯度同步。计时覆盖了该屏障，梯度等待取实际 donor 从开始收尾到第一次同步完成的流事件，含通信本身。
+## ⑤ T5，约 46–55 分钟。⑥ T4，约 42–60 分钟
 
-每条链结束后自动复算，单独输出 tar.gz 和 SHA-256。回传每条链的包和校验文件、T3 包和涉及的冻结故障 JSON。错误时保留已完成的前缀和 failure_excerpt.json，停止后续路径。要复核解包后的某条链，在工作树中运行 `python3 -B experiments/e2e_eval/chain_report.py 绝对路径/链名/run`。
+```bash
+df -h /public/home/qianyj1
+python3 -B scripts/chain_run.py t5 --output soft_chain_t5_gbs1024 --paths /public/home/qianyj1/harry/lxh/e2e_runs/soft_chain_fast_gbs1024/report
+df -h /public/home/qianyj1
+python3 -B scripts/chain_run.py t4 --output soft_chain_t4_gbs1024 --paths /public/home/qianyj1/harry/lxh/e2e_runs/soft_chain_fast_gbs1024/report
+```
+
+④⑤⑥ 可连续使用同一份 32 节点分配。四条主链时合计预留 **6–7 小时**，每条分歧链再加约 1 小时。T5 用 A-11 前四次故障，20 步后起算每 600 秒一次。T4 用 64/128/256 卡各测 rank 34 单次故障，GBS 固定，规模越小每步越长。两项分别归档。每个 run 可用 `python3 -B experiments/e2e_eval/chain_report.py RUN` 独立复验。回传对应包及 SHA-256，若失败需包含错误卡日志片段。参见[字段和计费](e2e_chain_schema.md)。
+
+## DP8 采集前的本地 CPU 对照
+
+同一份 cal14 + sync14 库，文件 SHA-256 为 `e517c8eff0099a7a259cb916f9e700d926a70eb6e1eb6c582d66e572eac021e8`。用 `scripts.t3_fast._trace` 读冻结序列，分别调用 `chain_planner.replay("14b", 8, trace, mtti, 30.6, library, global_uniform=enabled)`，其余设置保持一致。两组都允许节点 0 上的卡退出训练，都不召回。旧 DP2 实测 0.275537 秒，单卡最大梯度 3694469120 B。按此估算带宽 13.408 GB/s。新布局最大 2432926720 B，平均 1847016960 B，DP2/4/8 暴露先验分别为 0.18145、0.27218、0.31754 秒。初始预测 Q₀ 为 77.923 样本每秒。这些值只用于对照，正式③必须加载②。
+
+每行列出未加候选 → 加入候选，600 和 1200 秒分别重算，两个间隔逐事件布局相同。平均值对故障事件等权，含仅命中闲置卡的事件。
+
+| 序列 | 最终活动卡 | 末次 Q/Q₀ | 平均 Q/Q₀ | 选中全局重排的事件 |
+| --- | --- | --- | --- | --- |
+| A-11 | 206 → 205 | 82.15% → 79.07% | 90.26% → 89.86% | 1 |
+| A-22 | 212 → 208 | 84.35% → 83.04% | 91.18% → 91.49% | 1 |
+| A-33 | 212 → 207 | 81.90% → 78.48% | 90.95% → 90.29% | 1 |
+| B-11 | 216 → 195 | 83.46% → 82.01% | 92.77% → 94.18% | 1、3、17 |
+
+16 条路径共 456 个事件，18 次只命中闲置卡，其余 438 次均在模板池内证明最优，最大间隙 0，未触发安全上限。显式 drop_replica 退役策略选中次数均为 0。四条新路径首次均选 TP4×PP7×DP9，252 卡。B-11 第 3 次改为 PP6×DP10，第 17 次改为 PP7×DP7，副本数一次减少 3，卡数降至 196，末次剩 195 卡。重排集中利用整组，在故障分散后也可能使更多卡永久闲置。跨事件比较须保留原有对照。当前评分未变，未使用未来故障信息。

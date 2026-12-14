@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from .config import (ENV, IMAGE, MODELS, RECOVERY_PROBE_ENV, digest, layout,
-                     read_json, write_json)
+                     rank_mapping, read_json, write_json)
 from .faults.gen_sequences import read_sequence
 from .node0_evidence import checked_probe
 from .planner_cpu.nonuniform_parallel_layout import (NonuniformParallelLayout,
@@ -122,6 +122,21 @@ def load_library(path: Path) -> dict:
     return data
 
 
+def dp2_prior(library):
+    """Effective FP32 ring bandwidth of the original TP8 x PP2 homogeneous control."""
+    exposed = library["sync_probe"]["control_exposed_s"]
+    if not 0 < exposed < math.inf:
+        raise ValueError("missing positive DP2 control exposure")
+    args = model_args("14b", 600)
+    # Both stages have 20 layers. The output projection also carries final norm.
+    peak = 4 * sum(math.prod(p.logical_shape) // (1 if p.partition_dim is None else 8)
+                   for sid, p in parameter_schema(args).items()
+                   if sid.component in ("output", "final_norm") or
+                   (sid.component == "decoder" and sid.layer_id >= 20))
+    return dict(schema="sync14-dp2-prior", dp=2, max_grad_bytes=peak, exposed_s=exposed,
+                bandwidth_bytes_per_s=peak/exposed)
+
+
 def _select(source, victims, schema, args, library, memory, budget, recovery_limit_bytes):
     stack = engine._cold_start_stack(args, survivors=len(source.active_ranks) - len(victims))
     if library:
@@ -129,9 +144,10 @@ def _select(source, victims, schema, args, library, memory, budget, recovery_lim
             stack, library, world_size=len(source.active_ranks),
             survivor_count=len(source.active_ranks) - len(victims))
     if not victims:
-        step = stack.qmodel.t_hat(source)
+        components = stack.qmodel.step_components(source)
+        step = sum(components.values())
         q = args.global_batch_size / step
-        return source, dict(status="idle_only", strategy="unchanged", predicted_step_s=step,
+        return source, dict(status="idle_only", strategy="unchanged", predicted_step_s=step, Q_components=components,
                             Q=q, R=0.0, J=q * stack.hazard.h(0), evaluated=0, truncated=False,
                             generated=0, stop_reason="idle_only", proof_scope="no_decision",
                             Q_star=q, U=0., remaining_upper_j=0., optimality_gap=0., proven_optimal=None)
@@ -143,6 +159,10 @@ def _select(source, victims, schema, args, library, memory, budget, recovery_lim
             hazard=stack.hazard, legal_tps=stack.legal_tps, bw_lb=stack.bw_lb, ranks_per_node=8,
             hbm_bytes_per_gpu=cap, stage_memory_bytes=memory, materialize_plan=False,
             config=SearchConfig(budget_ms=math.inf, max_evaluations=engine.DEFAULT_MAX_EVALUATIONS,
+                                global_uniform=getattr(args, "global_uniform", False),
+                                initial_pp=getattr(args, "initial_pp", 8),
+                                allow_node0_idle=getattr(args, "allow_node0_idle", False),
+                                force_uniform_pp=getattr(args, "force_uniform_pp", None),
                                 recovery_limit_bytes=recovery_limit_bytes if cap is not None else None),
         )
 
@@ -168,6 +188,7 @@ def _select(source, victims, schema, args, library, memory, budget, recovery_lim
                     if row["J"] == out.best.j and row["layout"] == result.new_layout.to_dict())
     return result.new_layout, dict(
         status="selected", strategy=selected["kind"], evaluated=out.evaluated, truncated=out.truncated,
+        evaluations_by_strategy=out.counts_by_class,
         predicted_peak_bytes=selected["predicted_peak_bytes"],
         **{k: selected[k] for k in ("predicted_recovery_peak_bytes", "recovery_peak_ranks",
                                    "recovery_peak_components")},
@@ -187,7 +208,7 @@ def _memory(target, estimator, budget):
 
 
 def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, library: dict, *,
-           smoke: bool = False) -> dict:
+           smoke: bool = False, global_uniform: bool | None = None, dp_sync=None) -> dict:
     """Walk one sequence. A failure closes only this path. No later event is silently removed."""
     if smoke:
         if model != "14b" or pp != 2 or library:
@@ -195,16 +216,27 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
     elif (model == "14b") != bool(library):
         raise ValueError("14B requires a library, 32B uses only priors")
     args = model_args(model, mtti)
+    v2 = global_uniform is not None
+    if v2:
+        if model != "14b" or pp != (2 if smoke else 8):
+            raise ValueError("TP4 chain topology mismatch")
+        args.global_batch_size = 256 if smoke else 1024
+        args.global_uniform, args.initial_pp, args.allow_node0_idle = global_uniform, pp, True
+        args.dp_sync = None if smoke else (dp_sync or dp2_prior(library))
+    gbs = args.global_batch_size
     if smoke:
         args.num_layers = 8
-        raw = layout(dict(MODELS[model], layers=8, tp=4, pp=pp), 16, gbs=128)
+        raw = layout(dict(MODELS[model], layers=8, tp=4, pp=pp), 16, gbs=gbs)
         source = NonuniformParallelLayout.from_dict(raw)
+    elif v2:
+        source = NonuniformParallelLayout.from_dict(layout(
+            dict(MODELS[model], tp=4, pp=pp), sequence["world_size"], gbs=gbs))
     else:
         source = initial_layout(model, pp, sequence["world_size"])
     schema = parameter_schema(args)
     events = []
-    path = dict(model=model, tp=4 if smoke else 8, pp=pp, dp=len(source.replicas), layers=args.num_layers,
-                gbs=128, mtti_s=mtti, budget_gib=budget, hardware_bytes=HARDWARE_BYTES,
+    path = dict(model=model, tp=4 if smoke or v2 else 8, pp=pp, dp=len(source.replicas), layers=args.num_layers,
+                gbs=gbs, mtti_s=mtti, budget_gib=budget, hardware_bytes=HARDWARE_BYTES,
                 sequence_id=sequence["sequence_id"], initial_layout=source.to_dict(), events=events,
                 calibration="14b_e1" if library else "uncalibrated_prior",
                 calibration_digest=digest(library) if library else None,
@@ -220,6 +252,15 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
         if "sync_probe" in library:
             path["provenance"] = dict(path["provenance"], dp_gradient_sync="measured_dp2_constant",
                                       dp_control_exposed_s=library["sync_probe"]["control_exposed_s"])
+    if v2:
+        initial = engine._cold_start_stack(args, survivors=len(source.active_ranks))
+        if library:
+            initial, _ = engine._apply_calibration_overrides(initial, library, world_size=len(source.active_ranks),
+                                                             survivor_count=len(source.active_ranks))
+            path["provenance"].update(dp_gradient_sync="peak_bytes_ring", dp_source=args.dp_sync["schema"])
+        path.update(global_uniform=global_uniform, allow_node0_idle=True, dp_sync=args.dp_sync,
+                    padded_vocab_size=args.padded_vocab_size, Q0=gbs/initial.qmodel.t_hat(source),
+                    rank_mapping=rank_mapping(path["initial_layout"], sequence["world_size"]))
     alive = set(source.active_ranks)
     for event in sequence["events"]:
         failed = set(event["failed_ranks"])
@@ -234,6 +275,9 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
         victims = frozenset(failed.intersection(source.active_ranks))
         row.update(active_victims=sorted(victims), idle_victims=sorted(failed - victims))
         estimator = engine._memory_estimator(args, source, library)
+        if v2 and smoke:
+            args.force_uniform_pp = 1 if event["fault_index"] == 1 else None
+            row["force_uniform_pp"] = args.force_uniform_pp
         target, fields = _select(source, victims, schema, args, library, estimator, budget,
                                  path.get("recovery_limit_bytes", math.inf))
         row.update(fields, feasible=target is not None)
@@ -241,7 +285,7 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
             row.update(proven_optimal=False, stop_reason=fields["status"])
         if target is not None:
             active = set(target.active_ranks)
-            if not active <= alive.intersection(source.active_ranks) or target.total_num_microbatches != 128:
+            if not active <= alive.intersection(source.active_ranks) or target.total_num_microbatches != gbs:
                 raise ValueError("planner resurrected an unavailable rank or changed GBS")
             peaks = _memory(target, estimator, budget)
             if (fields.get("predicted_peak_bytes", peaks["predicted_peak_bytes"]) != peaks["predicted_peak_bytes"]
@@ -251,6 +295,13 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
                 raise ValueError("inconsistent peak, Q, J or predicted step")
             row.update(layout=target.to_dict(), active_ranks=sorted(active), idle_ranks=sorted(alive - active),
                        microbatches=[r.num_microbatches for r in target.replicas], **peaks)
+            if v2:
+                row.update(q_ratio=row["Q"]/path["Q0"], rank_mapping=rank_mapping(row["layout"], sequence["world_size"]),
+                           replica_decrease=max(0, len(source.replicas)-len(target.replicas)))
+                if initial.qmodel.dp_sync:
+                    row["dp_gradient"] = initial.qmodel.dp_sync.describe(target)
+                    if not math.isclose(row["dp_gradient"]["exposed_s"], row["Q_components"]["baseline_sync_s"]):
+                        raise ValueError("inconsistent DP gradient charge")
             if not victims:
                 # No active worker failed. The interrupted step is actually a normal step.
                 peak = math.ceil(peaks["predicted_peak_bytes"])
@@ -273,6 +324,11 @@ def _summary(path, file, verified):
     transient = [e["fault_index"] for e in events if e["feasible"]
                  and e["recovery_headroom_bytes"] < path.get("recovery_margin_bytes", 0)]
     return dict(
+        final_active=len(events[-1].get("active_ranks", [])) if events else 0,
+        retirements=sum(e.get("strategy") == "drop_replica" for e in events),
+        replica_decrease=sum(e.get("replica_decrease", 0) for e in events),
+        global_repairs=sum(e.get("strategy") == "global_uniform_repair" for e in events),
+        final_q_ratio=events[-1].get("q_ratio") if events else None,
         rank0_idle_events=[e["fault_index"] for e in events if 0 in e.get("idle_ranks", [])],
         recovery_overflow_events=transient,
         max_recovery_peak_bytes=max((e["predicted_recovery_peak_bytes"] for e in events if e["feasible"]),

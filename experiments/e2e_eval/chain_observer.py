@@ -6,27 +6,60 @@ import time
 from pathlib import Path
 
 from config import digest, read_json
+from shared_samples import GBS, verify_batch
 
 
 def next_window(durations, final):
     """Return None to keep sampling or the reference median at a closed window."""
-    if len(durations) < 5:
+    if len(durations) < 3:
         return None
-    if len(durations) < 10 and statistics.pstdev(durations) > .03 * statistics.mean(durations):
+    if len(durations) < 6 and statistics.pstdev(durations) > .03 * statistics.mean(durations):
         return None
     return -1.0 if final else statistics.median(durations)
 
 
-def check_initial(rows, hashes):
+def check_initial(rows, hashes, gbs=GBS):
     """Fail before the first fault on missing, duplicated, shuffled or corrupted input."""
-    if len(hashes) < 20:
+    if len(hashes) < 20 * gbs // GBS:
         raise ValueError("missing shared cache hashes")
     for i in range(20):
-        batch = sorted(s for rank in rows for s in rank[i])
-        if ([s[0] for s in batch] != list(range(i*128, (i+1)*128)) or digest(batch) != hashes[i]
-                or any(rank[i] != sorted(rank[i]) for rank in rows)):
-            raise ValueError(f"shared t0 sample mismatch at step {i+1}")
+        batch = [s for rank in rows for s in rank[i]]
+        try:
+            verify_batch(batch, i + 1, gbs, hashes)
+        except ValueError as exc:
+            raise ValueError(f"shared t0 sample mismatch at step {i+1}: {exc}") from exc
 
+
+def observe_sync(config, grad):
+    """Enclose the actual exposed gradient exchange, as in sync14 with overlap off."""
+    import torch
+    from megatron.core.nonuniform_parallel import NonuniformParallelRuntime
+
+    finalize = config.finalize_model_grads_func
+    finish = NonuniformParallelRuntime._finish_ready_sync_plans
+    begin = torch.cuda.Event(enable_timing=True)
+    stop = torch.cuda.Event(enable_timing=True)
+
+    def enter(*a, **kw):
+        grad.extend((time.perf_counter_ns(), begin))
+        begin.record()
+        return finalize(*a, **kw)
+
+    def leave(runtime):
+        result = finish(runtime)
+        if grad and len(grad) == 2:
+            stop.record()
+            grad.extend((time.perf_counter_ns(), stop))
+        return result
+
+    config.finalize_model_grads_func = enter
+    NonuniformParallelRuntime._finish_ready_sync_plans = leave
+
+    def restore():
+        config.finalize_model_grads_func = finalize
+        NonuniformParallelRuntime._finish_ready_sync_plans = finish
+
+    return restore
 
 class ChainObserver:
     """Schedule frozen offsets and select common window boundaries using the surviving store."""
@@ -36,6 +69,8 @@ class ChainObserver:
         if digest(self.table) != spec["table_digest"]:
             raise ValueError("decision table changed after validation")
         self.events = self.table["events"]
+        self.gbs = spec.get("gbs", GBS)
+        self.train_iters = spec.get("train_iters")
         self.leader = min(self.events[-1]["active_ranks"])
         self.rec = recorder
         self.space = space
@@ -58,7 +93,7 @@ class ChainObserver:
         """Capture the agent's live store before the first membership transition."""
         import torch
 
-        if (args.timing_log_level or args.overlap_grad_reduce or args.global_batch_size != 128
+        if (args.timing_log_level or args.overlap_grad_reduce or args.global_batch_size != self.gbs
                 or args.micro_batch_size != 1 or args.padded_vocab_size != 152576
                 or getattr(args, "nonuniform_parallel_profile_timers", False)
                 or args.sequence_parallel or args.recovery_mtti_seconds != self.table["mtti_s"]):
@@ -99,8 +134,8 @@ class ChainObserver:
             self.store.set(f"input-{self.rec.rank}", json.dumps(self.initial))
         if self.rec.rank == self.leader:
             rows = [json.loads(self.store.get(f"input-{r}")) for r in inputs]
-            check_initial(rows, self.hashes)
-            self.rec.emit("chain_t0_verified", steps=20, samples=2560)
+            check_initial(rows, self.hashes, self.gbs)
+            self.rec.emit("chain_t0_verified", steps=20, samples=20 * self.gbs)
         self.initial.clear()
 
     def _signal(self):
@@ -180,37 +215,6 @@ class ChainObserver:
         self._publish_signal(n)
         return scheduled
 
-    def observe_sync(self, config):
-        """Enclose the actual exposed gradient exchange, as in sync14 with overlap off."""
-        import torch
-        from megatron.core.nonuniform_parallel import NonuniformParallelRuntime
-
-        finalize = config.finalize_model_grads_func
-        finish = NonuniformParallelRuntime._finish_ready_sync_plans
-        begin = torch.cuda.Event(enable_timing=True)
-        stop = torch.cuda.Event(enable_timing=True)
-
-        def enter(*a, **kw):
-            self.grad = [time.perf_counter_ns(), begin]
-            begin.record()
-            return finalize(*a, **kw)
-
-        def leave(runtime):
-            result = finish(runtime)
-            if self.grad and len(self.grad) == 2:
-                stop.record()
-                self.grad.extend((time.perf_counter_ns(), stop))
-            return result
-
-        config.finalize_model_grads_func = enter
-        NonuniformParallelRuntime._finish_ready_sync_plans = leave
-
-        def restore():
-            config.finalize_model_grads_func = finalize
-            NonuniformParallelRuntime._finish_ready_sync_plans = finish
-
-        return restore
-
     def recovery(self, state, start, end):
         """Separate nested abort from training group wall. All timestamps are local."""
         t = state.timings_ns
@@ -256,10 +260,10 @@ class ChainObserver:
                 self.recovery(state, step["compute_start_s"], end)
         elif self.deadline is None and i >= self.last_injected + 3:
             self.durations.append(end-start)
-            if len(self.durations) >= 5:
+            if len(self.durations) >= 3:
                 self._boundary(i, next_window(self.durations, self.number == len(self.events)))
         if self.deadline is not None:
             self._schedule_timed_step(i)
-        if self.interval_s and not self.done and i >= len(self.hashes):
-            raise RuntimeError("T5 reached the shared cache limit before completing the last window")
+        if self.interval_s and not self.done and self.train_iters and i >= self.train_iters:
+            raise RuntimeError("T5 reached the iteration limit before completing the last window")
         torch.cuda.reset_peak_memory_stats()

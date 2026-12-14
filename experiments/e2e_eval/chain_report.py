@@ -11,9 +11,13 @@ from collections import defaultdict
 from pathlib import Path
 
 if __package__:
-    from .config import digest, parse_json, read_json, write_json
+    from .config import digest, parse_json, rank_mapping, read_json, write_json
+    from .dp_exposure import exposure
+    from .shared_samples import COUNT, GBS, VOCAB, committed_rows, verify_batch
 else:
-    from config import digest, parse_json, read_json, write_json
+    from config import digest, parse_json, rank_mapping, read_json, write_json
+    from dp_exposure import exposure
+    from shared_samples import COUNT, GBS, VOCAB, committed_rows, verify_batch
 
 
 PHASES = ("detect_s", "abort_s", "decide_s", "world_rebuild_s", "group_build_s",
@@ -79,9 +83,11 @@ def _maxima(by_rank):
 
 def _cost(steps, wall, gbs, idle, *, timed=False):
     # A long T5 interval continues ordinary training after the same CV cut as a short chain.
-    _check(len(steps) >= 8, "expected 1 event step, 2 aftershocks and 5..10 steady steps")
-    stop = 8
-    while stop < 13 and _stats([s["duration_s"] for s in steps[3:stop]], gbs)["cv"] > .03:
+    # GBS128 recordings predate the shorter 3..6 steady window.
+    minimum, maximum = (8, 13) if gbs == GBS else (6, 9)
+    _check(len(steps) >= minimum, f"expected 1 event step, 2 aftershocks and {minimum-3}..{maximum-3} steady steps")
+    stop = minimum
+    while stop < maximum and _stats([s["duration_s"] for s in steps[3:stop]], gbs)["cv"] > .03:
         stop += 1
         _check(stop <= len(steps), "missing CV extension")
     _check(timed or stop == len(steps), "unnecessary CV extension")
@@ -94,13 +100,13 @@ def _cost(steps, wall, gbs, idle, *, timed=False):
     q_post = gbs / tk
     base = max(0., wall - credit / q_post)
     excess = [max(0., t - tk) for t in raw[1:3]]
-    return dict(windows=windows, t_k=raw[3:], observed_step_s=tk, cv_extended=len(raw) > 8, high_cv=cv > .03,
+    return dict(windows=windows, t_k=raw[3:], observed_step_s=tk, cv_extended=len(raw) > minimum, high_cv=cv > .03,
                 **({"extra_steps": len(steps) - stop} if timed else {}),
                 G_rec=credit, Q_post=q_post, R_wall_s=wall, R_eq_base_s=base, aftershock_s=raw[1:3],
                 aftershock_excess_s=excess, R_eq_s=0. if idle else base + sum(excess))
 
 
-def _read(path, clock, errors):
+def _read(path, clock, errors, gbs):
     commits, marks, phases, waits = defaultdict(dict), {}, {}, defaultdict(dict)
     capacity, clocks, t0_ready = {}, {}, False
     for line in _lines(path):
@@ -113,7 +119,7 @@ def _read(path, clock, errors):
             _check(rank not in group, "duplicate commit")
             group[rank] = row
         elif event == "chain_t0_verified" and rank == clock:
-            t0_ready = row["steps"] == T0 and row["samples"] == 2560
+            t0_ready = row["steps"] == T0 and row["samples"] == T0 * gbs
         elif event == "runtime":
             capacity[str(rank)] = row["memory_bytes"]
         elif event == "chain_fault" and rank == clock:
@@ -135,26 +141,30 @@ def _lines(path):
         yield from stream
 
 
-def _step(i, rows, active, gbs, expected, clock):
+def _step(i, rows, active, gbs, expected, clock, layout):
     _check(set(rows) == active, f"missing or unexpected ranks at step {i}")
     samples = []
     losses = {}
     for rank, row in rows.items():
         _check(row["consumed_samples"] == i * gbs and not row["skipped"], f"invalid commit at step {i}")
-        _check(row["samples"] == sorted(row["samples"]), f"sample order changed at step {i}, rank {rank}")
-        samples.extend(row["samples"])
+        if gbs == GBS:
+            _check(row["samples"] == sorted(row["samples"]), f"sample order changed at step {i}, rank {rank}")
+            samples.extend(row["samples"])
         if row["loss"] is not None:
             losses[str(rank)] = row["loss"]
-    samples.sort()
+    if gbs == GBS:
+        samples.sort()
+    else:
+        samples = committed_rows(rows.values(), layout)
     start = (i - 1) * gbs
-    _check([s[0] for s in samples] == list(range(start, start + gbs))
-           and digest(samples) == expected[i - 1], f"shared sample content or IDs differ at step {i}")
+    checksum = verify_batch(samples, i, gbs, expected)
     primary = rows[clock]
     _check(losses, f"no loss at step {i}")
     loss_rank = min(map(int, losses))
     return dict(iteration=i, start_s=primary["interval_start_s"], end_s=primary["interval_end_s"],
                 duration_s=primary["commit_interval_s"], samples=len(samples), sample_start=start,
-                batch_sha256=expected[i-1], batch_verified=True, loss=losses[str(loss_rank)], loss_rank=loss_rank,
+                **({"cache_start": start % COUNT} if gbs != GBS else {}),
+                batch_sha256=checksum, batch_verified=True, loss=losses[str(loss_rank)], loss_rank=loss_rank,
                 loss_by_rank=losses, loss_agrees=len(set(losses.values())) == 1)
 
 
@@ -162,15 +172,15 @@ def _measure(summary, run, table, errors):
     meta = run / "measurements"
     receipt = read_json(meta / "shared_samples.json")
     clock = min(table["events"][-1]["active_ranks"])
-    commits, marks, phases, waits, capacity, clocks, t0_ready = _read(meta / "events.jsonl", clock, errors)
     gbs = table["gbs"]
+    commits, marks, phases, waits, capacity, clocks, t0_ready = _read(meta / "events.jsonl", clock, errors, gbs)
     summary.update(clock_rank=clock, clock_id=clocks.get(clock), capacity_bytes=capacity,
                    cache_sha256=receipt["cache_sha256"], table_sha256=digest(table))
 
-    def collect(begin, end, ranks):
+    def collect(begin, end, ranks, layout):
         window = []
         for i in range(begin, end):
-            step = _step(i, commits[i], ranks, gbs, receipt["batch_sha256"], clock)
+            step = _step(i, commits[i], ranks, gbs, receipt["batch_sha256"], clock, layout)
             summary["steps"].append(step)
             window.append(step)
         return window
@@ -179,14 +189,17 @@ def _measure(summary, run, table, errors):
         return _peaks(row for i in range(begin, end) for row in commits[i].values())
 
     active = set(range(summary["world_size"]))
-    first = collect(1, T0 + 1, active)
+    first = collect(1, T0 + 1, active, table["initial_layout"])
     _check(t0_ready, "missing live t0 sample verification")
     summary["t0"] = dict(batch_verified=t0_ready, windows=_windows(first, gbs), peak=memory(1, T0 + 1))
+    if gbs != GBS and table["sequence_id"].startswith("T4-"):
+        summary["t0"]["dp_sync"] = exposure(commits, summary["world_size"],
+                                            bandwidth=table["dp_sync"]["bandwidth_bytes_per_s"])
     timed = "interval_s" in table
     if timed:
         summary["failed_fault_index"] = 1
         before = marks[1]["iteration"] if 1 in marks else max(commits) + 1
-        collect(T0 + 1, before, active)
+        collect(T0 + 1, before, active, table["initial_layout"])
         _check(not any(r["recovery"] for i in range(T0 + 1, before) for r in commits[i].values()),
                "unexpected recovery before first fault")
         previous_signal = first[-1]["end_s"]
@@ -199,7 +212,7 @@ def _measure(summary, run, table, errors):
         end = marks[k + 1]["iteration"] if k + 1 in marks else max(commits) + 1
         _check(begin == len(summary["steps"]) + 1, f"unexpected boundary at fault {k}")
         active = set(plan["active_ranks"])
-        steps = collect(begin, end, active)
+        steps = collect(begin, end, active, plan["layout"])
         _check(steps, f"no committed step at fault {k}")
         idle = plan["status"] == "idle_only"
         _check(mark["requested_offset"] == plan["offset"] and (k in phases) != idle,
@@ -231,6 +244,13 @@ def _measure(summary, run, table, errors):
             aftershock_peak=memory(begin+1, begin+3), steady_peak=memory(begin+3, end),
             **_cost(steps, wall, gbs, idle, timed=timed)))
     _check(len(commits) == len(summary["steps"]) and len(marks) == len(table["events"]), "unexpected commits or faults")
+    if table.get("allow_node0_idle") and 0 not in active:
+        control = read_json(meta / "control_plane.json")
+        parked = next(e["fault_index"] for e in table["events"] if 0 in e["idle_ranks"])
+        _check(control["status"] == "ok" and control["rank"] == 0 and control["pid"] > 0
+               and control["parked_after_fault"] == parked and control["coordinator"] == clock
+               and control["completed_faults"] == len(table["events"]), "rank 0 control plane did not survive")
+        summary["control_plane"] = control
     summary["failed_fault_index"] = None
 
 def validate(report: dict) -> None:
@@ -246,11 +266,16 @@ def validate(report: dict) -> None:
            and report["sequence_id"] and report["mtti_s"] > 0 and report["budget_gib"] > 0
            and len(faults) == report["planned_faults"] > 0 and len(report["cache_sha256"]) == 64
            and _ranks(layout, gbs, layers) == active and set(capacity) == set(map(str, active)), "bad chain identity")
+    if gbs != GBS:
+        _check(report["padded_vocab_size"] == VOCAB and report["sample_cycle"] == COUNT
+               and report["rank_mapping"] == rank_mapping(layout, report["world_size"]),
+               "invalid initial placement or sample contract")
     _check(report["total_samples"] == gbs * len(steps) and
            report["total_wall_s"] == steps[-1]["end_s"] - steps[0]["start_s"], "invalid totals")
     for i, step in enumerate(steps, 1):
         losses = step["loss_by_rank"]
         _check(step["iteration"] == i and step["sample_start"] == (i - 1) * gbs and step["samples"] == gbs
+               and (gbs == GBS or step["cache_start"] == step["sample_start"] % COUNT)
                and step["batch_verified"] and len(step["batch_sha256"]) == 64
                and step["loss"] == losses[str(step["loss_rank"])] and all(map(math.isfinite, losses.values()))
                and step["loss_agrees"] == (len(set(losses.values())) == 1)
@@ -279,6 +304,9 @@ def validate(report: dict) -> None:
                f"invalid physical victims at fault {k}")
         alive -= failed
         target = _ranks(event["layout"], gbs, layers)
+        if gbs != GBS:
+            _check(event["rank_mapping"] == rank_mapping(event["layout"], report["world_size"]),
+                   f"invalid rank mapping at fault {k}")
         margin = report.get("recovery_margin_bytes", 0)
         _check(margin >= 0 and 0 < event["predicted_recovery_peak_bytes"] <= min(capacity.values()) - margin
                and event["headroom_gib"] >= 1,
@@ -340,6 +368,9 @@ def _build(run, table, failure=None):
                   mtti_s=table["mtti_s"], calibration_digest=table.get("calibration_digest"),
                   sequence_sha256=table.get("sequence_sha256"), planned_faults=len(table["events"]),
                   status="ok", failed_fault_index=None, errors=[], steps=[], faults=[])
+    if table["gbs"] != GBS:
+        report.update(padded_vocab_size=table.get("padded_vocab_size"), rank_mapping=table.get("rank_mapping"),
+                      sample_cycle=COUNT)
     if "recovery_margin_bytes" in table:
         report["recovery_margin_bytes"] = table["recovery_margin_bytes"]
     if "interval_s" in table:
@@ -415,12 +446,13 @@ def synthetic(run: Path, *, timed: bool = False) -> dict:
 
     def layout(width):
         return dict(version=2, replicas=[
-            dict(replica_id=d, num_microbatches=64, stages=[
+            dict(replica_id=d, num_microbatches=128, stages=[
                 dict(layers=[4*p, 4*p+4], tp_size=n, ranks=list(range(8*d+4*p, 8*d+4*p+n)))
                 for p, n in enumerate([4 if d == 0 else width, 4])]) for d in (0, 1)])
 
     table = dict(model="synthetic", initial_layout=layout(4), sequence_id="CPU-2", mtti_s=600, budget_gib=30.6,
-                 gbs=128, events=[])
+                 gbs=256, events=[], padded_vocab_size=VOCAB, rank_mapping=rank_mapping(layout(4), 16))
+    placement = table["rank_mapping"]
     rows, batches = defaultdict(list), []
 
     def emit(r, event, **fields):
@@ -431,26 +463,27 @@ def synthetic(run: Path, *, timed: bool = False) -> dict:
     for r in active:
         emit(r, "runtime", memory_bytes=64*2**30)
     start = 10.
-    emit(0, "chain_t0_verified", steps=T0, samples=2560)
-    times = [6., 4., 3.] + [2.]*17 + [7., 2.5, 2.1] + [2.]*5 + [8., 2., 2., 2.16] + [2.]*5
-    first, second = 21, 29
+    emit(0, "chain_t0_verified", steps=T0, samples=T0 * 256)
+    times = [6., 4., 3.] + [2.]*17 + [7., 2.5, 2.1] + [2.]*3 + [8., 2., 2., 2.16] + [2.]*5
+    first, second = 21, 27
     if timed:
         table["interval_s"] = 600
         origin = start + sum(times[:T0])
-        times[28:28] = [2.]*289 + [.5]
+        times[26:26] = [2.]*291 + [.5]
         times[20:20] = [2.]*299 + [1.625]
-        first, second = first + 300, second + 300 + 290
+        first, second = first + 300, second + 300 + 292
     for i, duration in enumerate(times, 1):
         recovery = i in (first, second)
         if recovery:
             k, victim, new = (1, 11, layout(2)) if i == first else (2, 9, layout(1))
             alive.remove(victim)
-            active = _ranks(new, 128, 8)
+            active = _ranks(new, 256, 8)
+            placement = rank_mapping(new, 16)
             table["events"].append(dict(fault_index=k, offset=.25, kind="single_gpu", failed_ranks=[victim],
                 positions=[dict(node_index=1, local_gpu=victim-8)], active_victims=[victim], idle_victims=[],
                 cumulative_lost=k, lost_fraction=k/16, status="selected", active_ranks=sorted(active),
                 idle_ranks=sorted(alive - active), predicted_recovery_peak_bytes=400, headroom_gib=15.,
-                strategy="reconfigure", Q=64, predicted_step_s=2., layout=new))
+                strategy="reconfigure", Q=128, predicted_step_s=2., layout=new, rank_mapping=placement))
             emit(0, "chain_fault", fault_index=k, iteration=i, injection_s=start+.5, requested_offset=.25,
                  reference_step_s=2.,
                  actual_offset_s=.5, prefix_microbatches=1, exit_ready_s=start+.55,
@@ -460,14 +493,15 @@ def synthetic(run: Path, *, timed: bool = False) -> dict:
             if not timed:
                 write_json(run / f"online/{k}.json", dict(online_match=k == 1, executed_layout=new, status="selected",
                            online_layout=new if k == 1 else layout(2), online_elapsed_s=.01))
-        batch = [[j, 2048, digest(j)] for j in range((i-1)*128, i*128)]
-        batches.append(digest(batch))
+        batch = [[j, 2048, digest(j)] for j in range((i-1)*256, i*256)]
+        batches.extend((digest(batch[:128]), digest(batch[128:])))
         for r in active:
             emit(r, "commit", iteration=i, loss=1/i if r in (4, 12) else None,
                  interval_start_s=start, interval_end_s=start+duration, commit_interval_s=duration,
                  peak_allocated_bytes=100+r+(50 if recovery else 0), peak_reserved_bytes=200+r,
-                 skipped=False, recovery=recovery, consumed_samples=i*128, donor=recovery and r == 1,
-                 samples=batch[:64] if r == 0 else batch[64:] if r == 8 else [])
+                 skipped=False, recovery=recovery, consumed_samples=i*256, donor=recovery and r == 1,
+                 padded_vocab_size=VOCAB, rank_location=placement[r],
+                 samples=batch[:128] if r == 0 else batch[128:] if r == 8 else [])
         start += duration
     write_json(run / "shared_samples.json", dict(cache_sha256=digest("synthetic"), batch_sha256=batches))
     for r, events in rows.items():

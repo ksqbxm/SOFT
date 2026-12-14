@@ -1,5 +1,7 @@
 # 14B 共享训练样本
 
+> 新的 TP4×PP8、GBS 1024 执行方式见[四仓交接](handoff_gbs1024.md)。下文的 128 仍是缓存哈希块大小和旧实验批量。
+
 ## 交接
 
 发布目录为 `/public/home/qianyj1/harry/lxh/e2e_runs/soft_samples_14b_s1234_n192000_v1`。请传递该绝对目录和 **cache.json 文件的 SHA-256**。控制器输出的 `CACHE_JSON_SHA256` 即该值。清单自身的 SHA-256 单独用于核对传输。发布成功后，控制器会打印 `CKPT_HANDOFF`，对应当次构建目录下的 `ckpt_handoff.json`。

@@ -6,6 +6,7 @@ import pytest
 
 from experiments.e2e_eval import chain_planner as cp
 from experiments.e2e_eval.config import IMAGE, read_json, write_json
+from experiments.e2e_eval.dp_exposure import calibrate_dp8
 from experiments.e2e_eval.planner_cpu.nonuniform_parallel_migration import \
     build_migration_plan
 from experiments.e2e_eval.planner_cpu.recovery_decision.rmodel import \
@@ -22,23 +23,25 @@ def test_loss_accounting_and_signed_scaling():
     assert sum(terms[k] for k in ("physical", "idle_retire_and_layout", "cross")) == 64 - 55
 
 
-def test_smoke_two_rebuilds_and_payload_bounds(tmp_path):
+def test_smoke_two_rebuilds_and_payload_bounds(tmp_path, monkeypatch):
+    monkeypatch.setattr(fast, "checked_probe", lambda _: True)
     root = tmp_path / "smoke"
     summary = fast.run(root, None, None, True)
-    assert chain_run.JOBS == {name: (name, 600) for name in fast.FORMAL}
+    assert fast.MTTIS == (600, 1200)
     assert summary["gate_ok"] and summary["event_count"] == 2
     table = fast.load_path(root, "smoke", 600, None)
     assert table["sequence_id"] == "smoke" and table["calibration_digest"] is None
     assert (table["layers"], table["tp"], table["pp"], table["dp"]) == (8, 4, 2, 2)
+    assert table["gbs"] == 256 and table["events"][0]["strategy"] == "global_uniform_repair"
     args = cp.model_args("14b", 600)
     args.num_layers = 8
     schema = cp.parameter_schema(args)
     source = cp.NonuniformParallelLayout.from_dict(table["initial_layout"])
-    for row, victim in zip(table["events"], [13, 10], strict=True):
-        assert row["active_victims"] == [victim] and 0 in row["active_ranks"]
+    for row, victim in zip(table["events"], [7, 10], strict=True):
+        assert row["active_victims"] == [victim] and 0 in row["idle_ranks"]
         target = cp.NonuniformParallelLayout.from_dict(row["layout"])
-        assert len(target.replicas) == 2 and source.replicas[0].stages == target.replicas[0].stages
-        assert target.replicas[1].stages != source.replicas[1].stages
+        assert len(target.replicas) == 3
+        assert sum(r.num_microbatches for r in target.replicas) == 256
         plan = build_migration_plan(source, target, schema, set(source.active_ranks) - set(target.active_ranks))
         assert any(s.source_class == "donor" for s in plan.segments)
         traffic = migration_bytes_by_phase(plan)
@@ -91,7 +94,16 @@ def test_scale_replays_one_frozen_fault_at_each_world_size(tmp_path, monkeypatch
     write_json(library, data)
     monkeypatch.setattr(fast, "checked_probe", lambda _: True)
     root = tmp_path / "scale"
-    summary = fast.run(root, library, None, False, scale=True)
+    with pytest.raises(ValueError, match="DP8"):
+        fast.run(root, library, None, False, scale=True)
+    path = tmp_path / "dp_sync.json"
+    commits = {i: {r: dict(dp_sync=dict(ready_s=1., done_s=1.25, grad_bytes=2432926720))
+                   for r in range(256)} for i in range(1, 21)}
+    evidence = calibrate_dp8(commits, commit="a"*40, cache_sha256="b"*64,
+                              rank_mapping=[[r//32, r//4%8, r%4] for r in range(256)],
+                              execution_contract_digest="c"*64)
+    write_json(path, evidence)
+    summary = fast.run(root, library, None, False, scale=True, dp_sync=path)
     assert summary["gate_ok"] and summary["event_count"] == summary["path_count"] == 3
     trace, sha = fast._trace("A-11")
     for world in (64, 128, 256):
@@ -104,14 +116,18 @@ def test_scale_replays_one_frozen_fault_at_each_world_size(tmp_path, monkeypatch
         assert srun[srun.index("-w")+1].split(",") == suite.nodes[:world // 8]
         assert len(preview["attempt"]["physical_ranks"]) == world
         assert table["sequence_sha256"] == sha
-        assert (table["tp"], table["pp"], table["dp"]) == (8, 4, world // 32)
+        assert (table["tp"], table["pp"], table["dp"]) == (4, 8, world // 32)
         source = cp.NonuniformParallelLayout.from_dict(table["initial_layout"])
         assert len(source.active_ranks) == world
-        assert all(rep.num_microbatches == 128 // table["dp"] for rep in source.replicas)
+        assert all(rep.num_microbatches == 1024 // table["dp"] for rep in source.replicas)
         row, = table["events"]
-        assert table["provenance"]["dp_gradient_sync"] == "measured_dp2_constant"
+        assert table["provenance"]["dp_gradient_sync"] == "peak_bytes_ring"
         assert table["recovery_limit_bytes"] == cp.HARDWARE_BYTES - 2**30
-        assert row["Q_components"]["baseline_sync_s"] == (.2 if len(row["microbatches"]) > 1 else 0)
+        assert table["dp_sync"] == evidence
+        dp = len(row["microbatches"])
+        peak = row["dp_gradient"]["max_grad_bytes"]
+        assert row["Q_components"]["baseline_sync_s"] == pytest.approx(
+            peak * 2 * (dp-1) / dp / evidence["bandwidth_bytes_per_s"])
         assert row["active_victims"] == [34] and row["lost_fraction"] == 1 / world
         assert row["positions"] == [{"node_index": 4, "local_gpu": 2}]
         assert row["offset"] == trace["events"][0]["offset"]

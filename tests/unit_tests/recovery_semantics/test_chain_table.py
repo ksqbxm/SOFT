@@ -1,5 +1,6 @@
 """Replay the live physical-rank adapter and isolated CPU observer without devices."""
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -111,6 +112,32 @@ def test_live_cpu_observer_and_release_of_rank_zero(tmp_path, monkeypatch, timed
             assert record["online_match"] and record["status"] == "idle_only"
         else:
             assert record["online_elapsed_s"] > 0 and "evaluated" in record
+
+
+def test_parked_rank_zero_acknowledges_end_of_timed_chain(tmp_path, monkeypatch):
+    from experiments.e2e_eval.chain_planner import parameter_schema
+
+    table, source, args, faults = scenario()
+    table.update(interval_s=600, allow_node0_idle=True)
+    path = tmp_path / "table.json"
+    path.write_text(json.dumps(table), encoding="utf-8")
+    monkeypatch.setenv("SOFT_CHAIN_TABLE", str(path))
+    store = dist.FileStore(str(tmp_path / "store"), -1)
+    monkeypatch.setattr(dist.distributed_c10d, "_get_default_store", lambda: store)
+    args.rank = 8
+    chain.install(args, source, faults, parameter_schema(args), 64 * 2**30, 30.6 * 2**30)
+    chain._notify(1)
+    with ThreadPoolExecutor(1) as pool:
+        parked = pool.submit(chain.park_chain_controller)
+        chain._control.wait(["parked"])
+        assert not parked.done()
+        chain.record_chain_idle(2)
+        chain._notify(3)
+        chain.finish_chain_shadow()
+        parked.result()
+    record = json.loads((tmp_path / "measurements/control_plane.json").read_text(encoding="utf-8"))
+    assert record == dict(status="ok", parked_after_fault=1, coordinator=8, rank=0,
+                          pid=os.getpid(), completed_faults=3)
 
 
 def test_interrupted_prefix_release_before_first_grad_sync():

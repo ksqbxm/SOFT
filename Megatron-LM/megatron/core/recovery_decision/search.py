@@ -34,6 +34,7 @@ from .templates import (
     canonical_spec,
     cost_repartitions,
     drop_damaged,
+    global_uniform_repairs,
     proportional_shrink_idle,
     shrink_idle,
     surgical_candidates,
@@ -48,6 +49,10 @@ class SearchConfig:
     max_evaluations: int | None = None
     calibration: str = "unavailable"
     recovery_limit_bytes: float | None = None
+    global_uniform: bool = False
+    initial_pp: int = 8
+    allow_node0_idle: bool = False
+    force_uniform_pp: int | None = None
 
 
 @dataclass(frozen=True)
@@ -91,17 +96,20 @@ class SearchOutcome:
     stop_reason: str = ""
     recovery_filtered: int = 0
     min_rejected_recovery_peak_bytes: int | None = None
+    directed_smoke: bool = False
 
     def certificate(self, horizon):
         """Normalize J and U by the same H(0) to express both in samples/s."""
         value = self.best.j if self.best else None
         gap = None if not value else max(0., (self.remaining_upper_j - value) / value)
-        return dict(generated=self.generated, stop_reason=self.stop_reason, proof_scope="template_pool",
+        return dict(generated=self.generated, stop_reason=self.stop_reason,
+                    proof_scope="directed_smoke" if self.directed_smoke else "template_pool",
                     recovery_filtered=self.recovery_filtered,
                     min_rejected_recovery_peak_bytes=self.min_rejected_recovery_peak_bytes,
                     Q_star=value / horizon if value is not None else None,
                     U=self.remaining_upper_j / horizon, remaining_upper_j=self.remaining_upper_j,
-                    optimality_gap=gap, proven_optimal=bool(value and not self.truncated and gap == 0))
+                    optimality_gap=None if self.directed_smoke else gap,
+                    proven_optimal=None if self.directed_smoke else bool(value and not self.truncated and gap == 0))
 
 
 class RecoverySearch:
@@ -562,7 +570,7 @@ class RecoverySearch:
         lower = max(longest, (self.gbs // self.mbs + fill) / rate)
         # Round conservatively across the finite number of additions in a step.
         lower *= 1 - 1e-12 * (self.gbs // self.mbs + self.source.num_layers)
-        lower += self.qmodel.baseline_sync_s(len(spec)) + self.qmodel.t_residual_s
+        lower += self.qmodel.baseline_sync_s(len(spec), spec=spec) + self.qmodel.t_residual_s
         recovery_lb = 0.0
         if oracle:
             # Explicit CPU universes can afford routing before simulation.
@@ -574,15 +582,23 @@ class RecoverySearch:
             recovery_lb = max(0.0, bound["t_tr_lb"] + self.rmodel.z_i_s - 1e-10)
         return self.gbs / lower * self.hazard.h(recovery_lb) if lower > 0 else float("inf")
 
-    def _templates(self):
+    def _templates(self, config):
         node_size = self.checker.ranks_per_node
         failed = self.failed_ranks
+        if config.global_uniform and 4 in self.legal_tps:
+            for spec in global_uniform_repairs(
+                self.source, failed, node_size, config.initial_pp, self._stage_cost, force_pp=config.force_uniform_pp
+            ):
+                yield "global_uniform_repair", spec
+        if config.force_uniform_pp is not None:
+            return
         yield from surgical_candidates(self.source, failed, legal_tps=self.legal_tps, ranks_per_node=node_size)
         for spec in drop_damaged(self.source, failed):
             yield "drop_replica", spec
-        for spec in shrink_idle(self.source, failed, self.legal_tps, node_size):
+        idle = config.allow_node0_idle
+        for spec in shrink_idle(self.source, failed, self.legal_tps, node_size, allow_node0_idle=idle):
             yield "shrink_idle", spec
-        for spec in proportional_shrink_idle(self.source, failed, self.legal_tps, node_size):
+        for spec in proportional_shrink_idle(self.source, failed, self.legal_tps, node_size, allow_node0_idle=idle):
             yield "proportional_shrink_idle", spec
 
         cap_fn = getattr(self.checker.stage_memory_bytes, "layer_caps", None)
@@ -591,7 +607,7 @@ class RecoverySearch:
             return cap_fn(groups, self.checker.hbm_bytes_per_gpu) if cap_fn else None
 
         for spec in cost_repartitions(self.source, failed, self.legal_tps, node_size,
-                                      self._stage_cost, lambda: False, layer_caps=layer_caps):
+                                      self._stage_cost, lambda: False, layer_caps=layer_caps, allow_node0_idle=idle):
             yield "cost_repartition", spec
 
     def search(self, config: SearchConfig | None = None, *, universe=None, started_at=None) -> SearchOutcome:
@@ -609,7 +625,8 @@ class RecoverySearch:
             old_state = {rank: self._local_params(stage) * 18
                          for replica in self.source.replicas for stage in replica.stages
                          for rank in stage.tp_ranks}
-        stream = self._templates()
+        outcome.directed_smoke = config.force_uniform_pp is not None
+        stream = self._templates(config)
         if universe is not None:
             stream = itertools.chain(stream, (("universe", spec) for spec in universe))
         # Complete the frontier before allowing a certificate. Canonical
@@ -617,7 +634,15 @@ class RecoverySearch:
         pool = {}
         for kind, spec in stream:
             outcome.counts_by_class.setdefault(kind, 0)
-            pool.setdefault(canonical_spec(spec), kind)
+            # Placeholder MBs are ignored by allocate_microbatches. Retain all
+            # physical placements and prefer the original strategy on duplicates.
+            key = canonical_spec(spec)
+            if config.global_uniform:
+                key = tuple((rid, 1, stages) for rid, _mb, stages in key)
+            if key in pool and pool[key] == "global_uniform_repair" and kind != "universe":
+                pool[key] = kind
+            else:
+                pool.setdefault(key, kind)
         frontier = sorted(
             ((self._objective_upper(spec, oracle=kind == "universe"), kind, spec)
              for spec, kind in pool.items()), key=lambda item: -item[0],

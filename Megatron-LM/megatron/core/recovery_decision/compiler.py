@@ -82,6 +82,7 @@ def decide(
             micro_batch_size=mbs,
             hbm_bytes_per_gpu=hbm_bytes_per_gpu,
             stage_memory_bytes=stage_memory_bytes,
+            allow_node0_idle=config.allow_node0_idle,
         )
         label = mode_label_of(qmodel=qmodel, delta_t_s=qmodel.delta_t_s)
         search = RecoverySearch(

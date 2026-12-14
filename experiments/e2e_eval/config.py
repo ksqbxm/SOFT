@@ -12,7 +12,7 @@ from pathlib import Path
 SCHEMA_VERSION = 3
 ATOMIC = "atomic256"
 ATOMIC_VERSION = 4
-P3_MODES = {"p3-pp4": 4, "p3-pp8": 8, "t0-14b": 4}
+P3_MODES = {"p3-pp4": 4, "p3-pp8": 8, "t0-14b": 8}
 PAPER_CKPT_INTERVAL = 20
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146"
@@ -195,7 +195,7 @@ def model_preset(name: str, world: int, mode="formal") -> dict:
     if mode in P3_MODES:
         if name != ("14b" if mode == "t0-14b" else "32b") or world != 256:
             raise ValueError("wrong no-fault model or device count")
-        return dict(model, tp=8, pp=P3_MODES[mode])
+        return dict(model, tp=4 if mode == "t0-14b" else 8, pp=P3_MODES[mode])
     if world == 256:
         tp, pp = (4, 4) if mode == ATOMIC and name == "8b" else TOPOLOGY_256[name]
         return dict(model, tp=tp, pp=pp)
@@ -213,10 +213,30 @@ def spec_ranges(spec):
     return initial_layer_ranges(spec["model"])
 
 
+def rank_mapping(raw: dict, world: int) -> list:
+    """Index physical ranks, retaining the TP slot order of the v2 layout."""
+    slots = [None] * world
+    for replica in raw["replicas"]:
+        for index, stage in enumerate(replica["stages"]):
+            if len(stage["ranks"]) != stage["tp_size"]:
+                raise ValueError("invalid TP width")
+            for tp_rank, rank in enumerate(stage["ranks"]):
+                if type(rank) is not int or not 0 <= rank < world or slots[rank] is not None:
+                    raise ValueError("duplicate or invalid rank in execution contract")
+                slots[rank] = [replica["replica_id"], index, tp_rank]
+    return slots
+
+
+def _fingerprints(contract):
+    base = {k: v for k, v in contract.items() if k not in ("rank_mapping", "initial_layout")}
+    return dict(workload_id=digest(base), execution_contract_digest=digest(contract))
+
+
 def chain_spec(run: Path, table: dict, library: Path) -> dict:
     """Derive an elastic schedule. Iterations here are lower bounds before CV extensions."""
     smoke = table["sequence_id"] == "smoke"
-    dims = dict(MODELS["14b"], **(dict(layers=8, tp=4, pp=2) if smoke else dict(tp=8, pp=4)))
+    dims = dict(MODELS["14b"], **(dict(layers=8, tp=4, pp=2) if smoke else dict(tp=4, pp=8)))
+    gbs = 256 if smoke else 1024
     scale = {f"T4-{n}": n for n in (64, 128, 256)}
     world = 16 if smoke else scale.get(table["sequence_id"], 256)
     timed = table["sequence_id"] == "A-11-short"
@@ -225,16 +245,16 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
             or (table["sequence_id"] in scale and [e["failed_ranks"] for e in table["events"]] != [[34]])
             or ((timed or table["sequence_id"] in scale) and table["mtti_s"] != 600)):
         raise ValueError("invalid T4/T5 schedule")
-    if (table["initial_layout"] != layout(dims, world, gbs=128) or table["budget_gib"] != 30.6
-            or table["gbs"] != 128 or table["mtti_s"] not in (600, 1200)
+    if (table["initial_layout"] != layout(dims, world, gbs=gbs) or table["budget_gib"] != 30.6
+            or table["gbs"] != gbs or table.get("padded_vocab_size") != 152576 or table["mtti_s"] not in (600, 1200)
             or bool(table["calibration_digest"]) == smoke):
         raise ValueError("invalid chain topology or calibration")
     events = table["events"]
-    faults = [dict(event_id=i, iteration=20+8*i, kill_ranks=e["failed_ranks"], offset=e["offset"])
+    faults = [dict(event_id=i, iteration=20+6*i, kill_ranks=e["failed_ranks"], offset=e["offset"])
               for i, e in enumerate(events)]
     spec = dict(schema_version=SCHEMA_VERSION, run_id=run.name, method="soft", model_name="14b",
-                model=dims, world_size=world, gbs=128, repeat_id=0, mode="chain", case_id=table["sequence_id"],
-                seed=1234, faults=faults, checkpoint_interval=0, train_iters=1500 if timed else 20+13*len(events),
+                model=dims, world_size=world, gbs=gbs, repeat_id=0, mode="chain", case_id=table["sequence_id"],
+                seed=1234, faults=faults, checkpoint_interval=0, train_iters=1500 if timed else 20+9*len(events),
                 recompute=True, image=IMAGE, env=dict(ENV, SOFT_CHAIN_TABLE=str(run / "table.json")),
                 output_dir=str(run), recovery_mtti_seconds=table["mtti_s"], recovery_calibration_root=str(library),
                 recovery_calibration_mode="build" if smoke else "require", overlap_grad_reduce=False,
@@ -242,10 +262,10 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
                 initial_layer_ranges=initial_layer_ranges(dims))
     if smoke:
         spec["env"]["SOFT_EXCHANGE_TIMEOUT_S"] = "10"
-    else:
-        spec["env"]["SOFT_CHAIN_NODE0_RECEIPT"] = str(
-            Path(INDEX_CACHE).parent / "soft_chain_20261214_p1/node0-check/verified.json")
+    spec["env"]["SOFT_CHAIN_NODE0_RECEIPT"] = str(
+        Path(INDEX_CACHE).parent / "soft_chain_20261214_p1/node0-check/verified.json")
     spec["contract"] = contract(spec)
+    spec.update(_fingerprints(spec["contract"]))
     spec["config_id"] = digest(spec)
     return spec
 
@@ -331,7 +351,7 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
     tp, pp = m["tp"], m["pp"]
     if any(x % tp for x in (m["heads"], m["groups"], m["hidden"], m["ffn"])):
         raise ValueError("model dimensions must divide TP")
-    if m["layers"] % pp or world % (tp * pp) or spec["gbs"] != (128 if feasibility else 16 * world // (tp * pp)):
+    if m["layers"] % pp or world % (tp * pp) or spec["gbs"] != (1024 if spec["mode"] == "t0-14b" else 128 if feasibility else 16 * world // (tp * pp)):
         raise ValueError("invalid initial layout / batch")
     _, end, interval = run_window(spec["mode"], spec["case_id"])
     if spec["train_iters"] != end or spec["checkpoint_interval"] != interval:
@@ -341,6 +361,8 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
     if atomic and (spec.get("workload_id") != digest(spec.get("contract")) or spec["fault_seed"] != 1234):
         raise ValueError("atomic workload fingerprint or shared fault seed differs")
     expected = contract(spec)
+    if spec["mode"] == "t0-14b" and any(spec.get(k) != v for k, v in _fingerprints(expected).items()):
+        raise ValueError("invalid t0 execution contract")
     if atomic and spec["contract"].get("mtbf_s") == list(INTERVALS):
         # Small-scale manifests from 3033b3a signed the six reference intervals.
         expected["mtbf_s"] = list(INTERVALS)
@@ -352,7 +374,7 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
 
 
 def contract(spec: dict) -> dict:
-    """Comparable workload fields; parallel layout is deliberately excluded."""
+    """Comparable workload fields plus a separately signed execution layout for the new chain."""
     workload = dict(model={k: v for k, v in spec["model"].items() if k not in ("tp", "pp")},
                 model_name=spec["model_name"], world_size=spec["world_size"],
                 gbs=spec["gbs"], mbs=1, seq_length=2048, dtype="bf16", seed=spec["seed"],
@@ -372,6 +394,12 @@ def contract(spec: dict) -> dict:
                         continuous_trace=fault_trace(spec["model"], spec["world_size"], "continuous4", ATOMIC, spec["fault_seed"]),
                         projection_checkpoint_interval=PAPER_CKPT_INTERVAL, mtbf_s=list(actual_intervals(spec["world_size"])),
                         steady_window=[atomic_window(spec["case_id"], i) for i in range(len(spec["faults"]) + 1)])
+    if spec["mode"] in ("t0-14b", "chain"):
+        raw = layout(spec["model"], spec["world_size"], ranges=spec["initial_layer_ranges"], gbs=spec["gbs"])
+        workload.update(padded_vocab_size=152576, rank_mapping=rank_mapping(raw, spec["world_size"]),
+                        initial_layout=raw, sample_cycle=192000, measurement_semantics="soft-chain-v2")
+        if spec["mode"] == "chain":
+            workload["steady_window"] = dict(skip=3, minimum=3, maximum=6, cv_limit=.03)
     return workload
 
 
@@ -431,7 +459,7 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                     faults = fault_trace(m, world, case, mode, fault_seed)
                     spec = dict(schema_version=version, run_id=run_id, method=method, model_name=name,
                                 model=m, world_size=world,
-                                gbs=128 if mode in P3_MODES else 16 * world // (m["tp"] * m["pp"]),
+                                gbs=1024 if mode == "t0-14b" else 128 if mode in P3_MODES else 16 * world // (m["tp"] * m["pp"]),
                                 repeat_id=repeat, mode=mode, case_id=case, seed=seed, faults=faults,
                                 fault_seed=fault_seed, checkpoint_interval=interval, train_iters=end,
                                 recompute=name in ("14b", "32b"),
@@ -452,6 +480,8 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                         spec["s15_overlap"] = s15_overlap
                     spec["initial_layer_ranges"] = spec_ranges(spec)
                     spec["contract"] = contract(spec)
+                    if mode == "t0-14b":
+                        spec.update(_fingerprints(spec["contract"]))
                     if mode == ATOMIC:
                         spec["workload_id"] = digest(spec["contract"])
                     validate_spec(spec)
@@ -495,7 +525,7 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
         args += [f"--{key}", str(value)]
     if spec["recompute"]:
         args += ["--recompute-granularity", "full", "--recompute-method", "uniform", "--recompute-num-layers", "1"]
-    if spec["mode"] == "chain" and spec["world_size"] == 16:
+    if spec["mode"] in ("chain", "t0-14b"):
         args += ["--make-vocab-size-divisible-by", "256"]
     if spec["mode"] == ATOMIC:
         args += ["--lr-decay-iters", "18"]
@@ -543,6 +573,11 @@ def validate_train_argv(spec: dict, args: list[str]) -> None:
         if len(cache) != 1 or args[cache[0]:cache[0]+2] != ["--data-cache-path", INDEX_CACHE]:
             raise ValueError("evaluation requires the shared GPTDataset index cache")
     options = [token.partition("=")[0] for token in args]
+    if spec["mode"] in ("chain", "t0-14b"):
+        flag = "--make-vocab-size-divisible-by"
+        if (options.count(flag) != 1 or args[options.index(flag):options.index(flag)+2] != [flag, "256"]
+                or "--padded-vocab-size" in options or spec["contract"]["padded_vocab_size"] != 152576):
+            raise ValueError("TP4 requires fixed padded vocabulary 152576")
     overlap_option = "--nonuniform-overlap-grad-reduce"
     formal = spec["mode"] != "smoke"
     if spec["mode"] in P3_MODES:

@@ -39,6 +39,7 @@ def tag_training_samples(dataset_class, shared=None):
     def get_sample(dataset, idx):
         train = dataset.index_split.name == "train"
         if train and shared is not None:
+            idx = shared.physical_id(idx)
             sample = shared.get(dataset, idx)
         else:
             sample = original(dataset, idx)
@@ -111,6 +112,12 @@ def observe(function, recorder: Recorder, event: str):
     return wrapped
 
 
+def gradient_bytes(model):
+    """Actual trainable gradients on this rank, counting shared parameters once."""
+    params = {p for chunk in model for p in chunk.parameters() if p.requires_grad}
+    return sum(p.main_grad.numel() * p.main_grad.element_size() for p in params)
+
+
 def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder):
     """Install hooks in the actual training function globals, after HCU patching."""
     train = namespace["train"]
@@ -122,6 +129,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
     pending = {"fault": False, "step": None, "previous_commit": None, "saved_s": 0.0}
     faults = {e["iteration"]: e for e in spec["faults"] if e["event_id"] >= attempt["next_event"]}
     first = True
+    cyclic = spec.get("mode") in ("chain", "t0-14b") and spec.get("gbs") in (256, 1024)
+    measure_dp = cyclic and (spec["mode"] == "t0-14b" or spec["case_id"].startswith("T4-"))
     diagnostics = None
     donor = None
     chain = None
@@ -170,17 +179,27 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         nonlocal first
         bound = signature.bind(*args, **kwargs)
         iteration = int(bound.arguments["iteration"])
-        if first:
-            first = False
+        if first or cyclic:
             from megatron.training import get_args
             effective = get_args()
+        if cyclic:
+            position = effective.nonuniform_parallel_rank
+            location = [position.replica_id, position.stage_id, position.tp_rank]
+            if effective.padded_vocab_size != spec["contract"]["padded_vocab_size"] or effective.padded_vocab_size != 152576:
+                raise ValueError("padded vocabulary must be 152576")
+            if iteration < 20 and location != spec["contract"]["rank_mapping"][physical]:
+                raise ValueError(f"wrong initial placement on rank {physical}: {location}")
+        if first:
+            first = False
+            if measure_dp:
+                pending["grad_bytes"] = gradient_bytes(bound.arguments["model"])
             if "overlap_grad_reduce" in spec and effective.overlap_grad_reduce is not False:
                 raise ValueError("formal evaluation requires effective overlap_grad_reduce=False")
             if spec.get("mode") in P3_MODES:
-                if (effective.timing_log_level != 0 or effective.global_batch_size != 128
+                if (effective.timing_log_level != 0 or effective.global_batch_size != spec["gbs"]
                         or effective.micro_batch_size != 1 or effective.train_iters != 20
                         or getattr(effective, "nonuniform_parallel_profile_timers", False)):
-                    raise ValueError("P3 requires 20 steps, GBS128, MBS1, timers and profiling off")
+                    raise ValueError("P3/t0 requires 20 steps, contracted GBS, MBS1, timers and profiling off")
             if "comparison_overlap" in spec:
                 if (effective.overlap_grad_reduce != (spec["comparison_overlap"] == "on")
                         or effective.timing_log_level != 0
@@ -206,6 +225,10 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                     fields += ("overlap_grad_reduce", "timing_log_level", "nonuniform_parallel_profile_timers")
                 evidence = dict(input_sha256=fingerprint_inputs(), runtime=recorder.runtime_identity,
                                 effective_model={k: str(getattr(effective, k, None)) for k in fields})
+                if cyclic:
+                    evidence.update(padded_vocab_size=effective.padded_vocab_size,
+                                    rank_mapping=spec["contract"]["rank_mapping"],
+                                    execution_contract_digest=spec["execution_contract_digest"])
                 if "overlap_grad_reduce" in spec:
                     evidence["overlap_grad_reduce"] = effective.overlap_grad_reduce
                 receipt = Path(spec["output_dir"]) / "shared_samples.json"
@@ -264,11 +287,24 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         start = time.perf_counter()
         samples = []
         bound.arguments["forward_step_func"] = observe_forward(bound.arguments["forward_step_func"], samples)
-        if chain:
+        dp_step = measure_dp and iteration < 20
+        if chain or dp_step:
             state = bound.arguments.get("recovery_step_state")
-            pending["chain_state"] = state
+            if chain:
+                pending["chain_state"] = state
             watch = state is not None and state.timings_ns["donor"]
-            restore_sync = chain.observe_sync(bound.arguments["config"]) if watch else None
+            restore_sync = None
+            if watch or dp_step:
+                import torch
+                from chain_observer import observe_sync
+
+                grad = []
+                restore_sync = observe_sync(bound.arguments["config"], grad)
+                if watch:
+                    chain.grad = grad
+                if dp_step:
+                    origin = torch.cuda.Event(enable_timing=True)
+                    origin.record()
             try:
                 result = original(*bound.args, **bound.kwargs)
             finally:
@@ -290,6 +326,16 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                                recovery=recovery, skipped=bool(result[1]))
         recorder.emit("step_end", **pending["step"])
         pending["step"]["samples"] = samples
+        if cyclic:
+            pending["step"].update(padded_vocab_size=effective.padded_vocab_size, rank_location=location)
+        if dp_step:
+            # The optimizer already reads back its update flag on the current stream.
+            # Do not add a device sync or a collective to t0 or T4.
+            if len(grad) != 4 or not grad[3].query():
+                raise RuntimeError(f"missing completed DP sync at step {iteration + 1}")
+            pending["step"]["dp_sync"] = dict(ready_s=origin.elapsed_time(grad[1]) / 1000,
+                                              done_s=origin.elapsed_time(grad[3]) / 1000,
+                                              grad_bytes=pending["grad_bytes"])
         if chain:
             loss = result[0].get("lm loss")
             pending["step"].update(loss=float(loss.detach().item()) if loss is not None else None,
@@ -331,6 +377,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                              if spec.get("mode") in P3_MODES or chain else {}))
             if chain:
                 chain.commit(state, pending.pop("chain_state"), pending["previous_commit"], now)
+            elif measure_dp:
+                torch.cuda.reset_peak_memory_stats()
             pending.update(previous_commit=now, saved_s=0.0, step=None)
             if spec.get("mode") == ATOMIC and rank == 0 and iteration == spec["train_iters"]:
                 publish_marker(Path(attempt["directory"]) / "terminal_commit.json", {"iteration": iteration})

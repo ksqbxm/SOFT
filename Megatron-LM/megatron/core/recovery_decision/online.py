@@ -20,7 +20,7 @@ from .stack import (
 
 
 def bounded_search(source, failed, args, schema, stack, library, budget_ms, hbm, calibration,
-                   *, recovery_limit_bytes=None):
+                   *, recovery_limit_bytes=None, force_uniform_pp=None):
     """Run exactly the live planner with a finite deadline, without device imports."""
     return decide(
         source=source, failed_ranks=failed, param_schema=schema, model_dims=stack.model_dims,
@@ -28,7 +28,11 @@ def bounded_search(source, failed, args, schema, stack, library, budget_ms, hbm,
         rmodel=stack.rmodel, hazard=stack.hazard, bw_lb=stack.bw_lb, legal_tps=stack.legal_tps,
         hbm_bytes_per_gpu=hbm, stage_memory_bytes=_memory_estimator(args, source, library),
         config=SearchConfig(budget_ms=budget_ms, max_evaluations=DEFAULT_MAX_EVALUATIONS,
-                            calibration=calibration, recovery_limit_bytes=recovery_limit_bytes),
+                            calibration=calibration, recovery_limit_bytes=recovery_limit_bytes,
+                            global_uniform=getattr(args, "global_uniform", False),
+                            initial_pp=getattr(args, "initial_pp", 8),
+                            allow_node0_idle=getattr(args, "allow_node0_idle", False),
+                            force_uniform_pp=force_uniform_pp),
         ranks_per_node=stack.qmodel.node_size, materialize_plan=False,
     )
 
@@ -52,7 +56,7 @@ def observe(source, event, args, schema, library, hbm, *, recovery_limit_bytes=N
         budget = DEFAULT_BUDGET_MS if len(victims) == 1 else MULTI_FAULT_BUDGET_MS
         result = bounded_search(layout, victims, args, schema, stack, library, budget, hbm,
                                 "calibration=hit" if library else "calibration=miss",
-                                recovery_limit_bytes=recovery_limit_bytes)
+                                recovery_limit_bytes=recovery_limit_bytes, force_uniform_pp=event.get("force_uniform_pp"))
         out = result.outcome
         report.update(status="selected" if result.ok else "failed", budget_ms=budget,
                       evaluated=out.evaluated, truncated=out.truncated,
@@ -77,6 +81,11 @@ def main() -> None:
     table = job["table"]
     actual = param_schema_digest(schema)
     args = SimpleNamespace(**job["args"])
+    args.global_uniform = table.get("global_uniform", False)
+    args.initial_pp = table.get("pp", 8)
+    args.allow_node0_idle = table.get("allow_node0_idle", False)
+    if "dp_sync" in table:
+        args.dp_sync = table["dp_sync"]
     for line in sys.stdin:
         index = int(line)
         if not index:
