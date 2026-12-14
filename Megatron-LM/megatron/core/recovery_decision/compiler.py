@@ -12,15 +12,15 @@ import math
 import time
 from dataclasses import dataclass
 
-from megatron.core.nonuniform_parallel_layout import (
+from ..nonuniform_parallel_layout import (
     rebuild_target_replica_ids,
 )
-from megatron.core.nonuniform_parallel_migration import build_migration_plan
-from megatron.core.recovery_decision.constraints import ModelDims, RecoveryConstraintChecker
-from megatron.core.recovery_decision.objective import HazardModel
-from megatron.core.recovery_decision.qmodel import QModel
-from megatron.core.recovery_decision.rmodel import BwTrack, RModel
-from megatron.core.recovery_decision.search import RecoverySearch, SearchConfig, SearchOutcome
+from ..nonuniform_parallel_migration import build_migration_plan
+from .constraints import ModelDims, RecoveryConstraintChecker
+from .objective import HazardModel
+from .qmodel import QModel
+from .rmodel import BwTrack, RModel
+from .search import RecoverySearch, SearchConfig, SearchOutcome
 
 
 @dataclass(frozen=True)

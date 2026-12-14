@@ -110,7 +110,7 @@ def fit_grid(root):
         if names != list(REDUCED_14B if is_14b else REDUCED):
             raise ValueError("expected the complete reduced E1 grid")
     if is_14b:
-        from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import \
+        from experiments.e2e_eval.planner_cpu.recovery_decision.stack import \
             _model_fingerprint
 
         expected_model = _model_fingerprint(model_dims("14b"))

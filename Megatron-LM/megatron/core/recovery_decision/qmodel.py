@@ -18,10 +18,9 @@ the E1 fit emits them.
 
 from dataclasses import dataclass
 
-from megatron.core.nonuniform_parallel_layout import NonuniformParallelLayout, ReplicaStage
-from megatron.core.recovery_decision.model_shape import ModelShape, stage_param_count
-from megatron.core.recovery_decision.simulator import ReplicaSimSpec, simulate_replica
-
+from ..nonuniform_parallel_layout import NonuniformParallelLayout, ReplicaStage
+from .model_shape import ModelShape, stage_param_count
+from .simulator import ReplicaSimSpec, simulate_replica
 
 # Existing cold-start link prior, kept separate from calibrated P2P traffic.
 DEFAULT_GRADIENT_BYTES_PER_S = 25.6e9
@@ -134,10 +133,10 @@ def gradient_finish(
 ) -> list[list[float]]:
     """Approximate the cross-layout critical path of FP32 gradient reductions.
 
-    Partition the decoder by the union of all stage boundaries. Overlapping
-    owners rendezvous once per interval, in backward order. The narrowest TP
-    owner has the largest local shard. Stages with disjoint owners can overlap.
-    Homogeneous DP synchronization remains in the existing baseline fit.
+    Partition the decoder by the union of all stage boundaries. Only
+    intervals with different TP widths require resharding. Equal widths
+    use the ordinary DP term even when pipeline cuts differ. The narrowest
+    TP owner has the largest local shard. Disjoint owners can overlap.
     """
     clocks = [list(row) for row in ready]
     replicas = layout.replicas
@@ -149,7 +148,7 @@ def gradient_finish(
     while end:
         owners = [rep.stages[pos] for rep, pos in zip(replicas, positions)]
         start = max(stage.layer_start for stage in owners)
-        if len({(s.layer_start, s.layer_end, s.tp_size) for s in owners}) > 1:
+        if len({s.tp_size for s in owners}) > 1:
             count = stage_param_count(end - start, first=start == 0, last=end == layout.num_layers,
                                       model=model)
             payload = 4 * count / min(stage.tp_size for stage in owners)

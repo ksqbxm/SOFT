@@ -6,16 +6,18 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import median
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Megatron-LM"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_calibration_library import section_comm
 from e1_fit import records
 from e1_grid import e1_shape
-from megatron.core.recovery_decision.layout_gen import layout_from_spec
-from megatron.core.recovery_decision.qmodel import (
+
+from experiments.e2e_eval.planner_cpu.recovery_decision.layout_gen import \
+    layout_from_spec
+from experiments.e2e_eval.planner_cpu.recovery_decision.qmodel import (
     DEFAULT_GRADIENT_BYTES_PER_S, BoundaryTransport, gradient_finish)
-from megatron.core.recovery_decision.simulator import (ReplicaSimSpec,
-                                                       simulate_replica)
+from experiments.e2e_eval.planner_cpu.recovery_decision.simulator import (
+    ReplicaSimSpec, simulate_replica)
 
 
 def audit_run(run, comm):

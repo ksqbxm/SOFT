@@ -20,12 +20,9 @@ The cover table doubles as a checker unit-test fixture (design doc §6 E1).
 from dataclasses import dataclass
 from typing import Iterator
 
-from megatron.core.nonuniform_parallel_layout import (NonuniformParallelLayout,
-                                                      ReplicaPlan,
-                                                      ReplicaStage)
-from megatron.core.recovery_decision.legal_tp import legal_tp_sizes
-from megatron.core.recovery_decision.model_shape import (
-    ModelShape, replica_stage_memory_estimator, stage_memory_bytes)
+from ..nonuniform_parallel_layout import NonuniformParallelLayout, ReplicaPlan, ReplicaStage
+from .legal_tp import legal_tp_sizes
+from .model_shape import ModelShape, replica_stage_memory_estimator, stage_memory_bytes
 
 GRID_LAYER_CHOICES = (4, 8, 9, 12, 18, 36)
 DEFAULT_NUM_CALIBRATION_LAYOUTS = 3

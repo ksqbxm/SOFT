@@ -23,7 +23,10 @@ def test_paired_sync_delta(monkeypatch):
     row = compare(_run(False), _run(True), 0)
     assert row["observed_delta_s"] == pytest.approx(1)
     assert row["observed_sync_delta_s"] is None
-    assert row["predicted_sync_delta_s"] == pytest.approx(0.38428336)
+    # The last exposed owner is TP8 against TP4 on [0,20). The TP4
+    # intervals on [20,30) stay in ordinary DP despite the different cuts.
+    expected = 4 * (20 * 192946176 + 152064 * 4096) / 4 / 25.6e9
+    assert row["predicted_sync_delta_s"] == pytest.approx(expected)
     assert row["delta_error_s"] == pytest.approx(row["predicted_sync_delta_s"] - row["residual_proxy_s"])
 
 

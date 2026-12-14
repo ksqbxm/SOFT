@@ -11,10 +11,11 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "Megatron-LM")]
 
-from megatron.core.recovery_decision.calibration import CalibrationLibrary
-from megatron.core.recovery_decision.layout_gen import layout_from_spec
-
-from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import (
+from experiments.e2e_eval.planner_cpu.recovery_decision.calibration import \
+    CalibrationLibrary
+from experiments.e2e_eval.planner_cpu.recovery_decision.layout_gen import \
+    layout_from_spec
+from experiments.e2e_eval.planner_cpu.recovery_decision.stack import (
     _apply_calibration_overrides, _cold_start_stack, _model_fingerprint)
 
 

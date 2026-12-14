@@ -21,6 +21,8 @@ from config import (ATOMIC, ENV, IMAGE, MODELS, RECOVERY_PROBE_ENV,
                     external_dir, generate, layout, read_json, source_identity,
                     write_json)
 
+from scripts.chain_stages import CPU_ENV
+
 RUNS = Path("/public/home/qianyj1/harry/lxh/e2e_runs")
 
 
@@ -227,7 +229,7 @@ class Collection:
         out = self.root / part
         grid = "scripts/e1_grid.py"
         self.step(1, out / "generate.log", grid, "generate", out / "grid", "--hbm-gib", 36, "--reduced",
-                  *(("--model", "14b") if large else ()))
+                  *(("--model", "14b") if large else ()), env=CPU_ENV)
         names = ([f"fitting-2n-14b-{suffix}" for suffix in "ABCD"] + ["holdout-2n-14b-E"] if large else
                  ["fitting-1n-A", "fitting-2n-B", "fitting-2n-C", "holdout-2n-D"])
         paths = [out / "grid" / name / "layout.json" for name in names]
@@ -237,16 +239,16 @@ class Collection:
             for repeat in range(1, 2 if path.parent.name.startswith("holdout") else 3):
                 run = out / "raw" / path.parent.name / f"r{repeat}"
                 self.calibration_repeat(path, run)
-        self.step(1, out / "fit.log", "scripts/e1_fit.py", "--root", out)
+        self.step(1, out / "fit.log", "scripts/e1_fit.py", "--root", out, env=CPU_ENV)
         probes = out / "probes"
         bw, pg = probes / "p2p_bw.json", probes / "pg_cost.log"
         self.step(2, probes / "bw.log", "torchrun", "multi/check_nodes/probe_p2p_bw.py", "--output", bw,
                   *(("--hidden-size", 5120, "--mbytes", 20) if large else ()))
         self.step(2, pg, "torchrun", "multi/check_nodes/probe_pg_cost.py")
-        self.step(1, out / "timer.log", "scripts/check_timer_diff.py", "--root", out, "--p2p-bw-json", bw)
+        self.step(1, out / "timer.log", "scripts/check_timer_diff.py", "--root", out, "--p2p-bw-json", bw, env=CPU_ENV)
         self.step(1, out / "build.log", "scripts/build_calibration_library.py",
                   "--e1-fit-json", out / "e1_fit.json", "--timer-diff-json", out / "timer_diff.json",
-                  "--p2p-bw-json", bw, "--pg-cost-log", pg, "--root", out / "library")
+                  "--p2p-bw-json", bw, "--pg-cost-log", pg, "--root", out / "library", env=CPU_ENV)
 
     def comparison(self, part, pin):
         from scripts.pinresihp_report import summarize
@@ -481,6 +483,16 @@ def main():
 
 
 def dataset_preflight(suite, parts):
+    # Fail before any formal step. Each cold interpreter must see the same
+    # image, masks and lack of device mounts as the subsequent CPU worker.
+    e1 = ("e1_grid", "e1_fit", "check_timer_diff", "build_calibration_library")
+    imports = {"cal14": e1, "calibration": e1, "sync14": ("sync14-check", "sync14-fit"),
+               "t3-14b": ("t3-14b",), "p3-cpu": ("p3-cpu",), "node0-check": ("node0-check",)}
+    for part in parts:
+        for entry in imports.get(part, ()):
+            log = suite.root / "preflight" / f"import-{entry}.log"
+            print("Checking CPU imports", entry, log, flush=True)
+            suite.step(1, log, "scripts/cpu_import_smoke.py", entry, env=CPU_ENV, timeout=300)
     if {"c5", "b7", "s15", "calibration", "cal14", "sync14", "p3-pp4", "p3-pp8", "t0-14b", *COMPARISONS}.intersection(parts):
         log = suite.root / "preflight" / "helpers.log"
         print("Checking dataset helpers in the training image", log, flush=True)

@@ -132,7 +132,7 @@ def collect(suite, part: str) -> None:
         extra = ("--library", suite.library, "--node0-verified", suite.node0) if formal else ()
         suite.step(1, out / "planner.log", "-m", "experiments.e2e_eval.chain_planner",
                    "--model", "14b" if formal else "32b", "--faults", ROOT / "experiments/e2e_eval/faults",
-                   "--output", out / "report", *extra, env=CPU_ENV, timeout=3600)
+                   "--output", out / "report", *extra, env=CPU_ENV, timeout=10800 if formal else 3600)
         if not suite.dry:
             result = read_json(out / "report/summary.json")
             if len(result["paths"]) != (40 if formal else 2) or (formal and not result["gate_ok"]):

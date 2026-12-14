@@ -108,7 +108,11 @@ def test_calibrated_fixture_selects_largest_logged_j():
 
 
 def test_live_search_flips_at_analytic_mtti_and_log_replay_agrees(tmp_path):
-    rows = fixture_decision().outcome.candidates
+    # At the deployment MTTI the bound can prune the cheapest layouts.
+    # Collect the whole fixture before replaying at other MTTIs.
+    outcome = fixture_decision(mtti=1.).outcome
+    assert outcome.stop_reason == "exhausted" and outcome.evaluated == outcome.generated
+    rows = outcome.candidates
     # Starting at Δ -> 0, the first crossing with a faster layout is on
     # the upper envelope of log(Q) - R/Δ, not just an arbitrary pair.
     cheap = min(rows, key=lambda r: (r["R"], -r["Q"]))
@@ -141,7 +145,10 @@ def test_live_8b_fixture_at_reference_intervals(reference_d):
     assert actual["Q"] == pytest.approx(max(row["Q"] for row in rows))
     assert actual["kind"] == "cost_repartition"
     assert actual["predicted_peak_bytes"] <= 36 * 0.85 * 2**30
-    assert actual["Q_components"]["cross_layout_sync_s"] > 0
+    # The TP2 tail is hidden by the rest of backward on this layout.
+    assert [s["tp_size"] for s in actual["layout"]["replicas"][0]["stages"]] == [4, 4, 4, 2]
+    assert actual["Q_components"]["cross_layout_sync_s"] == 0
+    assert any(row["Q_components"]["cross_layout_sync_s"] > 0 for row in rows)
     assert sum(actual["Q_components"].values()) == pytest.approx(actual["predicted_step_s"])
     assert actual["layout"] == decision.new_layout.to_dict()
     assert actual["J"] == pytest.approx(decision.outcome.best.j)

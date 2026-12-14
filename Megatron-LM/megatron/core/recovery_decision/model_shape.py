@@ -10,7 +10,7 @@ embeddability.
 
 from dataclasses import dataclass
 
-from megatron.core.nonuniform_parallel_layout import rank_ownership_index
+from ..nonuniform_parallel_layout import rank_ownership_index
 
 # bf16 params (2) + fp32 main-grad (4) + fp32 master (4) + Adam m (4) + v (4)
 DEFAULT_BYTES_FACTOR = 18.0

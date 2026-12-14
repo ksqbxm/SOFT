@@ -194,3 +194,35 @@ def test_timer_barrier_propagates_last_backward_sync_only_after_local_slack():
     timed = gradient_finish(layout, ready, SHAPE, bandwidth, [(0.2,), (0.2,)])
     assert timed[0][0] == pytest.approx(3.2)
     assert timed[1][0] == pytest.approx(3.4)
+
+
+def test_equal_tp_different_pp_and_layer_cuts_pay_only_baseline_dp():
+    # 32B PP4 vs PP3 at A-11 event 1. The same TP shard owns each layer.
+    def stages(offset, cuts):
+        return [(lo, hi, 8, list(range(offset + i * 8, offset + (i + 1) * 8)))
+                for i, (lo, hi) in enumerate(zip(cuts, cuts[1:]))]
+
+    layout = layout_from_spec([
+        (0, 17, stages(0, [0, 16, 32, 48, 64])),
+        (1, 9, stages(40, [0, 16, 37, 64])),
+    ])
+    model = make_model(gbs=26, grad_bytes_per_s=25.6e9, rho_sync=.5, c_sync_s=.2)
+    ready = [(1., 1., 1., 1.), (.9, .9, .9)]
+    assert gradient_finish(layout, ready, SHAPE, model.grad_bytes_per_s) == [list(row) for row in ready]
+    parts = model.step_components(layout)
+    assert parts["cross_layout_sync_s"] == 0
+    assert parts["baseline_sync_s"] == pytest.approx(.1)
+    assert model.t_hat(layout) == pytest.approx(model.t_compute(layout) + .1)
+
+
+def test_mixed_tp_charges_only_intervals_with_different_shard_widths():
+    layout = layout_from_spec([
+        (0, 16, [(0, 3, 2, [0, 1]), (3, 6, 2, [2, 3])]),
+        (1, 16, [(0, 2, 2, [4, 5]), (2, 4, 1, [6]), (4, 6, 2, [7, 8])]),
+    ])
+    # Only [3,4) and [2,3) need TP1/TP2 exchange. Each costs 0.1 s,
+    # serialized on the shared TP1 owner. Neither endpoint is charged.
+    bandwidth = 4 * SHAPE.decoder_params_per_layer / .1
+    end = gradient_finish(layout, [(1., 1.), (1., 1., 1.)], SHAPE, bandwidth)
+    assert end[0] == pytest.approx([1.2, 1.1])
+    assert end[1] == pytest.approx([1., 1.2, 1.])

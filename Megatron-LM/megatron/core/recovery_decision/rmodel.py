@@ -18,9 +18,9 @@ from functools import lru_cache
 from math import fsum
 from typing import Iterable
 
-from megatron.core.nonuniform_parallel_migration import MigrationPlan
-from megatron.core.recovery_decision.capcheck import ReplicaTimeModel, allocate_microbatches
-from megatron.core.recovery_decision.objective import credited_r
+from ..nonuniform_parallel_migration import MigrationPlan
+from .capcheck import ReplicaTimeModel, allocate_microbatches
+from .objective import credited_r
 
 INTRA_PHASE = "intra"
 DONOR_PHASE = "donor"
@@ -148,9 +148,9 @@ STAGE_A_INIT_S = {32: 6.306235, 64: 8.426443}
 
 @lru_cache(maxsize=4)
 def _runtime_specs(layout, sequence_parallel):
-    from megatron.core.nonuniform_parallel import NonuniformParallelRuntime
+    from ..nonuniform_parallel_groups import _process_group_specs_by_namespace
 
-    return NonuniformParallelRuntime._process_group_specs_by_namespace(
+    return _process_group_specs_by_namespace(
         layout.build_topology(untied_embeddings=True), sequence_parallel
     )
 
@@ -195,7 +195,7 @@ class RModel:
         abort_per_group = self.abort_per_group_s
         if not sizes and not abort_per_group:
             return dict(abort_s=0., init_s=0., world_s=self.w_const_s)
-        from megatron.core.nonuniform_parallel import _ACTIVE_PROCESS_GROUP_NAMESPACE
+        from ..nonuniform_parallel_groups import _ACTIVE_PROCESS_GROUP_NAMESPACE
 
         ordered = sorted(sizes)
         active_count = len(target.active_ranks)

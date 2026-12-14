@@ -19,6 +19,9 @@ def test_sync14_matrix(tmp_path):
     cluster.dataset_preflight(suite, parts)
     cluster.run_matrix(suite, parts)
     commands = [item["argv"] for item in suite.plan]
+    assert [row[-1] for row in commands[:2]] == ["sync14-check", "sync14-fit"]
+    assert all("scripts/cpu_import_smoke.py" in row and "--gres=none" in row for row in commands[:2])
+    commands = commands[2:]
     assert len(commands) == 9 and not suite.failures
     assert commands[0][-1].endswith("dataset_helpers.py")
     assert all("--gres=none" in commands[i] for i in (1, -1))

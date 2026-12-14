@@ -23,14 +23,14 @@ Module map (design doc section in parentheses):
 - ``calibration``   five-section calibration library, versioned margins (§8)
 """
 
-from megatron.core.recovery_decision.bounds import CreditBounds
-from megatron.core.recovery_decision.calibration import CalibrationLibrary
-from megatron.core.recovery_decision.capcheck import (
+from .bounds import CreditBounds
+from .calibration import CalibrationLibrary
+from .capcheck import (
     ReplicaTimeModel,
     allocate_microbatches,
 )
-from megatron.core.recovery_decision.compiler import RecoveryDecision, decide
-from megatron.core.recovery_decision.constraints import (
+from .compiler import RecoveryDecision, decide
+from .constraints import (
     ALL_RANKS_PLACED,
     COVERAGE_GAP,
     FAILED_RANK_PLACED,
@@ -45,7 +45,7 @@ from megatron.core.recovery_decision.constraints import (
     RecoveryConstraintChecker,
     Violation,
 )
-from megatron.core.recovery_decision.layout_gen import (
+from .layout_gen import (
     GRID_LAYER_CHOICES,
     E1GridPlan,
     StageGridPoint,
@@ -55,20 +55,20 @@ from megatron.core.recovery_decision.layout_gen import (
     grid_points,
     layout_from_spec,
 )
-from megatron.core.recovery_decision.legal_tp import legal_tp_sizes
-from megatron.core.recovery_decision.model_shape import (
+from .legal_tp import legal_tp_sizes
+from .model_shape import (
     QWEN3_8B_SHAPE,
     ModelShape,
     stage_memory_bytes,
     stage_param_count,
 )
-from megatron.core.recovery_decision.objective import (
+from .objective import (
     ExponentialHazard,
     credited_r,
     log_j_exponential,
     objective_value,
 )
-from megatron.core.recovery_decision.qmodel import (
+from .qmodel import (
     PhysicalCore,
     QModel,
     StageTau,
@@ -76,7 +76,7 @@ from megatron.core.recovery_decision.qmodel import (
     stage_min_flops,
     stage_time_lb,
 )
-from megatron.core.recovery_decision.rmodel import (
+from .rmodel import (
     BwTrack,
     RModel,
     migration_bytes_by_phase,
@@ -86,19 +86,19 @@ from megatron.core.recovery_decision.rmodel import (
     t_tr_cut,
     t_tr_measured,
 )
-from megatron.core.recovery_decision.search import (
+from .search import (
     CandidateEval,
     RecoverySearch,
     SearchConfig,
     SearchOutcome,
 )
-from megatron.core.recovery_decision.simulator import (
-    ReplicaSimSpec,
+from .simulator import (
     ReplicaSimResult,
+    ReplicaSimSpec,
     SimOp,
     simulate_replica,
 )
-from megatron.core.recovery_decision.templates import (
+from .templates import (
     spec_of,
     surgical_candidates,
 )

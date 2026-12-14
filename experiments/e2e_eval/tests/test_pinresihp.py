@@ -37,7 +37,10 @@ def test_reduced_then_comparisons(monkeypatch, tmp_path, overlap):
     cluster.main()
     plan = read_json(root / "collection.json")
     assert not plan["failures"]
-    assert "experiments/e2e_eval/dataset_helpers.py" in plan["steps"][0]["argv"]
+    checks = [step["argv"] for step in plan["steps"][:4]]
+    assert [argv[-1] for argv in checks] == ["e1_grid", "e1_fit", "check_timer_diff", "build_calibration_library"]
+    assert all("scripts/cpu_import_smoke.py" in argv and "--gres=none" in argv for argv in checks)
+    assert "experiments/e2e_eval/dataset_helpers.py" in plan["steps"][4]["argv"]
     workers = [row for row in plan["steps"] if "argv" in row and row["argv"].count("worker") == 2]
     assert len(workers) == 7
     assert sum("holdout-2n-D" in row["log"] for row in workers) == 1

@@ -19,7 +19,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any
 
-from megatron.core.nonuniform_parallel_migration import param_schema_digest
+from ..nonuniform_parallel_migration import param_schema_digest
 
 SECTION_NAMES = ("compute", "comm", "pipeline", "recovery", "bounds")
 

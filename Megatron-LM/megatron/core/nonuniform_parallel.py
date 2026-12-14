@@ -17,6 +17,18 @@ import torch
 import torch.distributed as dist
 
 from megatron.core import nonuniform_parallel_profiling, parallel_state
+from megatron.core.nonuniform_parallel_groups import (
+    _ACTIVE_PROCESS_GROUP_NAMESPACE,
+    _BOUNDARY_PROCESS_GROUP_NAMESPACE,
+    _RESHARD_POST_PROCESS_GROUP_NAMESPACE,
+    _RESHARD_PRE_PROCESS_GROUP_NAMESPACE,
+    _RUNTIME_PROCESS_GROUP_NAMESPACE,
+    _boundary_group_specs,
+    _dedupe_rank_groups,
+    _env_flag,
+    _process_group_specs,
+    _process_group_specs_by_namespace,
+)
 from megatron.core.nonuniform_parallel_layout import LogicalPipelineGroup as LogicalPipelineGroup
 from megatron.core.nonuniform_parallel_layout import (
     NonuniformParallelLayout as NonuniformParallelLayout,
@@ -51,11 +63,6 @@ from megatron.core.utils import get_attr_wrapped_model, get_model_config
 
 _ACTIVE_NONUNIFORM_PARALLEL_RUNTIME: "NonuniformParallelRuntime | None" = None
 _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE: dict[tuple[str, tuple[int, ...]], Any] = {}
-_RUNTIME_PROCESS_GROUP_NAMESPACE = "nonuniform-parallel-runtime"
-_RESHARD_PRE_PROCESS_GROUP_NAMESPACE = "nonuniform-parallel-reshard-pre"
-_RESHARD_POST_PROCESS_GROUP_NAMESPACE = "nonuniform-parallel-reshard-post"
-_ACTIVE_PROCESS_GROUP_NAMESPACE = "nonuniform-parallel-active"
-_BOUNDARY_PROCESS_GROUP_NAMESPACE = "nonuniform-parallel-boundary"
 _NONUNIFORM_PARALLEL_RANK_MAPPING: "NonuniformParallelRankMapping | None" = None
 _NONUNIFORM_PARALLEL_RENDEZVOUS_STORE: Any | None = None
 
@@ -70,12 +77,6 @@ def owner_range(length: int, *, sync_degree: int, sync_rank: int) -> tuple[int, 
     """Family-sync owned slice ``[lo, hi)`` of a logical axis (C6 name split)."""
 
     return NonuniformParallelRuntime._rank_logical_range(length, sync_degree, sync_rank)
-
-
-def _env_flag(name: str) -> bool:
-    """Read one boolean environment flag with the canonical truthy set."""
-
-    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 @dataclass(frozen=True)
@@ -1100,20 +1101,6 @@ def reinitialize_nonuniform_distributed_world(
     return mapping
 
 
-def _dedupe_rank_groups(rank_groups: tuple[tuple[int, ...], ...]) -> tuple[tuple[int, ...], ...]:
-    """Return rank groups in first-seen order with duplicates removed."""
-
-    seen: set[tuple[int, ...]] = set()
-    deduped: list[tuple[int, ...]] = []
-    for ranks in rank_groups:
-        ranks = tuple(ranks)
-        if ranks in seen:
-            continue
-        seen.add(ranks)
-        deduped.append(ranks)
-    return tuple(deduped)
-
-
 def _align_torch_process_group_name_counter() -> None:
     """Equalize the per-rank ``new_group`` name counter across the world.
 
@@ -1490,62 +1477,9 @@ class NonuniformParallelRuntime:
             "activations; MoE is unsupported"
         )
 
-    @staticmethod
-    def _process_group_specs(topology: NonuniformParallelTopology) -> tuple[tuple[int, ...], ...]:
-        groups: list[tuple[int, ...]] = []
-        groups.extend(topology.tp_groups)
-        groups.extend(tuple((rank,) for rank in topology.layout.active_ranks))
-        groups.extend(
-            tuple(tuple(rank for stage in chain for rank in stage) for chain in topology.pp_chains)
-        )
-        groups.extend(
-            tuple(tuple(stage_group[0] for stage_group in chain) for chain in topology.pp_chains)
-        )
-        groups.extend(topology.stage_tp_zero_groups)
-        groups.extend(
-            tuple(
-                sync_group
-                for interval_groups in topology.sync_interval_rank_groups
-                for sync_group in interval_groups
-            )
-        )
-        # B1 dead-rebuild removal: stage_family groups have no ProcessGroups
-        # consumer (only len(stage_family_groups) metadata indexing), and the
-        # embedding/position_embedding specs are never installed as groups
-        # (configure_parallel_state_overrides injects None; only their
-        # GLOBAL_RANKS lists are consumed). Rebuilding them as communicators
-        # on every recovery wasted ~40-90 specs per event.
-        return _dedupe_rank_groups(tuple(groups))
-
-    @staticmethod
-    def _boundary_group_specs(
-        topology: NonuniformParallelTopology, sequence_parallel: bool | None = None,
-    ) -> tuple[tuple[int, ...], ...]:
-        """Omit full TP boundaries only on the validated non-SP path."""
-        groups = set()
-        for link in topology.stage_boundary_links:
-            groups.add(tuple(sorted((link.sender_rank, link.receiver_rank))))
-            if sequence_parallel is not False:
-                groups.add(tuple(sorted((*link.sender_tp_group, *link.receiver_tp_group))))
-        return tuple(sorted(groups))
-
-    @staticmethod
-    def _process_group_specs_by_namespace(
-        topology: NonuniformParallelTopology, sequence_parallel: bool | None = None,
-    ) -> dict[str, tuple[tuple[int, ...], ...]]:
-        """Return every cached process-group specification required by a topology."""
-
-        return {
-            _RUNTIME_PROCESS_GROUP_NAMESPACE: NonuniformParallelRuntime._process_group_specs(
-                topology
-            ),
-            _RESHARD_PRE_PROCESS_GROUP_NAMESPACE: topology.tp_groups,
-            _RESHARD_POST_PROCESS_GROUP_NAMESPACE: topology.tp_groups,
-            _BOUNDARY_PROCESS_GROUP_NAMESPACE: NonuniformParallelRuntime._boundary_group_specs(
-                topology, sequence_parallel
-            ),
-            _ACTIVE_PROCESS_GROUP_NAMESPACE: (tuple(topology.layout.active_ranks),),
-        }
+    _process_group_specs = staticmethod(_process_group_specs)
+    _boundary_group_specs = staticmethod(_boundary_group_specs)
+    _process_group_specs_by_namespace = staticmethod(_process_group_specs_by_namespace)
 
     @staticmethod
     def _build_pg_collection(

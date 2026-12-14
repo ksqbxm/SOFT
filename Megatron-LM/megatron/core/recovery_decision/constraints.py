@@ -27,7 +27,7 @@ layout object already satisfies them.
 from dataclasses import dataclass
 from typing import Callable
 
-from megatron.core.nonuniform_parallel_layout import (
+from ..nonuniform_parallel_layout import (
     NonuniformParallelLayout,
     ReplicaStage,
     cross_node_tp_group_count,

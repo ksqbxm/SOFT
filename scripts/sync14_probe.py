@@ -167,13 +167,19 @@ def summarize(run: Path, name: str) -> dict:
                 **{k: statistics.median(s[k] for s in samples[3:]) for k in ("step_s", "exposed_s")})
 
 
+def cpu_modules():
+    """Import the exact check/fit dependencies without loading the training stack."""
+    from experiments.e2e_eval import chain_planner
+    from experiments.e2e_eval.planner_cpu.recovery_decision.calibration import \
+        hw_digest
+
+    return chain_planner, hw_digest
+
+
 def base_data(library: Path) -> dict:
     """Check the E1 source before consuming a GPU allocation or publishing a fit."""
-    from megatron.core.recovery_decision.calibration import hw_digest
-
-    from experiments.e2e_eval.chain_planner import load_library
-
-    data = load_library(library)
+    cp, hw_digest = cpu_modules()
+    data = cp.load_library(library)
     if (data["provenance"]["cross_layout_sync"] != "prior"
             or data["hw_digest"] != hw_digest(seq_length=2048, micro_batch_size=1)):
         raise ValueError("sync14 requires an unmodified 14B E1 library for this hardware")
@@ -182,8 +188,7 @@ def base_data(library: Path) -> dict:
 
 def fit(out: Path, library: Path) -> None:
     """Invert the planner's monotone critical path for the measured extra exposed seconds."""
-    from experiments.e2e_eval import chain_planner as cp
-
+    cp, _ = cpu_modules()
     data = base_data(library)
     identity = digest(data)
     runs = {}

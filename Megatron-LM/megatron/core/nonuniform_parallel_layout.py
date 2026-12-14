@@ -8,12 +8,12 @@ from dataclasses import dataclass
 from fractions import Fraction
 from math import lcm
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from megatron.core.parallel_state import default_embedding_ranks, default_position_embedding_ranks
-from megatron.core.transformer.enums import LayerType
+if TYPE_CHECKING:
+    from .transformer.enums import LayerType
 
 
 @dataclass(frozen=True)
@@ -721,15 +721,14 @@ class NonuniformParallelLayout:
         pp_leaders = [group[0] for group in pp_groups]
         ranks = [pp_leaders[0]]
         if len(pp_leaders) > 1 and not untied_embeddings:
-            ranks.extend(default_embedding_ranks(pp_leaders)[1:])
+            ranks.append(pp_leaders[-1])
         return tuple(sorted(set(ranks)))
 
     def position_embedding_ranks(self, replica_id: int) -> tuple[int, ...]:
         """Return position-embedding-owner leaders for one replica."""
 
         pp_groups = self.stage_pipeline_ranks(replica_id)
-        pp_leaders = [group[0] for group in pp_groups]
-        return tuple(default_position_embedding_ranks(pp_leaders))
+        return (pp_groups[0][0],)
 
     def summary(self) -> str:
         """Return a compact human-readable layout summary."""
@@ -760,6 +759,8 @@ class NonuniformParallelLayout:
 
         self._validate_replica_id(replica_id)
         replica = self.get_replica(replica_id)
+        from .transformer.enums import LayerType
+
         layout: list[list[LayerType]] = []
         for stage_id, stage in enumerate(replica.stages):
             stage_layers: list[LayerType] = []

@@ -15,10 +15,9 @@ from types import SimpleNamespace
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "Megatron-LM")]
 
-from megatron.core.recovery_decision.calibration import (
+from experiments.e2e_eval.planner_cpu.recovery_decision.calibration import (
     CALIBRATION_LIBRARY_VERSION, hw_digest)
-
-from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import (
+from experiments.e2e_eval.planner_cpu.recovery_decision.stack import (
     _apply_calibration_overrides, _cold_start_stack, _model_fingerprint)
 
 

@@ -27,12 +27,13 @@ def docker_argv(spec_path: Path, attempt_path: Path, node_rank: int) -> list[str
 def docker_command(spec: dict, attempt: dict, spec_path: Path, attempt_path: Path, node_rank: int) -> list[str]:
     """Pure command rendering shared by dry-run and node execution."""
     args = ["docker", "run", "--name", attempt["container_name"], "--rm", "--init",
-            "--shm-size=64G", "--ipc=host", "--network=host", "--ulimit", "memlock=-1:-1",
-            "--device=/dev/kfd", "--device=/dev/mkfd", "--device=/dev/dri",
-            "--cap-add=SYS_PTRACE", "--security-opt", "seccomp=unconfined",
-            "--group-add", "video", "--group-add", "render", "--privileged",
-            "-v", "/opt/hyhal:/opt/hyhal:ro", "-v", "/public/home/qianyj1:/public/home/qianyj1",
-            "-w", str(ROOT)]
+            "--shm-size=64G", "--ipc=host", "--network=host", "--ulimit", "memlock=-1:-1"]
+    if spec["env"].get("ROCR_VISIBLE_DEVICES") != "":
+        args += ["--device=/dev/kfd", "--device=/dev/mkfd", "--device=/dev/dri",
+                 "--cap-add=SYS_PTRACE", "--security-opt", "seccomp=unconfined",
+                 "--group-add", "video", "--group-add", "render", "--privileged",
+                 "-v", "/opt/hyhal:/opt/hyhal:ro"]
+    args += ["-v", "/public/home/qianyj1:/public/home/qianyj1", "-w", str(ROOT)]
     for key, value in spec["env"].items():
         args += ["-e", f"{key}={value}"]
     cache = Path("/tmp") / attempt["container_name"]

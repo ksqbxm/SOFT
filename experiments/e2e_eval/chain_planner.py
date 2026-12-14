@@ -10,27 +10,21 @@ import csv
 import hashlib
 import math
 import os
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from .config import (ENV, IMAGE, MODELS, RECOVERY_PROBE_ENV, ROOT, digest,
-                     layout, read_json, write_json)
+from .config import (ENV, IMAGE, MODELS, RECOVERY_PROBE_ENV, digest, layout,
+                     read_json, write_json)
 from .faults.gen_sequences import read_sequence
 from .node0_evidence import checked_probe
-
-sys.path.insert(0, str(ROOT / "Megatron-LM"))
-
-from megatron.core.nonuniform_parallel_layout import (NonuniformParallelLayout,
-                                                      ParameterSemanticId)
-from megatron.core.nonuniform_parallel_migration import (ParameterSpec,
-                                                         param_schema_digest)
-from megatron.core.recovery_decision.compiler import decide
-from megatron.core.recovery_decision.search import SearchConfig
-
-from hcu_megatron.features_manager.nonuniform import \
-    nonuniform_recovery_engine as engine
+from .planner_cpu.nonuniform_parallel_layout import (NonuniformParallelLayout,
+                                                     ParameterSemanticId)
+from .planner_cpu.nonuniform_parallel_migration import (ParameterSpec,
+                                                        param_schema_digest)
+from .planner_cpu.recovery_decision import stack as engine
+from .planner_cpu.recovery_decision.compiler import decide
+from .planner_cpu.recovery_decision.search import SearchConfig
 
 GIB = 2**30
 BUDGET = 30.6

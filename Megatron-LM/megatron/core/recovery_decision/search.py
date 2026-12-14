@@ -9,26 +9,26 @@ import itertools
 import time
 from dataclasses import dataclass, field, replace
 
-from megatron.core.nonuniform_parallel_layout import (
+from ..nonuniform_parallel_layout import (
     NonuniformParallelLayout,
     rank_ownership_index,
     rebuild_target_replica_ids,
 )
-from megatron.core.nonuniform_parallel_migration import (
+from ..nonuniform_parallel_migration import (
     MigrationPlan,
     _alive_old_owners,
     _plan_segments,
 )
-from megatron.core.recovery_decision.capcheck import ReplicaTimeModel, allocate_microbatches
-from megatron.core.recovery_decision.layout_gen import layout_from_spec
-from megatron.core.recovery_decision.objective import ExponentialHazard
-from megatron.core.recovery_decision.rmodel import (
+from .capcheck import ReplicaTimeModel, allocate_microbatches
+from .layout_gen import layout_from_spec
+from .objective import ExponentialHazard
+from .rmodel import (
     BwTrack,
     replica_time_linear,
     t_rec_capcheck,
     t_tr_cut,
 )
-from megatron.core.recovery_decision.templates import (
+from .templates import (
     canonical_spec,
     cost_repartitions,
     drop_damaged,

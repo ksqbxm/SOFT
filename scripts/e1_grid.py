@@ -10,14 +10,14 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "Megatron-LM")]
 
-from megatron.core.recovery_decision.calibration import hw_digest
-from megatron.core.recovery_decision.layout_gen import (
-    GRID_LAYER_CHOICES, generate_e1_grid_layouts, layout_from_spec)
-from megatron.core.recovery_decision.model_shape import (
-    qwen3_8b_shape, replica_stage_memory_estimator)
-
 from experiments.e2e_eval.config import ENV, IMAGE, MODELS, train_argv
 from experiments.e2e_eval.dataset_helpers import check
+from experiments.e2e_eval.planner_cpu.recovery_decision.calibration import \
+    hw_digest
+from experiments.e2e_eval.planner_cpu.recovery_decision.layout_gen import (
+    GRID_LAYER_CHOICES, generate_e1_grid_layouts, layout_from_spec)
+from experiments.e2e_eval.planner_cpu.recovery_decision.model_shape import (
+    qwen3_8b_shape, replica_stage_memory_estimator)
 from experiments.e2e_eval.store_launch import agent_command
 
 # Nodes and segment order from the reduced plan. Keep the wider groups

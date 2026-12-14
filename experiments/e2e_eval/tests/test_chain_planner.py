@@ -3,7 +3,6 @@
 from pathlib import Path
 
 import pytest
-from megatron.core.nonuniform_parallel_layout import ParameterSemanticId
 
 from experiments.e2e_eval import chain_planner as cp
 from experiments.e2e_eval.config import IMAGE, read_json, write_json
@@ -20,8 +19,8 @@ def test_initial_pp_and_32b_qwen_schema():
     args = cp.model_args("32b", 600)
     schema = cp.parameter_schema(args)
     assert len(schema) == 64 * 8 + 3
-    assert schema[ParameterSemanticId("decoder", 2, "self_attention.linear_proj.weight")].logical_shape == (5120, 8192)
-    assert schema[ParameterSemanticId("decoder", 0, "mlp.linear_fc1.weight")].partition_stride == 2
+    assert schema[cp.ParameterSemanticId("decoder", 2, "self_attention.linear_proj.weight")].logical_shape == (5120, 8192)
+    assert schema[cp.ParameterSemanticId("decoder", 0, "mlp.linear_fc1.weight")].partition_stride == 2
 
 
 def test_p3_uses_real_planner_and_prior(monkeypatch):

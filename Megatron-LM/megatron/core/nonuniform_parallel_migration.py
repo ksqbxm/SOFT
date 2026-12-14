@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import Mapping
 
-from megatron.core.nonuniform_parallel_layout import (
+from .nonuniform_parallel_layout import (
     NonuniformParallelLayout,
     ParameterSemanticId,
     ReplicaPlan,
