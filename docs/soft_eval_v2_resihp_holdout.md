@@ -34,7 +34,7 @@ python3 -B scripts/batch4_cluster.py /public/home/qianyj1/harry/lxh/e2e_runs/sof
 
 在本地用 268371c 的采集格式生成 7 次合成 E1 记录并按原流程建库。更换目录、主机名和端口后，baseline32、prod32、prod64、两项 pin-resihp 和 pin-top1 六次 require 检查均命中同一库，库文件摘要不变。逐个改变上述三个环境变量时均拒绝。这是兼容性验证，实际库内容仍由集群启动校验。
 
-[启动器](../experiments/e2e_eval/store_launch.py)给每次尝试单独分配监听。每个正式用例核对 `attempts/0/rendezvous.json` 的实际主机和端口，以及 `node-*.cleanup.json` 的 exited。首节点另需 released 为 true 且 port 与发布值一致。校准和探针若用新控制器，分布式步骤在各自日志旁写入 `日志名.rdzv.json` 和 `日志名.节点名.cleanup.json`。任何一步无法确认退出时，控制器中止后续步骤。若中止，请先检查对应回执和节点日志，勿按共享账号、公共端口或作业号批量清理。
+[启动器](../experiments/e2e_eval/store_launch.py)给每次尝试单独分配监听。实际端口通过独立 TCP 连接交给各节点，端点 JSON 仅供审计和退出核验。每个正式用例核对 `attempts/0/rendezvous.json` 的实际主机和端口，以及 `node-*.cleanup.json` 的 exited。首节点另需 released 为 true 且 port 与审计记录一致。校准和探针若用新控制器，分布式步骤在各自日志旁写入 `日志名.rdzv.json` 和 `日志名.节点名.cleanup.json`。任何一步无法确认退出时，控制器中止后续步骤。若中止，请先检查对应回执和节点日志，勿按共享账号、公共端口或作业号批量清理。
 
 启动阶段的 TCPStore 改动与[恢复后 WORLD 评估](soft_eval_v2_world_assessment.md)分开。此次没有改变 WORLD 后端、训练组、恢复时钟和提交条件。
 

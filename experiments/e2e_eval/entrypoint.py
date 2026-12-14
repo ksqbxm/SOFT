@@ -16,6 +16,7 @@ from pathlib import Path
 
 from config import (ATOMIC, DATA, P3_MODES, ROOT, TOKENIZER, read_json,
                     validate_train_argv, write_json)
+from nfs import publish_marker
 
 
 def fingerprint_inputs() -> dict:
@@ -235,7 +236,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             recorder.emit("train_ready", iteration=iteration, consumed_samples=int(effective.consumed_train_samples),
                           **ready_metrics)
             if rank == 0:
-                write_json(Path(attempt["directory"]) / "ready.json", {"iteration": iteration,
+                publish_marker(Path(attempt["directory"]) / "ready.json", {"iteration": iteration,
                            "consumed_train_samples": int(effective.consumed_train_samples)})
         if spec["method"] == "ckpt_restart" and iteration in faults:
             event = faults[iteration]
@@ -243,7 +244,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             if active_targets:
                 recorder.emit("fault_start", iteration=iteration, event_id=event["event_id"])
                 if rank == 0:
-                    write_json(Path(attempt["directory"]) / "fault_request.json", event)
+                    publish_marker(Path(attempt["directory"]) / "fault_request.json", event)
                 # Deliberate checkpoint-baseline injection gate: ensure every worker
                 # has reached the boundary and the supervisor marker is durable.
                 # SOFT observation adds no collective.
@@ -332,7 +333,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                 chain.commit(state, pending.pop("chain_state"), pending["previous_commit"], now)
             pending.update(previous_commit=now, saved_s=0.0, step=None)
             if spec.get("mode") == ATOMIC and rank == 0 and iteration == spec["train_iters"]:
-                write_json(Path(attempt["directory"]) / "terminal_commit.json", {"iteration": iteration}, fsync=True)
+                publish_marker(Path(attempt["directory"]) / "terminal_commit.json", {"iteration": iteration})
             if pending["fault"]:
                 recorder.emit("recovery_commit", iteration=iteration, valid=not state["skipped"])
                 pending["fault"] = False

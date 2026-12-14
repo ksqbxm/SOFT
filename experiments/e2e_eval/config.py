@@ -240,7 +240,9 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
                 recovery_calibration_mode="build" if smoke else "require", overlap_grad_reduce=False,
                 diagnostic=False, index_cache_policy="build", table_digest=digest(table),
                 initial_layer_ranges=initial_layer_ranges(dims))
-    if not smoke:
+    if smoke:
+        spec["env"]["SOFT_EXCHANGE_TIMEOUT_S"] = "10"
+    else:
         spec["env"]["SOFT_CHAIN_NODE0_RECEIPT"] = str(
             Path(INDEX_CACHE).parent / "soft_chain_20261214_p1/node0-check/verified.json")
     spec["contract"] = contract(spec)

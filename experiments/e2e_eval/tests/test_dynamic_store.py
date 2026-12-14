@@ -2,6 +2,7 @@
 import functools
 import socket
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -34,7 +35,9 @@ def test_static_agent_shares_live_listener_and_releases_it(tmp_path, monkeypatch
     def agent(args):
         i = len(ports)
         port = int(args[args.index("--master-port")+1])
-        assert port == store_launch.wait_endpoint(paths[i], host, 1, timeout=0)
+        info = read_json(paths[i])
+        store_launch.check_exchange(info, 1, 10)
+        assert port == info["port"]
         # Another process can already connect before the static agent starts.
         client = dist.TCPStore(host, port, is_master=False)
         client.set("job/key", str(i))
@@ -57,14 +60,53 @@ def test_static_agent_shares_live_listener_and_releases_it(tmp_path, monkeypatch
         start(0)
 
 
-def test_endpoint_requires_matching_launch(tmp_path):
-    path = tmp_path / "endpoint.json"
-    with pytest.raises(TimeoutError):
-        store_launch.wait_endpoint(path, "host0", 4, timeout=0)
-    for host, nodes, port in [("host1", 4, 40234), ("host0", 2, 40234), ("host0", 4, 0)]:
-        write_json(path, dict(host=host, nodes=nodes, port=port))
-        with pytest.raises(ValueError):
-            store_launch.wait_endpoint(path, "host0", 4, timeout=0)
+def test_no_lookup_even_with_a_busy_bootstrap_port(tmp_path):
+    host = "127.0.0.1"
+    path = tmp_path / "never-published.json"
+    token, _ = store_launch._channel(path, host, 4)
+    with socket.create_server((host, 0)) as busy:
+        with socket.create_server((host, 0)) as free:
+            alternate = free.getsockname()[1]
+        ports = [busy.getsockname()[1], alternate]
+
+        def receive(rank):
+            return store_launch._receive(host, token, ports, rank, 5)
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            workers = [pool.submit(receive, i) for i in (1, 2, 3)]
+            info = store_launch._announce(host, token, ports, 4, 40234, 5)
+            assert [w.result() for w in workers] == [40234]*3
+        assert info["bootstrap_port"] == alternate
+        assert not path.exists()
+        store_launch.check_exchange(info, 4, 10)
+        with pytest.raises(RuntimeError, match="exhausted"):
+            store_launch._announce(host, token, ports[:1], 2, 40234, .1)
+
+
+def test_missing_or_wrong_launch_times_out(tmp_path):
+    host = "127.0.0.1"
+    token, ports = store_launch._channel(tmp_path / "first", host, 2)
+    other, _ = store_launch._channel(tmp_path / "second", host, 2)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(store_launch._receive, host, other, ports, 1, .4)
+        with pytest.raises(TimeoutError, match=r"missing=\[1\]"):
+            store_launch._announce(host, token, ports, 2, 40234, .4)
+        with pytest.raises(TimeoutError, match="node=1"):
+            worker.result()
+
+
+def test_smoke_requires_every_agent_in_ten_seconds(tmp_path):
+    from scripts.chain_run import verify_smoke_exchange
+
+    path = tmp_path / "attempts/0/rendezvous.json"
+    info = dict(transport="tcp", nodes=2, port=40123, all_ack_s=.8, received_s={"0": 0., "1": .6})
+    write_json(path, info)
+    verify_smoke_exchange(tmp_path)
+    for patch in [dict(transport="file"), dict(received_s={"0": 0.}), dict(all_ack_s=10.01),
+                  dict(received_s={"0": 0., "1": 10.01})]:
+        write_json(path, dict(info, **patch))
+        with pytest.raises(ValueError, match="within 10"):
+            verify_smoke_exchange(tmp_path)
 
 
 def test_exit_gate_requires_all_nodes_and_actual_port(tmp_path, monkeypatch):

@@ -15,6 +15,7 @@ import preflight
 from config import (ATOMIC, DATA, ROOT, TOKENIZER, digest, external_dir,
                     layout, read_json, source_identity, surviving_ranks,
                     train_argv, validate_spec, write_json)
+from nfs import publish_marker, refresh_directory, wait_file, wait_files
 from store_launch import agent_command
 
 
@@ -180,17 +181,7 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
 
 def wait_for_marker_mtime(path: Path, timeout: float) -> float | None:
     """Refresh the shared directory until the published marker is visible or time runs out."""
-    deadline = time.monotonic() + timeout
-    while True:
-        os.listdir(path.parent)
-        try:
-            return path.stat().st_mtime
-        except FileNotFoundError:
-            pass
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
-        time.sleep(min(0.1, remaining))
+    return path.stat().st_mtime if wait_file(path, timeout) else None
 
 
 def late_fault_request(directory, timeout=5.0):
@@ -225,14 +216,15 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
                         docker_argv=docker_command(spec, attempt, spec_path, attempt_path, 0),
                         output_dir=str(run), runtime="torch.distributed.run.main (static TCPStore)")
         endpoint = Path(attempt["endpoint"])
-        if endpoint.exists():
-            raise FileExistsError(endpoint)
         write_json(attempt_path, attempt)
         write_json(attempt_dir / "commands.json", dict(srun=command, environment=spec["env"],
                    docker=docker_command(spec, attempt, spec_path, attempt_path, 0),
                    torchrun=torch_command(spec, attempt, spec_path, attempt_path, 0, "python3")))
         fault = None
         terminal_marker = attempt_dir / "terminal_commit.json"
+        ready = attempt_dir / "ready.json"
+        request = attempt_dir / "fault_request.json"
+        pending_ckpt = spec["method"] == "ckpt_restart" and next_event < len(spec["faults"])
         terminal_seen = None
         visibility_wait = 0.0
         ready_seen = False
@@ -241,7 +233,12 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 while True:
-                    if (attempt_dir / "ready.json").exists() and not ready_seen:
+                    # Only the checkpoint supervisor and atomic lifecycle consume live markers.
+                    # Never generate NFS traffic for idle intervals of a long SOFT chain.
+                    need_ready = not ready_seen and (atomic or restart_start is not None)
+                    if (need_ready or pending_ckpt or (atomic and terminal_seen is None)) and time.monotonic() - start >= 2:
+                        refresh_directory(attempt_dir)
+                    if need_ready and ready.is_file():
                         ready_seen = True
                         if atomic and attempt_id == 0:
                             lifecycle["init_s"] = time.monotonic() - start
@@ -249,16 +246,15 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
                             now = time.monotonic()
                             history[-1]["recovery_wall_s"] = now - restart_start
                             history[-1]["launch_to_ready_s"] = now - start
-                            history[-1]["loaded_iteration"] = read_json(attempt_dir / "ready.json")["iteration"]
+                            history[-1]["loaded_iteration"] = read_json(ready)["iteration"]
                             if history[-1]["loaded_iteration"] != history[-1]["checkpoint_iteration"]:
                                 raise ValueError("loaded iteration differs from the selected checkpoint")
                             restart_start = None
                     if atomic and terminal_seen is None and terminal_marker.exists():
                         terminal_seen = time.monotonic()
-                    request = attempt_dir / "fault_request.json"
                     exit_code = process.poll()
                     exit_wall_s = time.time() if atomic and exit_code == 0 and terminal_seen is None else None
-                    if request.exists():
+                    if pending_ckpt and request.is_file():
                         fault = read_json(request)
                     elif exit_code not in (None, 0) and spec["method"] == "ckpt_restart":
                         failed_at = time.monotonic()
@@ -304,11 +300,11 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
         if atomic:
             from atomic_checkpoint import verify_snapshot
             receipt = verify_snapshot(spec, run)
-            write_json(attempt_dir / "snapshot.json", receipt)
+            publish_marker(attempt_dir / "snapshot.json", receipt)
             saved = receipt["iteration"]
         else:
             tracker = run / "checkpoints" / "latest_checkpointed_iteration.txt"
-            if not tracker.exists():
+            if not wait_file(tracker, timeout=5):
                 raise RuntimeError("fault occurred without a completed checkpoint tracker")
             saved = int(tracker.read_text().strip())
         if not 0 < saved <= fault["iteration"]:
@@ -333,16 +329,15 @@ class CleanupError(RuntimeError):
 def verify_cleanup(cids, endpoint, require_port):
     """Wait for all node-side receipts, including after a failed Slurm step."""
     paths = [p.with_suffix(".cleanup.json") for p in cids]
-    deadline = time.monotonic() + 15
-    while any(not p.is_file() for p in paths):
-        if time.monotonic() >= deadline:
-            raise CleanupError(f"missing node cleanup receipts: {[str(p) for p in paths if not p.is_file()]}")
-        time.sleep(0.1)
+    if not wait_files(paths, timeout=15):
+        raise CleanupError(f"missing node cleanup receipts: {[str(p) for p in paths if not p.is_file()]}")
     try:
         receipts = [read_json(p) for p in paths]
         if not all(r["exited"] for r in receipts):
             raise CleanupError(f"unconfirmed container exit: {paths}")
         if endpoint and (require_port or endpoint.exists() or receipts[0].get("port")):
+            if not wait_file(endpoint, timeout=5):
+                raise CleanupError(f"missing TCPStore audit receipt: {endpoint}")
             port = read_json(endpoint)["port"]
             if not receipts[0]["released"] or receipts[0]["port"] != port or not 0 < port <= 65535:
                 raise CleanupError(f"unconfirmed TCPStore release: {endpoint}")
@@ -393,13 +388,13 @@ def run_owned_container(command, cid, endpoint=None):
             receipt["exited"] = not owned
             if owned:
                 raise CleanupError(f"owned containers still present: {owned}")
-            if endpoint and endpoint.exists():
+            if endpoint and wait_file(endpoint, timeout=3):
                 port = read_json(endpoint)["port"]
                 receipt.update(port=port, released=not port_listening(port))
                 if not receipt["released"]:
                     raise CleanupError(f"TCPStore port {port} still listening")
         finally:
-            write_json(cid.with_suffix(".cleanup.json"), receipt)
+            publish_marker(cid.with_suffix(".cleanup.json"), receipt)
     sys.exit(code)
 
 
@@ -424,7 +419,8 @@ def main() -> None:
     if torch.cuda.device_count() != 8:
         raise RuntimeError("expected exactly 8 visible DCUs per node")
     spec = read_json(args.spec)
-    if args.node_rank == 0 and "index_cache_policy" in spec and not spec.get("diagnostic"):
+    if (args.node_rank == 0 and "index_cache_policy" in spec and not spec.get("diagnostic")
+            and "SOFT_EXCHANGE_TIMEOUT_S" not in spec["env"]):
         # Formal runs may bypass batch4_cluster.py. Check the shared worktree
         # once before the rank-zero torchrun agent opens the rendezvous.
         from dataset_helpers import ensure_helpers

@@ -13,6 +13,7 @@ from experiments.e2e_eval.config import (chain_spec, digest, read_json,
                                          source_identity, write_json)
 from experiments.e2e_eval.faults.gen_sequences import FROZEN, read_sequence
 from experiments.e2e_eval.shared_samples import CACHE, sha
+from experiments.e2e_eval.store_launch import check_exchange
 from scripts import batch4_cluster as batch
 from scripts.chain_stages import CPU_ENV, failure_excerpt
 from scripts.t3_fast import FORMAL, MTTIS, SCALE, load_path
@@ -22,7 +23,7 @@ PROBE = RUNS / "soft_chain_20261214_p1/node0-check/verified.json"
 JOBS = {**{name: (name, 600) for name in FORMAL}, "A-22-1200": ("A-22", 1200)}
 EVIDENCE = ["run/" + name for name in (
     "chain_summary.json", "measurements", "evidence.json", "spec.json", "provenance.json",
-    "shared_samples.json", "execution.json", "failure_excerpt.json")]
+    "shared_samples.json", "execution.json", "failure_excerpt.json", "attempts/0/rendezvous.json")]
 
 
 def timed_path(paths: Path, library: Path) -> dict:
@@ -65,6 +66,13 @@ def package(base, names):
     print("PACKAGE", target, checksum, flush=True)
 
 
+def verify_smoke_exchange(run: Path) -> None:
+    """Require a complete two-node network handshake before accepting the GPU smoke."""
+    info = read_json(run / "attempts/0/rendezvous.json")
+    check_exchange(info, 2, 10)
+    print("ENDPOINT OK", info["received_s"], "all_ack_s", info["all_ack_s"], flush=True)
+
+
 def measure(suite, label, table, library, *, defer_package=False):
     """Exercise the same launcher as t0. Stop at the first failed chain."""
     from chain_report import aggregate, verify
@@ -85,6 +93,8 @@ def measure(suite, label, table, library, *, defer_package=False):
         result = run_spec(path, suite.job, hosts, timeout=10800)
         if result["status"] != "exited":
             error = str(result)
+        elif label == "smoke":
+            verify_smoke_exchange(run)
     except (OSError, RuntimeError, ValueError) as exc:
         error = repr(exc)
     try:
@@ -155,6 +165,7 @@ def main():
         from chain_report import verify
 
         proof = args.smoke / "smoke/run"
+        verify_smoke_exchange(proof)
         summary = verify(proof)
         if (summary["status"] != "ok" or len(summary["faults"]) != 2
                 or read_json(proof / "shared_samples.json")["cache_sha256"] != sha(CACHE / "cache.json")
@@ -192,6 +203,8 @@ def main():
         if args.phase == "t4":
             tables = {name: load_path(out, name, 600, args.library) for name in SCALE}
         else:
+            # A cold helpers build on rank zero must not consume the handshake budget.
+            suite.step(1, suite.root / "helpers.log", "experiments/e2e_eval/dataset_helpers.py")
             tables = {"smoke": load_path(out, "smoke", 600, None)}
     try:
         for name, table in tables.items():

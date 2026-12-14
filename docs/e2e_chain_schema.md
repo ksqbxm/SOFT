@@ -11,6 +11,8 @@ python3 -B experiments/e2e_eval/chain_report.py --self-test
 python3 -B experiments/e2e_eval/chain_report.py RUN
 ```
 
+两节点冒烟在 GPU 启动前单独检查和编译 helpers。随包交付 `run/attempts/0/rendezvous.json`。首节点监听 TCPStore 端口 0 后，按每次尝试的唯一参数生成四个候选控制端口，绑定冲突时按序重试。其余节点用 TCP 确认本次身份、接收实际端口并回执。JSON 仅为事后证据，不参与端点发现。冒烟要求 `transport=tcp`，`received_s` 中节点 0 和 1 均齐全且各自不超过 10 秒，首节点的 `all_ack_s` 同样不超过 10 秒。首节点的接收时间包含 TCPStore 监听建立耗时。计时从各 agent 完成导入进入端点交换开始，不含容器启动。正式主链再次校验此记录、缓存摘要和冒烟提交。
+
 SOFT 在 `measurements/` 下保留如下复算材料。
 
 | 文件 | 内容 |

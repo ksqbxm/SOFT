@@ -139,6 +139,7 @@ def validate_profiles(run, layout, nodes):
 class Collection:
     def __init__(self, args):
         self.dry = args.dry_run
+        self.resume_sync14 = getattr(args, "resume_sync14", None)
         self.soft_only = getattr(args, "soft_only", False)
         self.donor_report = getattr(args, "donor_report", False)
         self.index_cache_policy = "build" if getattr(args, "build_missing_index", False) else "require"
@@ -176,8 +177,6 @@ class Collection:
         endpoint = None
         if command[0] == "torchrun" or command[:2] == ("scripts/e1_grid.py", "worker"):
             endpoint = Path(str(log) + ".rdzv.json")
-            if endpoint.exists():
-                raise FileExistsError(endpoint)
             variables["SOFT_STORE_ENDPOINT"] = str(endpoint)
         variables.update(env or {})
         docker = launcher.docker_command(dict(image=IMAGE, env=variables),
@@ -423,6 +422,7 @@ def main():
     parser.add_argument("--soft-only", action="store_true", help="skip the two native S15 checkpoint controls")
     parser.add_argument("--donor-report", action="store_true", help="measure donor gradient waits for prod32")
     parser.add_argument("--calibration-root", type=Path, help="existing successful calibration/library for standalone runs")
+    parser.add_argument("--resume-sync14", type=Path, help="read-only previous run with control/r1 and narrow/r1")
     parser.add_argument("--node0-verified", type=Path, help="verified.json from an independent node0-check")
     parser.add_argument("--overlap", choices=("off", "ask"), default="off",
                         help="production and pins use off; S15 diagnostics still run both settings")
@@ -432,6 +432,8 @@ def main():
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--checked-run", action="store_true")
     args = parser.parse_args()
+    if args.resume_sync14 and (args.only != ("sync14",) or not args.resume_sync14.is_absolute()):
+        parser.error("--resume-sync14 requires --only sync14 and an absolute source directory")
     if CHAIN_PARTS.keys() & set(args.only):
         if not set(args.only) <= CHAIN_PARTS.keys() or args.output is None:
             parser.error("select only chain stages and specify a fresh output root")

@@ -1,5 +1,6 @@
 """CPU-only safety and recovery of a known cross-layout increment."""
 
+import hashlib
 from types import SimpleNamespace
 
 import pytest
@@ -111,3 +112,55 @@ def test_sync14_rejects_mismatch_incomplete_or_nonpositive(tmp_path, monkeypatch
     with pytest.raises(ValueError, match="rank 31"):
         probe.fit(out, path.parent)
     assert not (out / "library").exists()
+
+
+def test_resume_reads_only_completed_pair(tmp_path, monkeypatch):
+    library = _library(tmp_path / "library", monkeypatch)
+    old = tmp_path / "old" / "sync14"
+    runs(old, read_json(library))
+    write_json(old.parent / "source.json", {"source": {"commit": "fa9c207"}})
+    # Stale holdout and r2 evidence must never be accepted.
+    for name, repeat in probe.RUNS[2:]:
+        write_json(old / "raw" / name / f"r{repeat}/rank-0.json", {})
+    before = {p: p.read_bytes() for p in old.rglob("*.json")}
+
+    suite = cluster.Collection(SimpleNamespace(
+        dry_run=True, output=tmp_path / "resume", only=("sync14",), calibration_root=library.parent))
+    suite.resume_sync14 = old.parent
+    probe.collect(suite)
+    out = suite.root / "sync14"
+    commands = [item["argv"] for item in suite.plan]
+    assert [cmd[cmd.index("worker", cmd.index("torchrun")) + 1] for cmd in commands if "torchrun" in cmd] == [
+        str(out / "raw" / name / f"r{repeat}") for name, repeat in probe.RUNS[2:]]
+    assert "fit" in commands[-1]
+    note = read_json(out / "reused.json")
+    assert note["source"] == str(old.resolve()) and note["base_digest"] == digest(read_json(library))
+    assert len(note["sha256"]) == 66
+    for name, sha in note["sha256"].items():
+        assert sha == hashlib.sha256(before[old / name]).hexdigest()
+        assert (out / name).read_bytes() == before[old / name]
+    assert not list(out.glob("raw/*/r2/rank-*.json"))
+    assert not list(out.glob("raw/holdout/r1/rank-*.json"))
+    assert before == {p: p.read_bytes() for p in old.rglob("*.json")}
+
+
+@pytest.mark.parametrize("bad", ["library", "layout", "step", "rank"])
+def test_resume_rejects_bad_pair_before_training(tmp_path, monkeypatch, bad):
+    path = _library(tmp_path / "library", monkeypatch)
+    old = tmp_path / "old" / "sync14"
+    runs(old, {} if bad == "library" else read_json(path))
+    rank = old / "raw/narrow/r1/rank-31.json"
+    row = read_json(rank)
+    if bad == "step":
+        row["steps"][4]["samples"] -= 1
+    elif bad == "rank":
+        row["rank"] = 30
+    elif bad == "layout":
+        row["layout"] = digest(probe.layout("holdout"))
+    write_json(rank, row)
+    suite = cluster.Collection(SimpleNamespace(
+        dry_run=True, output=tmp_path / "resume", only=("sync14",), calibration_root=path.parent))
+    suite.resume_sync14 = old
+    with pytest.raises(ValueError, match="library|rank 31|step 5"):
+        probe.collect(suite)
+    assert all("torchrun" not in item["argv"] for item in suite.plan)

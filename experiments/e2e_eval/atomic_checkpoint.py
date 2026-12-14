@@ -1,6 +1,7 @@
 """Bind the shared iter-2 snapshot to its producing run and committed inputs."""
 
-from config import digest, read_json, snapshot_dir, validate_spec, write_json
+from config import digest, read_json, snapshot_dir, validate_spec
+from nfs import publish_marker, wait_file, wait_files
 
 
 def training_contract(spec):
@@ -20,20 +21,25 @@ def prefix(events, gbs):
     return digest([samples[i] for i in range(2 * gbs)])
 
 
-def inventory(root, model):
-    tracker = (root / "latest_checkpointed_iteration.txt").read_text().strip()
+def inventory(root, model, *, readonly=True):
+    path = root / "latest_checkpointed_iteration.txt"
+    if not wait_file(path, timeout=5, readonly=readonly):
+        raise FileNotFoundError(path)
+    tracker = path.read_text().strip()
     try:
         latest = int(tracker)
     except ValueError as error:
         raise ValueError(f"invalid checkpoint tracker: {tracker!r}") from error
     if latest < 2:
         raise ValueError(f"checkpoint tracker has not reached iteration 2: {latest}")
-    files = sorted((root / "iter_0000002").rglob("*.pt"))
     expected = {
         root / "iter_0000002" / f"mp_rank_{tp:02d}_{pp:03d}" / "model_optim_rng.pt"
         for tp in range(model["tp"])
         for pp in range(model["pp"])
     }
+    if not wait_files(expected, timeout=3, readonly=readonly):
+        raise ValueError("missing TP/PP model, optimizer and RNG shards")
+    files = sorted((root / "iter_0000002").rglob("*.pt"))
     if set(files) != expected or any(not p.is_file() or p.stat().st_size <= 0 for p in files):
         raise ValueError("incomplete TP/PP model, optimizer and RNG shards")
     return digest([(str(p.relative_to(root)), p.stat().st_size, p.stat().st_mtime_ns) for p in files])
@@ -44,7 +50,7 @@ def publish_snapshot(spec, measured, events):
     receipt = dict(
         iteration=2,
         producer=spec["config_id"],
-        inventory=inventory(root, spec["model"]),
+        inventory=inventory(root, spec["model"], readonly=False),
         workload=digest(training_contract(spec)),
         prefix=prefix(events, spec["gbs"]),
         input_sha256=measured["evidence_identity"]["input_sha256"],
@@ -55,12 +61,15 @@ def publish_snapshot(spec, measured, events):
     if file.exists() and read_json(file) != receipt:
         raise ValueError("shared checkpoint receipt changed")
     if not file.exists():
-        write_json(file, receipt)
+        publish_marker(file, receipt)
     return receipt
 
 
 def producer_receipt(spec):
     root = snapshot_dir(spec)
+    if not wait_files([root / "snapshot.json", root.parent / "measurements/measurements.json"],
+                      timeout=5, readonly=True):
+        raise FileNotFoundError(f"missing producer records in {root}")
     receipt = read_json(root / "snapshot.json")
     producer = read_json(root.parent / "spec.json")
     validate_spec(producer)
@@ -96,7 +105,10 @@ def verify_snapshot(spec, run):
 
 def check_receipt(spec, run, attempt):
     root = snapshot_dir(spec)
-    receipt = read_json(run / "attempts" / str(attempt) / "snapshot.json")
+    path = run / "attempts" / str(attempt) / "snapshot.json"
+    if not wait_file(path, timeout=5, readonly=True):
+        raise FileNotFoundError(path)
+    receipt = read_json(path)
     if (
         receipt != read_json(root / "snapshot.json")
         or receipt["iteration"] != 2

@@ -1,5 +1,6 @@
 """Paired DP2 probe for the 14B cross-layout gradient synchronization model."""
 
+import hashlib
 import math
 import os
 import runpy
@@ -19,6 +20,7 @@ SHAPES = {
 }
 RUNS = [(name, repeat) for repeat in (1, 2) for name in (SHAPES if repeat == 1 else reversed(SHAPES))]
 ITERS = 10
+REUSE = (("control", 1), ("narrow", 1))
 
 
 def layout(name: str) -> dict:
@@ -35,11 +37,41 @@ def layout(name: str) -> dict:
     return dict(version=2, replicas=replicas)
 
 
+def reuse_pair(source: Path, out: Path, library: Path) -> None:
+    """Copy only the two completed r1 measurements and validate the exact bytes used in the fit."""
+    source = source.resolve(strict=True)
+    if (source / "sync14").is_dir():
+        source /= "sync14"
+    files = list(library.glob("calibration_*.json"))
+    if len(files) != 1:
+        raise ValueError(f"expected exactly one E1 library under {library}")
+    base = digest(read_json(files[0]))
+    hashes = {}
+    for name, repeat in REUSE:
+        relative = Path("raw") / name / f"r{repeat}"
+        target = out / relative
+        target.mkdir(parents=True, exist_ok=False)
+        for filename in ["layout.json", *(f"rank-{r}.json" for r in range(32))]:
+            data = (source / relative / filename).read_bytes()
+            with (target / filename).open("xb") as stream:
+                stream.write(data)
+            hashes[(relative / filename).as_posix()] = hashlib.sha256(data).hexdigest()
+        if summarize(target, name)["base_digest"] != base:
+            raise ValueError(f"{source / relative}: base library differs from the resumed run")
+        print("Verified sync14", source / relative, "32 ranks x 10 steps", flush=True)
+    origin = source.parent / "source.json"
+    write_json(out / "reused.json", dict(source=str(source), base_digest=base, sha256=hashes,
+              provenance=read_json(origin) if origin.is_file() else None), fsync=True)
+
+
 def collect(suite) -> None:
     """Use the same allocation, index preflight, agent and cleanup as E1."""
     from scripts.chain_stages import CPU_ENV
 
     out = suite.root / "sync14"
+    resume = getattr(suite, "resume_sync14", None)
+    if resume is not None:
+        reuse_pair(resume, out, suite.library)
     program = "scripts/sync14_probe.py"
     suite.step(1, out / "check.log", program, "check", suite.library, env=CPU_ENV)
     spec = dict(model=dict(MODELS["14b"], tp=1, pp=1), gbs=32, recompute=True, method="soft",
@@ -47,6 +79,8 @@ def collect(suite) -> None:
                 recovery_calibration_mode="require", recovery_calibration_root=suite.library,
                 recovery_mtti_seconds=600, index_cache_policy=suite.index_cache_policy)
     for name, repeat in RUNS:
+        if resume is not None and (name, repeat) in REUSE:
+            continue
         run = out / "raw" / name / f"r{repeat}"
         write_json(run / "layout.json", layout(name))
         argv = train_argv(spec, run, run)
