@@ -17,8 +17,8 @@ from experiments.e2e_eval.shared_samples import (CACHE, COLUMNS, COUNT, GBS,
                                                  VOCAB, sha, verify, witness)
 from scripts import batch4_cluster as cluster
 
-BUILD = CACHE.with_name(CACHE.name + "_build")
-PENDING = CACHE.with_name(CACHE.name + ".partial")
+BUILD = CACHE.with_name(CACHE.name + "_build_r2")
+PENDING = CACHE.with_name(CACHE.name + ".partial_r2")
 OLD = RUNS / "soft_chain_20261214_t0_14b/t0-14b"
 TOKEN_FILES = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "added_tokens.json", "special_tokens_map.json")
 
@@ -237,6 +237,10 @@ def main():
         root = BUILD.with_name(BUILD.name + "_preview") if dry else BUILD
         suite = cluster.Collection(SimpleNamespace(output=root, dry_run=dry, jobid=job,
                                                    nodelist=None, only=("samples14",)))
+        cluster.dataset_preflight(suite, ("samples14",))
+        if not dry:
+            print((root / "preflight/import-samples14.log").read_text(encoding="utf-8", errors="replace")[-1800:],
+                  flush=True)
         suite.step(1, root / "export.log", "scripts/export_samples14.py", "--worker", source["commit"],
                    "--eval-iters", "0", "--eval-interval", "100000", env=cluster.CPU_ENV, timeout=3600)
         write_json(root / "collection.json", dict(dry_run=dry, steps=suite.plan))

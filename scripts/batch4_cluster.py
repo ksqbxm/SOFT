@@ -79,6 +79,13 @@ def container_worker(command):
     hosts = os.environ["BATCH4_HOSTS"].split(",")
     rank = hosts.index(os.environ["SLURMD_NODENAME"])
     os.environ.update(SLURM_PROCID=str(rank), MASTER_ADDR=hosts[0], LAUNCH_BACKEND="torchrun")
+    if all(os.environ.get(name) == "" for name in CPU_ENV):
+        # Set the loader search path *before exec*. Keep the image's DTK paths.
+        root = Path("/opt/hyhal")
+        paths = [str(p.parent) for p in sorted(root.rglob("librocm_smi64.so.2")) if p.is_file()]
+        if paths:
+            previous = os.environ.get("LD_LIBRARY_PATH")
+            os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(paths + ([previous] if previous else []))
     if command[0] == "torchrun":
         argv = launcher.agent_command(sys.executable, os.environ["SOFT_STORE_ENDPOINT"],
                                       hosts[0], len(hosts), rank, command[1:])
@@ -486,7 +493,7 @@ def dataset_preflight(suite, parts):
     # Fail before any formal step. Each cold interpreter must see the same
     # image, masks and lack of device mounts as the subsequent CPU worker.
     e1 = ("e1_grid", "e1_fit", "check_timer_diff", "build_calibration_library")
-    imports = {"cal14": e1, "calibration": e1, "sync14": ("sync14-check", "sync14-fit"),
+    imports = {"samples14": ("samples14",), "cal14": e1, "calibration": e1, "sync14": ("sync14-check", "sync14-fit"),
                "t3-14b": ("t3-14b",), "p3-cpu": ("p3-cpu",), "node0-check": ("node0-check",)}
     for part in parts:
         for entry in imports.get(part, ()):

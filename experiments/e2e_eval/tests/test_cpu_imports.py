@@ -27,7 +27,7 @@ def test_flash_installed_without_device(tmp_path):
 
     assert run("-c", "import flash_attn_2_cuda").returncode == 134 and marker.exists()
     marker.unlink()
-    for entry in ("t3-14b", "p3-cpu", "sync14-check", "sync14-fit", "e1_grid", "e1_fit",
+    for entry in ("node0-check", "t3-14b", "p3-cpu", "sync14-check", "sync14-fit", "e1_grid", "e1_fit",
                   "build_calibration_library", "check_timer_diff"):
         result = run("scripts/cpu_import_smoke.py", entry)
         assert result.returncode == 0 and "CPU import OK" in result.stdout, (entry, result.stderr)
@@ -42,6 +42,14 @@ assert row['feasible'] and row['R'] > 0 and row['Q'] > 0
 assert not any(name.startswith(('torch', 'megatron', 'flash_attn', 'hcu_megatron')) for name in sys.modules)
 """)
     assert result.returncode == 0, result.stderr
+    # Windows cannot build the Linux extension. Only stub its ABI check here.
+    result = run("-c", """
+from experiments.e2e_eval import dataset_helpers
+from scripts.cpu_import_smoke import check
+dataset_helpers.check = lambda: None
+check('samples14')
+""")
+    assert result.returncode == 0 and "CPU torch import OK" in result.stdout, result.stderr
     assert not marker.exists()
 
 
@@ -56,8 +64,23 @@ def test_cpu_steps_unprivileged_and_preflight_first(tmp_path):
     assert all("experiments.e2e_eval.chain_planner" in row for row in checks[2:])
     for row in checks:
         assert "--gres=none" in row and "--privileged" not in row
+        assert row.count("/opt/hyhal:/opt/hyhal:ro") == 1
         assert not any(token.startswith("--device") for token in row)
         assert all(name + "=" in row for name in CPU_ENV)
+
+
+def test_sample_preflight_before_export(tmp_path, monkeypatch):
+    monkeypatch.setitem(cluster.NODE_COUNTS, "samples14", 1)
+    suite = cluster.Collection(SimpleNamespace(only=("samples14",), output=tmp_path / "fresh", dry_run=True))
+    cluster.dataset_preflight(suite, ("samples14",))
+    suite.step(1, suite.root / "export.log", "scripts/export_samples14.py", env=CPU_ENV)
+    assert suite.plan[0]["argv"][-2:] == ["scripts/cpu_import_smoke.py", "samples14"]
+    for step in suite.plan:
+        row = step["argv"]
+        assert "--gres=none" in row and "--privileged" not in row
+        assert row.count("/opt/hyhal:/opt/hyhal:ro") == 1
+        assert not any(arg.startswith("--device") for arg in row)
+        assert all(key + "=" in row for key in CPU_ENV)
 
 
 def test_failed_import_stops_before_training_or_planning(tmp_path):

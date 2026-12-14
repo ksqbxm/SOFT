@@ -31,8 +31,10 @@ def docker_command(spec: dict, attempt: dict, spec_path: Path, attempt_path: Pat
     if spec["env"].get("ROCR_VISIBLE_DEVICES") != "":
         args += ["--device=/dev/kfd", "--device=/dev/mkfd", "--device=/dev/dri",
                  "--cap-add=SYS_PTRACE", "--security-opt", "seccomp=unconfined",
-                 "--group-add", "video", "--group-add", "render", "--privileged",
-                 "-v", "/opt/hyhal:/opt/hyhal:ro"]
+                 "--group-add", "video", "--group-add", "render", "--privileged"]
+    # The DCU torch wheel links librocm_smi64 even on CPU. No device files are
+    # needed for this read-only library mount.
+    args += ["-v", "/opt/hyhal:/opt/hyhal:ro"]
     args += ["-v", "/public/home/qianyj1:/public/home/qianyj1", "-w", str(ROOT)]
     for key, value in spec["env"].items():
         args += ["-e", f"{key}={value}"]

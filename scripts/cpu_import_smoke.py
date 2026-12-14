@@ -18,6 +18,10 @@ def check(entry: str) -> None:
         importlib.import_module("check_node0_agent")
         importlib.import_module("torch.distributed.run")
         from torch.distributed import PrefixStore, TCPStore  # noqa: F401
+    elif entry == "samples14":
+        # Match the real worker's cold import order, including its CPU-only C++ helper.
+        importlib.import_module("scripts.export_samples14")
+        importlib.import_module("scripts.sample14_dataset").prepare()
     elif entry in ("t3-14b", "p3-cpu"):
         importlib.import_module("experiments.e2e_eval.chain_planner")
     elif entry in ("sync14-check", "sync14-fit"):
@@ -30,8 +34,15 @@ def check(entry: str) -> None:
             importlib.import_module("experiments.e2e_eval.planner_cpu.recovery_decision.stack")
     else:
         raise ValueError(f"unknown CPU entry {entry}")
-    forbidden = ("flash_attn", "transformer_engine", "megatron", "hcu_megatron", "apex", "triton")
-    if entry != "node0-check":
+    forbidden = ("flash_attn", "transformer_engine", "hcu_megatron", "apex", "triton")
+    if entry != "samples14":
+        forbidden += ("megatron",)
+    if entry in ("node0-check", "samples14"):
+        torch = sys.modules["torch"]
+        if torch.cuda.is_initialized():
+            raise RuntimeError(f"{entry} initialized the GPU on import")
+        print("CPU torch import OK", torch.__version__, "GPU initialized=False", flush=True)
+    else:
         forbidden += ("torch",)
     loaded = sorted(name for name in sys.modules if name.startswith(forbidden))
     if loaded:
