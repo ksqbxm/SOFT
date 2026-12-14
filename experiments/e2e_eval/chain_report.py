@@ -298,6 +298,9 @@ def _build(run, table, failure=None):
     world = sum(len(s["ranks"]) for r in initial["replicas"] for s in r["stages"])
     report = dict(schema_version=1, system="soft", world_size=world, initial_layout=initial, gbs=table["gbs"],
                   model=table["model"], sequence_id=table["sequence_id"], budget_gib=table["budget_gib"],
+                  fault_injection=dict(active="timer_signal_then_communication_safe_point_exit",
+                                       idle_only="timer_signal_only", mid_collective_kill=False,
+                                       synthetic=table["model"] == "synthetic"),
                   mtti_s=table["mtti_s"], calibration_digest=table.get("calibration_digest"),
                   sequence_sha256=table.get("sequence_sha256"), planned_faults=len(table["events"]),
                   status="ok", failed_fault_index=None, errors=[], steps=[], faults=[])
@@ -349,7 +352,10 @@ def verify(run: Path) -> dict:
     validate(report)
     if report["system"] == "soft":
         table = read_json(run / "measurements/decision_table.json")
-        _check(_build(run, table) == report, "summary differs from per-rank events")
+        rebuilt = _build(run, table)
+        # Early v1 summaries used the same injection protocol but omitted its label.
+        report.setdefault("fault_injection", rebuilt["fault_injection"])
+        _check(rebuilt == report, "summary differs from per-rank events")
     return report
 
 
@@ -430,6 +436,8 @@ def main() -> None:
         report = verify(args.run)
     else:
         parser.error("provide RUN or --self-test")
+    if "fault_injection" in report:
+        print("fault_injection", json.dumps(report["fault_injection"], sort_keys=True))
     print(report["sequence_id"], report["status"], "steps", len(report["steps"]), "faults",
           len(report["faults"]), "online mismatches",
           [e["fault_index"] for e in report["faults"] if not e["online_match"]])

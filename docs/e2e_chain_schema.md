@@ -27,6 +27,7 @@ SOFT 在 `measurements/` 下保留如下复算材料。
 | 字段 | 语义 |
 | --- | --- |
 | `schema_version`、`system`、`model`、`sequence_id` | 版本 1、系统、模型和故障序列。 |
+| `fault_injection` | SOFT 的注入协议。命中活动卡时 `active=timer_signal_then_communication_safe_point_exit`，即定时信号 + 通信安全点退出。`mid_collective_kill=false` 表明不模拟 RCCL 集合通信中途被强杀。仅命中闲置卡时 `idle_only=timer_signal_only`。`synthetic=true` 表示 CPU 合成证据。 |
 | `world_size`、`gbs`、`mtti_s`、`budget_gib` | 初始卡数、全局批量、决策间隔先验及稳态显存预算。物理 rank 始终等于 8 × node_index + local_gpu，故障卡不修复。 |
 | `initial_layout` | 每个 replica 有 replica_id、num_microbatches 和 stages。每段含 tp_size、物理 ranks 和左闭右开 layers 区间。每个副本覆盖全部层，MBS 1 时所有副本 microbatch 之和等于 GBS。 |
 | `sequence_sha256`、`calibration_digest`、`table_sha256`、`cache_sha256` | 序列、标定、路径和共享样本标识。SOFT 的标定和决策表用排序键的规范 JSON 摘要，缓存取 cache.json 文件的 SHA-256。缩小版先验冒烟实验没有标定摘要。 |
@@ -35,6 +36,8 @@ SOFT 在 `measurements/` 下保留如下复算材料。
 | `status`、`planned_faults`、`failed_fault_index`、`failure_reason`、`errors` | 正常为 ok，失败为 failed 或 oom。故障编号从 1 开始，启动失败或无法定位时为 null。失败保留已核实的完整步和已收集的原始记录。 |
 | `total_samples`、`total_wall_s` | 所有已核实提交的样本数之和，及首步开始至末次已核实提交的时长，含恢复和等待。失败时仅为已验证前缀。没有完整步时墙钟为空。 |
 
+旧版 SOFT v1 汇总没有 `fault_injection`。校验器按相同协议在内存中补充该说明，逐项核对复算结果，不回写原文件。
+
 `steps[]` 的 `iteration` 从 1 开始，`start_s` 和 `end_s` 为训练就绪或上次提交至本次提交，差值为 `duration_s`。不附加跨卡计时屏障。每步保留 `loss_by_rank`，`loss` 取报告 lm loss 的最小物理 rank（`loss_rank`），`loss_agrees` 标识所有已观测值是否相等。
 
 `sample_start` 从零开始，`samples` 为本步提交量。SOFT 的 14B 训练读取统一缓存，预取和故障中止的未提交前缀均不算已消费样本。第一次故障前，`chain_t0_verified` 必须证明前 20 步的 2,560 条 ID 与内容已经逐批核对，汇总端对包括恢复步在内的每次提交再复核一次。各输入端在本地保持顺序，合并后按全局 ID 排序检查完整连续区间和 `batch_sha256`，成功才置 `batch_verified`。摘要格式见 [共享缓存交接说明](handoff_shared_samples14.md)。
@@ -42,9 +45,9 @@ SOFT 在 `measurements/` 下保留如下复算材料。
 ## 每次故障
 
 - `fault_index`、`failed_ranks`、`positions`、`active_victims`、`idle_victims`、`cumulative_lost`、`lost_fraction` 记录本次与累计的物理损失。B 序列有 18 次事件，丢 32 卡。
-- `iteration` 是该事件的首个提交步。`offset` 是冻结的步内比例，`reference_step_s` 是上一段稳态中位数。逻辑信号由本地定时器按二者乘积触发，保留 `injection_s` 和相对定时器开始的 `actual_offset_s`。SOFT 执行真实但未提交的前反向前缀，`prefix_microbatches` 记录本地数量。为避免半途退出导致其他卡阻塞于集合通信，进程在安全点才退出。保留 `exit_ready_s`，从信号到该点的等待计入检测。该方式不模拟通信调用中途被强杀。
+- `iteration` 是该事件的首个提交步。`offset` 是冻结的步内比例，`reference_step_s` 是上一段稳态中位数。逻辑信号由本地定时器按二者乘积触发，保留 `injection_s` 和相对定时器开始的 `actual_offset_s`。命中活动卡时，SOFT 排空未提交的前反向前缀（`prefix_microbatches`）并通过通信安全点。`exit_ready_s` 是计时幸存者到达安全点后的观测时刻，不能据此推断故障进程实际退出时刻。`detect_s` 从定时信号计至决策开始，包含排空及安全点等待。
 - `strategy`、`layout`、`active_ranks`、`idle_ranks`、`mtti_s`、`predicted_step_s` 和 T3 原始成本项随事件保存。SOFT 按表执行。`online` 保留在线重算的 elapsed、状态、在线布局和执行布局，`online_match` 按完整布局及成员和分配逐项比较。重算失败保留差异，不改变已经执行的路径。
-- `phases` 含 `detect_s`、`abort_s`、`decide_s`、`world_rebuild_s`、`group_build_s`、`state_transfer_s`、`barrier_s`、`recovery_step_wall_s`。均取同一个幸存者，状态搬运指本卡可观测的传输。在线重算不计入查表决策。`wall_minus_phase_sum_s` 为恢复墙钟减去这些阶段之和，可能含未标记时间或阶段重叠，保留符号。
+- `phases` 含 `detect_s`、`abort_s`、`decide_s`、`world_rebuild_s`、`group_build_s`、`state_transfer_s`、`barrier_s`、`recovery_step_wall_s`。均取同一个幸存者，状态搬运指本卡可观测的传输。`barrier_s` 单列迁移后、恢复步前的活动组同步屏障，已含在恢复墙钟内，与注入安全点等待和恢复步内的 donor 梯度等待分开。在线重算不计入查表决策。`wall_minus_phase_sum_s` 为恢复墙钟减去这些阶段之和，可能含未标记时间或阶段重叠，保留符号。
 - `donor_wait_by_rank_s` 为各实际 donor 的梯度同步 GPU 暴露时间，`donor_grad_wait_s` 取最大值。包含同步本身的通信，属于恢复步内的诊断子区间，不另加到墙钟。没有 donor 时为 null。
 - `capacity_bytes` 是各卡实测硬件容量。SOFT 放行要求各事件的 `predicted_recovery_peak_bytes` 不超过硬件，稳态预测距 30.6 GiB 至少 1 GiB。`t0.peak` 以及每次事件的 `recovery_peak`、`aftershock_peak`、`steady_peak` 分别覆盖初始窗口、事件首步、后两步和稳态。按每次提交重置分配器计数器。每窗含 `by_rank` 中所有活动卡的 allocated_bytes、reserved_bytes 以及 `max_allocated_bytes`、`allocated_rank`、`max_reserved_bytes`、`reserved_rank`。并列取最小物理 rank。
 
@@ -64,4 +67,4 @@ aftershock_excess_s[i] = max(0, aftershock_s[i] − observed_step_s)
 R_eq_s          = R_eq_base_s + sum(aftershock_excess_s)
 ```
 
-若所有目标卡本来已闲置，仍记录一次 `idle_only` 事件和同样的统计窗口。事件首步为普通提交，计入总样本量。没有恢复过程，因此恢复阶段、G_rec 和恢复损失均为零。窗口中的普通波动仍保留，计费时不作为故障余波。
+若所有目标卡本来已闲置，仍记录一次 `idle_only` 事件和同样的统计窗口。事件首步为普通提交，计入总样本量。此时只记录定时信号，`exit_ready_s` 在普通步提交后采集，无进程退出。没有恢复过程，因此恢复阶段、G_rec 和恢复损失均为零。窗口中的普通波动仍保留，计费时不作为故障余波。

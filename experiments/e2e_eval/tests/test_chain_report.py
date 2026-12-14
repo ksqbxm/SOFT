@@ -12,11 +12,15 @@ def test_cpu_chain(tmp_path):
     run = tmp_path / "chain"
     report = synthetic(run)
     assert report["status"] == "ok" and report["total_samples"] == 37 * 128
+    assert report["fault_injection"] == dict(
+        active="timer_signal_then_communication_safe_point_exit", idle_only="timer_signal_only",
+        mid_collective_kill=False, synthetic=True)
     t0 = report["t0"]["windows"]
     assert [t0[key]["n"] for key in ("all", "from_2", "from_4")] == [20, 19, 17]
     assert t0["from_4"]["cv"] == 0
     first, second = report["faults"]
     assert first["online_match"] and not second["online_match"]
+    assert first["phases"]["barrier_s"] == .2
     assert first["donor_grad_wait_s"] == .1
     assert first["R_wall_s"] == 6.5 and first["R_eq_base_s"] == 4.5
     assert first["R_eq_s"] == pytest.approx(5.1)
@@ -30,6 +34,25 @@ def test_cpu_chain(tmp_path):
     with (run / "measurements/events.jsonl").open("a", encoding="utf-8") as stream:
         stream.write("{}\n")
     with pytest.raises(ValueError, match="per-rank"):
+        verify(run)
+
+
+def test_injection_policy_verifies_legacy_without_rewriting(tmp_path):
+    run = tmp_path / "chain"
+    synthetic(run)
+    table = read_json(run / "measurements/decision_table.json")
+    table["model"] = "14b"
+    report = aggregate(run, table)
+    path = run / "chain_summary.json"
+    policy = report.pop("fault_injection")
+    assert not policy["synthetic"]
+    path.write_text(json.dumps(report))
+    saved = path.read_bytes()
+    assert verify(run)["fault_injection"] == policy
+    assert path.read_bytes() == saved
+    report["fault_injection"] = dict(policy, mid_collective_kill=True)
+    path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="summary differs"):
         verify(run)
 
 
