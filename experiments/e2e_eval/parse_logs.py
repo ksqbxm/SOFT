@@ -46,7 +46,7 @@ def lines(path: Path):
         yield from stream
 
 
-def committed_batches(events, gbs, issues):
+def committed_batches(events, gbs, issues, expected_batches=None):
     """One complete, unique batch per attempt/step. Replays must match the first commit."""
     by_step = defaultdict(list)
     for e in events:
@@ -70,6 +70,9 @@ def committed_batches(events, gbs, issues):
         start = (iteration - 1) * gbs
         if [s[0] for s in batch] != list(range(start, start + gbs)):
             issues.append(f"consumed batch IDs differ at attempt {attempt}, step {iteration}")
+        if expected_batches is not None and (
+                not 1 <= iteration <= len(expected_batches) or digest(batch) != expected_batches[iteration - 1]):
+            issues.append(f"shared cache content differs at attempt {attempt}, step {iteration}")
         replay = iteration in original
         if replay and batch != original[iteration]:
             issues.append(f"replay batch content differs at attempt {attempt}, step {iteration}")
@@ -484,7 +487,9 @@ def parse_attempts(run: Path, spec: dict):
     status = execution_evidence(run, issues)
     history = {e["event_id"]: e for e in status.get("history", [])}
     primary = [e for e in events if e["rank"] == 0]
-    by_step, commits, anchors = committed_batches(events, spec["gbs"], issues)
+    receipt = run / "shared_samples.json"
+    expected = read_json(receipt)["batch_sha256"] if receipt.is_file() else None
+    by_step, commits, anchors = committed_batches(events, spec["gbs"], issues, expected)
     highwater = 0
     for commit in commits:
         if not commit["batch_verified"] or commit["iteration"] > highwater + 1:

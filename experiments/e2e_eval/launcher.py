@@ -114,6 +114,15 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
             if not path.is_relative_to(Path("/public/home/qianyj1")):
                 raise ValueError(f"cluster code/config/output must be under the configured shared mount: {path}")
         run.mkdir(parents=True, exist_ok=False)
+        from shared_samples import CACHE, applies, verify
+
+        if applies(spec):
+            if spec["seed"] != 1234 or spec["train_iters"] > 1500:
+                raise ValueError("14B evaluation outside shared sample contract")
+            checksum = verify(CACHE)
+            batches = read_json(CACHE / "cache.json")["batch_sha256"]
+            write_json(run / "shared_samples.json", dict(directory=str(CACHE), cache_sha256=checksum,
+                                                        batch_sha256=batches[:spec["train_iters"]]))
         # Host parsing publishes combined events alongside the container's rank profiles.
         if spec.get("diagnostic"):
             (run / "measurements").mkdir()

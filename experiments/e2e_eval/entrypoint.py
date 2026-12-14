@@ -31,13 +31,17 @@ def fingerprint_inputs() -> dict:
     return result
 
 
-def tag_training_samples(dataset_class):
+def tag_training_samples(dataset_class, shared=None):
     """Carry the dataset index through collation. Prefetch itself proves nothing."""
     original = dataset_class.__getitem__
     @functools.wraps(original)
     def get_sample(dataset, idx):
-        sample = original(dataset, idx)
-        if dataset.index_split.name == "train":
+        train = dataset.index_split.name == "train"
+        if train and shared is not None:
+            sample = shared.get(dataset, idx)
+        else:
+            sample = original(dataset, idx)
+        if train:
             sample["_e2e_sample_id"] = idx
         return sample
     dataset_class.__getitem__ = get_sample
@@ -198,6 +202,14 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                                 effective_model={k: str(getattr(effective, k, None)) for k in fields})
                 if "overlap_grad_reduce" in spec:
                     evidence["overlap_grad_reduce"] = effective.overlap_grad_reduce
+                receipt = Path(spec["output_dir"]) / "shared_samples.json"
+                if receipt.is_file():
+                    evidence["shared_samples"] = read_json(receipt)
+                    evidence["shared_samples"].pop("batch_sha256")
+                    info = read_json(Path(evidence["shared_samples"]["directory"]) / "cache.json")
+                    if (evidence["input_sha256"] != info["evidence_identity"]["input_sha256"]
+                            or effective.padded_vocab_size != info["reference_contract"]["padded_vocab_size"]):
+                        raise ValueError("training source or padded vocabulary differs from shared cache")
                 write_json(Path(spec["output_dir"]) / "evidence.json", evidence)
             pending["previous_commit"] = time.perf_counter()
             ready_metrics = {}
@@ -440,7 +452,15 @@ def main() -> None:
     try:
         # Load normal imports/adaptors before choosing the actual training globals.
         namespace = runpy.run_path(str(script), run_name="e2e_bootstrap")
-        tag_training_samples(namespace["GPTDataset"])
+        from shared_samples import CACHE, SharedRows, applies
+
+        shared = None
+        if applies(spec):
+            receipt = read_json(Path(spec["output_dir"]) / "shared_samples.json")
+            if receipt["directory"] != str(CACHE):
+                raise ValueError("unexpected shared 14B sample path")
+            shared = SharedRows(CACHE, receipt["cache_sha256"])
+        tag_training_samples(namespace["GPTDataset"], shared)
         import megatron.training.training as vanilla
         import torch
         if spec["mode"] == ATOMIC:
