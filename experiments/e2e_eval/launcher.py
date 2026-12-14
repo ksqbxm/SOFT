@@ -138,8 +138,12 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
             batches = read_json(CACHE / "cache.json")["batch_sha256"]
             write_json(run / "shared_samples.json", dict(directory=str(CACHE), cache_sha256=checksum,
                                                         batch_sha256=batches if cyclic else batches[:spec["train_iters"]]))
-        # Host parsing publishes combined events alongside the container's rank profiles.
-        if spec.get("diagnostic"):
+        # Claim shared directories on the host before container workers can create
+        # root-owned parents for control_plane.json, online decisions or profiles.
+        if spec["mode"] == "chain":
+            (run / "measurements/online").mkdir(parents=True)
+            (run / "online").mkdir()
+        elif spec.get("diagnostic"):
             (run / "measurements").mkdir()
         write_json(run / "spec.json", spec)
         training_args = train_argv(spec, spec_path.parent, run)

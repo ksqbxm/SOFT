@@ -34,6 +34,36 @@ def test_two_node_launch_preview(tmp_path, monkeypatch):
         chain_run.measure(job, "smoke", table, None)
 
 
+def test_chain_host_creates_shared_dirs_before_launch(tmp_path, monkeypatch):
+    import launcher
+    import shared_samples
+
+    monkeypatch.setattr(t3_fast, "checked_probe", lambda _: True)
+    t3_fast.run(tmp_path / "paths", None, None, True)
+    table = t3_fast.load_path(tmp_path / "paths", "smoke", 600, None)
+    path = chain_run.manifest(tmp_path / "smoke", table, None)
+    run = tmp_path / "smoke/run"
+    launcher.run_spec(path, "1234", "n0,n1", dry_run=True)
+    assert {p.name for p in run.iterdir()} == {"table.json"}
+
+    monkeypatch.setattr(launcher.Path, "is_relative_to", lambda *a: True)
+    monkeypatch.setattr(shared_samples, "CACHE", tmp_path)
+    monkeypatch.setattr(shared_samples, "verify", lambda _: "verified")
+    write_json(tmp_path / "cache.json", {"batch_sha256": []})
+    monkeypatch.setattr(launcher.preflight, "nodes_for", lambda *a: ["n0", "n1"])
+    monkeypatch.setattr(launcher.preflight, "inspect_all", lambda *a: [])
+
+    def launch(*args):
+        for directory in ("measurements", "measurements/online", "online"):
+            assert (run / directory).is_dir()
+        return "launched"
+
+    monkeypatch.setattr(launcher, "_run_attempts", launch)
+    assert launcher.run_spec(path, "1234", "n0,n1") == "launched"
+    with pytest.raises(FileExistsError, match="chain output must be fresh"):
+        launcher.run_spec(path, "1234", "n0,n1")
+
+
 def test_t3_parallel_and_import(tmp_path, monkeypatch):
     batch = chain_run.batch
     monkeypatch.setitem(batch.NODE_COUNTS, "chain", 1)
