@@ -22,6 +22,11 @@ def check(entry: str) -> None:
         # Match the real worker's cold import order, including its CPU-only C++ helper.
         importlib.import_module("scripts.export_samples14")
         importlib.import_module("scripts.sample14_dataset").prepare()
+    elif entry == "chain":
+        for name in ("scripts.t3_fast", "experiments.e2e_eval.chain_planner",
+                     "experiments.e2e_eval.planner_cpu.recovery_decision.online",
+                     "experiments.e2e_eval.chain_report"):
+            importlib.import_module(name)
     elif entry in ("t3-14b", "p3-cpu"):
         importlib.import_module("experiments.e2e_eval.chain_planner")
     elif entry in ("sync14-check", "sync14-fit"):

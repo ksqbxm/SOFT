@@ -1,0 +1,86 @@
+"""Shared bounded planner entry and isolated CPU observer of live chain decisions."""
+import json
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+from ..nonuniform_parallel_layout import (NonuniformParallelLayout,
+                                          ParameterSemanticId)
+from ..nonuniform_parallel_migration import ParameterSpec, param_schema_digest
+from .compiler import decide
+from .search import SearchConfig
+from .stack import (DEFAULT_BUDGET_MS, DEFAULT_MAX_EVALUATIONS,
+                    MULTI_FAULT_BUDGET_MS, _apply_calibration_overrides,
+                    _cold_start_stack, _memory_estimator)
+
+
+def bounded_search(source, failed, args, schema, stack, library, budget_ms, hbm, calibration):
+    """Run exactly the live planner with a finite deadline, without device imports."""
+    return decide(
+        source=source, failed_ranks=failed, param_schema=schema, model_dims=stack.model_dims,
+        gbs=args.global_batch_size, mbs=args.micro_batch_size, qmodel=stack.qmodel,
+        rmodel=stack.rmodel, hazard=stack.hazard, bw_lb=stack.bw_lb, legal_tps=stack.legal_tps,
+        hbm_bytes_per_gpu=hbm, stage_memory_bytes=_memory_estimator(args, source, library),
+        config=SearchConfig(budget_ms=budget_ms, max_evaluations=DEFAULT_MAX_EVALUATIONS,
+                            calibration=calibration),
+        ranks_per_node=stack.qmodel.node_size, materialize_plan=False,
+    )
+
+
+def observe(source, event, args, schema, library, hbm):
+    """Compare an actual lookup with an independent bounded search on its source."""
+    victims = frozenset(event["active_victims"])
+    report = dict(fault_index=event["fault_index"], active_victims=sorted(victims),
+                  executed_layout=event["layout"], online_layout=None, online_match=False)
+    if not victims:
+        return dict(report, status="idle_only", online_layout=source, online_match=source == event["layout"],
+                    online_elapsed_s=0.0)
+    started = time.perf_counter()
+    try:
+        layout = NonuniformParallelLayout.from_dict(source)
+        survivors = len(layout.active_ranks) - len(victims)
+        stack = _cold_start_stack(args, survivors=survivors)
+        if library:
+            stack, _ = _apply_calibration_overrides(
+                stack, library, world_size=len(layout.active_ranks), survivor_count=survivors)
+        budget = DEFAULT_BUDGET_MS if len(victims) == 1 else MULTI_FAULT_BUDGET_MS
+        result = bounded_search(layout, victims, args, schema, stack, library, budget, hbm,
+                                "calibration=hit" if library else "calibration=miss")
+        out = result.outcome
+        report.update(status="selected" if result.ok else "failed", budget_ms=budget,
+                      evaluated=out.evaluated, truncated=out.truncated,
+                      **out.certificate(stack.hazard.h(0)))
+        if result.ok:
+            target = result.new_layout.to_dict()
+            report.update(online_layout=target, online_match=target == event["layout"])
+    except Exception as exc:
+        # A failed shadow must be visible, and must never become the live decision.
+        report.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+    report["online_elapsed_s"] = time.perf_counter() - started
+    return report
+
+
+def main() -> None:
+    """Receive only verified event indices from the worker, never modify its decision."""
+    from experiments.e2e_eval.config import write_json
+
+    job = json.loads(sys.stdin.readline())
+    schema = {ParameterSemanticId(**key): ParameterSpec(**dict(fields, logical_shape=tuple(fields["logical_shape"])))
+              for key, fields in job["schema"]}
+    table = job["table"]
+    actual = param_schema_digest(schema)
+    args = SimpleNamespace(**job["args"])
+    for line in sys.stdin:
+        index = int(line)
+        if not index:
+            return
+        event = table["events"][index - 1]
+        source = table["initial_layout"] if index == 1 else table["events"][index - 2]["layout"]
+        result = observe(source, event, args, schema, job["library"], job["hbm"])
+        result.update(param_schema_digest=actual, schema_match=actual == table.get("param_schema_digest"))
+        write_json(Path(job["out"]) / f"{index}.json", result)
+
+
+if __name__ == "__main__":
+    main()

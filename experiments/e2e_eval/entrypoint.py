@@ -123,6 +123,11 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
     first = True
     diagnostics = None
     donor = None
+    chain = None
+    if spec.get("mode") == "chain":
+        from chain_observer import ChainObserver
+
+        chain = ChainObserver(spec, recorder, space)
     if spec.get("donor_report") is True:
         from donor_observer import DonorObserver
 
@@ -211,6 +216,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                             or effective.padded_vocab_size != info["reference_contract"]["padded_vocab_size"]):
                         raise ValueError("training source or padded vocabulary differs from shared cache")
                 write_json(Path(spec["output_dir"]) / "evidence.json", evidence)
+            if chain:
+                chain.setup(effective)
             pending["previous_commit"] = time.perf_counter()
             ready_metrics = {}
             if spec.get("mode") in P3_MODES:
@@ -256,7 +263,17 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         start = time.perf_counter()
         samples = []
         bound.arguments["forward_step_func"] = observe_forward(bound.arguments["forward_step_func"], samples)
-        if donor and (recovery or iteration + 1 in (5, 6, 7)):
+        if chain:
+            state = bound.arguments.get("recovery_step_state")
+            pending["chain_state"] = state
+            watch = state is not None and state.timings_ns["donor"]
+            restore_sync = chain.observe_sync(bound.arguments["config"]) if watch else None
+            try:
+                result = original(*bound.args, **bound.kwargs)
+            finally:
+                if restore_sync:
+                    restore_sync()
+        elif donor and (recovery or iteration + 1 in (5, 6, 7)):
             with donor.observe(iteration + 1):
                 result = original(*bound.args, **bound.kwargs)
         else:
@@ -272,7 +289,13 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                                recovery=recovery, skipped=bool(result[1]))
         recorder.emit("step_end", **pending["step"])
         pending["step"]["samples"] = samples
+        if chain:
+            loss = result[0].get("lm loss")
+            pending["step"].update(loss=float(loss.detach().item()) if loss is not None else None,
+                                   donor=bool(watch), compute_start_s=start)
         return result
+    if chain:
+        step.chain = chain
     space["train_step"] = step
 
     log = space["training_log"]
@@ -292,17 +315,21 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         if state is not None:
             import torch
             from megatron.training import get_args
+            if chain and chain.idle and chain.last_injected == iteration:
+                chain.timer.join()
             now = time.perf_counter()
             # Commit-to-commit includes data, host and optimizer overhead. Synchronous
             # save following the previous commit is timed independently.
             wall = now - pending["previous_commit"]
-            if spec.get("mode") == "t0-14b":
+            if spec.get("mode") == "t0-14b" or chain:
                 state.update(interval_start_s=pending["previous_commit"], interval_end_s=now)
             recorder.emit("commit", **dict(state, duration_s=wall - pending["saved_s"]), commit_interval_s=wall,
                           train_step_s=state["duration_s"], consumed_samples=int(get_args().consumed_train_samples),
                           peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                           **({"peak_reserved_bytes": torch.cuda.max_memory_reserved()}
-                             if spec.get("mode") in P3_MODES else {}))
+                             if spec.get("mode") in P3_MODES or chain else {}))
+            if chain:
+                chain.commit(state, pending.pop("chain_state"), pending["previous_commit"], now)
             pending.update(previous_commit=now, saved_s=0.0, step=None)
             if spec.get("mode") == ATOMIC and rank == 0 and iteration == spec["train_iters"]:
                 write_json(Path(attempt["directory"]) / "terminal_commit.json", {"iteration": iteration}, fsync=True)
@@ -333,7 +360,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         def injection(event):
             pending["fault"] = True
             pending["fault_iteration"] = event.iteration
-            event_id = next(e["event_id"] for e in spec["faults"] if e["iteration"] == event.iteration)
+            event_id = chain.number - 1 if chain else next(
+                e["event_id"] for e in spec["faults"] if e["iteration"] == event.iteration)
             if spec.get("mode") == ATOMIC:
                 print(f"atomic256 recovery event {event_id}", flush=True)
             recorder.emit("fault_start", iteration=event.iteration, event_id=event_id)
@@ -483,6 +511,11 @@ def main() -> None:
         try:
             runpy.run_path(str(script), run_name="__main__")
         finally:
+            if spec["mode"] == "chain":
+                from hcu_megatron.features_manager.nonuniform.chain_table import \
+                    finish_chain_shadow
+
+                finish_chain_shadow()
             if donor:
                 donor.publish_ready(recorder)
         recorder.emit("process_complete")

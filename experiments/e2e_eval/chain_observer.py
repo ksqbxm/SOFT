@@ -1,0 +1,228 @@
+"""One process group generation at a time. All elapsed times are rank-local."""
+import json
+import statistics
+import threading
+import time
+from pathlib import Path
+
+from config import digest, read_json
+
+
+def next_window(durations, final):
+    """Return None to keep sampling or the reference median at a closed window."""
+    if len(durations) < 5:
+        return None
+    if len(durations) < 10 and statistics.pstdev(durations) > .03 * statistics.mean(durations):
+        return None
+    return -1.0 if final else statistics.median(durations)
+
+
+def check_initial(rows, hashes):
+    """Fail before the first fault on missing, duplicated, shuffled or corrupted input."""
+    if len(hashes) < 20:
+        raise ValueError("missing shared cache hashes")
+    for i in range(20):
+        batch = sorted(s for rank in rows for s in rank[i])
+        if ([s[0] for s in batch] != list(range(i*128, (i+1)*128)) or digest(batch) != hashes[i]
+                or any(rank[i] != sorted(rank[i]) for rank in rows)):
+            raise ValueError(f"shared t0 sample mismatch at step {i+1}")
+
+
+class ChainObserver:
+    """Schedule frozen offsets and select common window boundaries using the surviving store."""
+
+    def __init__(self, spec, recorder, space):
+        self.table = read_json(spec["env"]["SOFT_CHAIN_TABLE"])
+        if digest(self.table) != spec["table_digest"]:
+            raise ValueError("decision table changed after validation")
+        self.events = self.table["events"]
+        self.leader = min(self.events[-1]["active_ranks"])
+        self.rec = recorder
+        self.space = space
+        self.hashes = read_json(Path(spec["output_dir"]) / "shared_samples.json")["batch_sha256"]
+        self.initial, self.durations = [], []
+        self.number = 0
+        self.next_iteration = 20
+        self.last_injected = None
+        self.done = False
+        self.idle = False
+        self.grad = None
+        if max(e["predicted_recovery_peak_bytes"] for e in self.events) > recorder.runtime_identity["memory_bytes"]:
+            raise ValueError("transient recovery prediction exceeds device capacity")
+
+    def setup(self, args):
+        """Capture the agent's live store before the first membership transition."""
+        import torch
+
+        if (args.timing_log_level or args.overlap_grad_reduce or args.global_batch_size != 128
+                or args.micro_batch_size != 1 or args.padded_vocab_size != 152576
+                or getattr(args, "nonuniform_parallel_profile_timers", False)
+                or args.sequence_parallel or args.recovery_mtti_seconds != self.table["mtti_s"]):
+            raise ValueError("effective chain settings differ from the measured workload")
+        if self.table.get("calibration_digest") and digest(args.recovery_calibration_data) != self.table["calibration_digest"]:
+            raise ValueError("runtime calibration does not match the path")
+        self.store = torch.distributed.PrefixStore(
+            "chain-window", torch.distributed.distributed_c10d._get_default_store())
+        torch.cuda.reset_peak_memory_stats()
+
+    def _boundary(self, iteration, value):
+        key = f"window-{iteration}"
+        if self.rec.rank == self.leader:
+            self.store.set(key, str(value or 0.))
+        answer = float(self.store.get(key))
+        if answer < 0:
+            self.done = True
+        elif answer > 0:
+            self.reference = answer
+            self.next_iteration = iteration
+
+    def _check_initial(self):
+        inputs = [r["stages"][0]["ranks"][0] for r in self.table["initial_layout"]["replicas"]]
+        if self.rec.rank in inputs:
+            self.store.set(f"input-{self.rec.rank}", json.dumps(self.initial))
+        if self.rec.rank == self.leader:
+            rows = [json.loads(self.store.get(f"input-{r}")) for r in inputs]
+            check_initial(rows, self.hashes)
+            self.rec.emit("chain_t0_verified", steps=20, samples=2560)
+        self.initial.clear()
+
+    def _signal(self):
+        self.injection = time.perf_counter()
+
+    def _start_timer(self):
+        self.started = time.perf_counter()
+        self.injection = None
+        self.timer = threading.Timer(self.current["offset"] * self.reference, self._signal)
+        self.timer.start()
+
+    def _publish_signal(self, prefix):
+        self.timer.join()
+        self.rec.emit("chain_fault", iteration=self.last_injected, fault_index=self.number,
+                      reference_step_s=self.reference, injection_s=self.injection,
+                      actual_offset_s=self.injection-self.started, prefix_microbatches=prefix,
+                      exit_ready_s=time.perf_counter(), requested_offset=self.current["offset"])
+
+    def before_iteration(self, iteration, scheduled, model, optimizer, config, forward, iterator,
+                         schedule, groups, p2p, args):
+        """Run real uncommitted work up to the cooperative fault cut, never a partial optimizer update."""
+        import torch
+        from megatron.core.tensor_parallel.random import (_get_all_rng_states,
+                                                          _set_all_rng_states)
+
+        if iteration != self.next_iteration:
+            return None
+        self.current = self.events[self.number]
+        self.number += 1
+        self.last_injected = iteration + 1
+        self.next_iteration = None
+        self.durations.clear()
+        self.idle = not self.current["active_victims"]
+        self._start_timer()
+        if self.idle:
+            # No training process owns a failed device. Time the signal in the ordinary step.
+            return None
+        # Drain a bounded 1F1B prefix before exiting any rank. A hard exit inside
+        # an RCCL call would strand its peers. Measure drain from the real timer
+        # signal, including overshoot, and replay the uncommitted batch after migration.
+        rng = _get_all_rng_states()
+        n = max(1, int(self.space["get_num_microbatches"]() * self.current["offset"]))
+        for chunk in model:
+            chunk.zero_grad_buffer()
+        optimizer.zero_grad()
+        runtime = self.space["get_active_nonuniform_parallel_runtime"]()
+        runtime.advance_membership_epoch(step=iteration)
+        finalize = config.finalize_model_grads_func
+        try:
+            # No cross-replica gradient commit for the interrupted prefix.
+            config.finalize_model_grads_func = None
+            schedule(forward_step_func=forward, data_iterator=iterator, model=model, num_microbatches=n,
+                     seq_length=args.seq_length, micro_batch_size=1, decoder_seq_length=args.decoder_seq_length,
+                     forward_only=False, adjust_tensor_shapes_fn=None, force_all_reduce=False,
+                     p2p_communicator=p2p, pg_collection=groups)
+            torch.cuda.synchronize()
+        finally:
+            config.finalize_model_grads_func = finalize
+            _set_all_rng_states(*rng)
+        self.timer.join()
+        torch.distributed.barrier(device_ids=[torch.cuda.current_device()])
+        self._publish_signal(n)
+        return scheduled
+
+    def observe_sync(self, config):
+        """Enclose the actual exposed gradient exchange, as in sync14 with overlap off."""
+        import torch
+        from megatron.core.nonuniform_parallel import NonuniformParallelRuntime
+
+        finalize = config.finalize_model_grads_func
+        finish = NonuniformParallelRuntime._finish_ready_sync_plans
+        begin = torch.cuda.Event(enable_timing=True)
+        stop = torch.cuda.Event(enable_timing=True)
+
+        def enter(*a, **kw):
+            self.grad = [time.perf_counter_ns(), begin]
+            begin.record()
+            return finalize(*a, **kw)
+
+        def leave(runtime):
+            result = finish(runtime)
+            if self.grad and len(self.grad) == 2:
+                stop.record()
+                self.grad.extend((time.perf_counter_ns(), stop))
+            return result
+
+        config.finalize_model_grads_func = enter
+        NonuniformParallelRuntime._finish_ready_sync_plans = leave
+
+        def restore():
+            config.finalize_model_grads_func = finalize
+            NonuniformParallelRuntime._finish_ready_sync_plans = finish
+
+        return restore
+
+    def recovery(self, state, start, end):
+        """Separate nested abort from training group wall. All timestamps are local."""
+        t = state.timings_ns
+        if t["donor"]:
+            if not self.grad or len(self.grad) != 4:
+                raise RuntimeError("missing donor gradient exchange")
+            a, begin, b, stop = self.grad
+            stop.synchronize()
+            self.rec.emit("recovery_diagnostic_span", iteration=self.last_injected, name="donor_grad_sync",
+                          start_ns=a, end_ns=b, gpu_wait_ms=begin.elapsed_time(stop), host_wait_ms=(b-a)/1e6)
+            self.grad = None
+        abort = (t["abort_end_ns"] - t["abort_start_ns"]) / 1e9
+        self.rec.emit("chain_recovery", fault_index=self.number, detect_s=t["decision_start_ns"]/1e9-self.injection,
+                      abort_s=abort, decide_s=(t["decision_end_ns"]-t["decision_start_ns"])/1e9,
+                      world_rebuild_s=(t["world_end_ns"]-t["world_start_ns"])/1e9,
+                      group_build_s=(t["groups_end_ns"]-t["world_end_ns"])/1e9-abort,
+                      state_transfer_s=t["transfer_ns"]/1e9, barrier_s=t["barrier_ns"]/1e9,
+                      recovery_step_wall_s=end-start, recovery_start_s=start, recovery_end_s=end,
+                      timings_ns=t)
+
+    def commit(self, step, state, start, end):
+        """Update the synchronized schedule after the commit timestamp."""
+        import torch
+
+        i = step["iteration"]
+        if step["skipped"]:
+            raise RuntimeError(f"skipped chain step {i}")
+        if i <= 20:
+            self.initial.append(step["samples"])
+            self.durations.append(end-start)
+            if i == 20:
+                self._check_initial()
+                self._boundary(i, statistics.median(self.durations[3:]))
+        elif i == self.last_injected:
+            if self.idle:
+                from hcu_megatron.features_manager.nonuniform.chain_table import \
+                    record_chain_idle
+
+                self._publish_signal(0)
+                record_chain_idle(self.number)
+            else:
+                self.recovery(state, step["compute_start_s"], end)
+        elif i >= self.last_injected + 3:
+            self.durations.append(end-start)
+            if len(self.durations) >= 5:
+                self._boundary(i, next_window(self.durations, self.number == len(self.events)))
+        torch.cuda.reset_peak_memory_stats()

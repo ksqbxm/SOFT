@@ -2293,14 +2293,22 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
             rank_active=False,
         )
 
+    chain = getattr(train_step, "chain", None)
     reconfigure_nonuniform_parallel_process_groups(
         old_runtime.topology, target_topology, force_recreate=True,
         sequence_parallel=getattr(args, "sequence_parallel", None),
+        **({"timings_ns": recovery_timings_ns} if chain else {}),
     )
     recovery_group = get_or_create_nonuniform_parallel_group(
         tuple(repaired_layout.active_ranks),
         namespace=_ACTIVE_PROCESS_GROUP_NAMESPACE,
     )
+    if chain:
+        recovery_timings_ns.update(
+            decision_start_ns=decision_start, decision_end_ns=decision_end,
+            world_start_ns=world_start, world_end_ns=world_end, groups_end_ns=time.perf_counter_ns(),
+            transfer_ns=0, donor=0,
+        )
     rebuild_set: frozenset[int] = frozenset()
     if decision.planner_microbatch_plans:
         raise RuntimeError('normal recovery cannot use a donor-only microbatch plan')
@@ -2363,11 +2371,17 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
                 "wave_sync_store": torch.distributed.distributed_c10d._get_default_store().clone(),
                 "wave_sync_ranks": tuple(sorted(repaired_layout.active_ranks)),
             }
+        transfer_start = time.perf_counter_ns()
         launch_async_segments(transfer_handle, {DONOR}, **wave_sync_kwargs)
         normal_microbatch_plan = repaired_layout.microbatch_plan(
             target_runtime.metadata.stage_rank.replica_id, args.micro_batch_size
         )
         transfer_handle.wait()
+        if chain:
+            recovery_timings_ns.update(
+                donor=int(not rebuild_local_state and transfer_handle.phase_has_local_work),
+                transfer_ns=time.perf_counter_ns()-transfer_start,
+            )
         _log_nonuniform_parallel_recovery_event(
             "donor_complete",
             iteration=iteration,
@@ -2387,8 +2401,11 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
                         for rank in replica.ranks
                     )
                 )
+            transfer_start = time.perf_counter_ns()
             launch_async_segments(transfer_handle, {SELF, INTRA_REPLICA}, **wave_sync_kwargs)
             transfer_handle.wait()
+            if chain:
+                recovery_timings_ns["transfer_ns"] += time.perf_counter_ns()-transfer_start
             from megatron.core.tensor_parallel.random import (
                 _get_all_rng_states, _set_all_rng_states)
 
@@ -2462,7 +2479,10 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
     )
     # The first unconsumed window uses the permanent split on every replica.
     # Complete migration and verify the new sync plan before training resumes.
+    barrier_start = time.perf_counter_ns()
     _nonuniform_parallel_recovery_barrier(tuple(repaired_layout.active_ranks), recovery_group)
+    if chain:
+        recovery_timings_ns["barrier_ns"] = time.perf_counter_ns()-barrier_start
     get_rerun_state_machine().set_reduction_group(recovery_group)
     get_timers().set_barrier_group(recovery_group)
     old_runtime.release_grad_sync_plan()
@@ -2899,6 +2919,7 @@ def train(
             cuda_graph_warmup_steps=args.cuda_graph_warmup_steps,
             use_single_mempool=config.cuda_graph_use_single_mempool,
         )
+    chain = getattr(train_step, "chain", None)
     nonuniform_parallel_prototype_events = ()
     nonuniform_parallel_prototype_event_index = 0
     recovery_step_state = None
@@ -2935,7 +2956,10 @@ def train(
         from hcu_megatron.features_manager.nonuniform.nonuniform_recovery_engine import \
             install_recovery_engine
 
-        install_recovery_engine(args=args, runtime=recovery_runtime)
+        if chain:
+            install_recovery_engine(args=args, runtime=recovery_runtime, model=model)
+        else:
+            install_recovery_engine(args=args, runtime=recovery_runtime)
 
     def get_e2e_base_metrics():
         """Get base metrics values for one-logger to calculate E2E tracking metrics."""
@@ -3025,7 +3049,7 @@ def train(
 
     # Run training iterations till done.
     buffered_rollouts = None
-    while iteration < args.train_iters:
+    while iteration < args.train_iters and not (chain and chain.done):
         if args.profile and (
             len(args.profile_ranks) == 0 or torch.distributed.get_rank() in args.profile_ranks
         ):
@@ -3058,7 +3082,19 @@ def train(
             # for the duration of timeout
             update_pg_timeout(timedelta(seconds=args.distributed_timeout_seconds_after_init))
         nonuniform_parallel_fault_event = None
-        if nonuniform_parallel_prototype_event_index < len(nonuniform_parallel_prototype_events):
+        if chain:
+            if iteration == chain.next_iteration:
+                scheduled = nonuniform_parallel_prototype_events[chain.number]
+                nonuniform_parallel_fault_event = chain.before_iteration(
+                    iteration, dataclasses.replace(scheduled, iteration=iteration), model, optimizer,
+                    config, forward_step_func, train_data_iterator, forward_backward_func,
+                    pg_collection, p2p_communicator, args,
+                )
+                if nonuniform_parallel_fault_event is not None:
+                    nonuniform_parallel_fault_event = dataclasses.replace(
+                        nonuniform_parallel_fault_event, kill_ranks=tuple(chain.current["active_victims"])
+                    )
+        elif nonuniform_parallel_prototype_event_index < len(nonuniform_parallel_prototype_events):
             scheduled = nonuniform_parallel_prototype_events[nonuniform_parallel_prototype_event_index]
             if scheduled.iteration == iteration:
                 nonuniform_parallel_prototype_event_index += 1
@@ -3114,6 +3150,11 @@ def train(
             model_pg_collection = recovery_result.model_pg_collection
             recovery_step_state = recovery_result.recovery_step_state
             if not recovery_result.rank_active:
+                if chain and args.rank == 0:
+                    from hcu_megatron.features_manager.nonuniform.chain_table import \
+                        park_chain_controller
+
+                    park_chain_controller()
                 _terminate_nonuniform_parallel_prototype_rank()
                 break
             if install_recovery_state is not None:
@@ -3354,7 +3395,7 @@ def train(
             if recovery_step_state.role is not RecoveryStepRole.NORMAL:
                 num_microbatches = get_num_microbatches()
             recovery_step_state = None
-            recovery_peak_memory_pending = True
+            recovery_peak_memory_pending = not chain
 
         # Use iteration_sequences as batch_size for floating point operations
         batch_size = iteration_sequences

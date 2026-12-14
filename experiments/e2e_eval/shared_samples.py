@@ -17,7 +17,7 @@ TOKENIZER_SHA256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492
 def applies(spec):
     """Include initial and recovered 14B evaluation layouts, independent of live DP."""
     return (spec["method"] == "soft" and spec["model_name"] == "14b" and spec["gbs"] == GBS
-            and (spec["model"]["tp"], spec["model"]["pp"]) == (8, 4))
+            and (spec.get("mode") == "chain" or (spec["model"]["tp"], spec["model"]["pp"]) == (8, 4)))
 
 
 def sha(path):

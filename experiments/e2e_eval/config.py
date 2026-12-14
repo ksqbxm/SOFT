@@ -213,8 +213,42 @@ def spec_ranges(spec):
     return initial_layer_ranges(spec["model"])
 
 
+def chain_spec(run: Path, table: dict, library: Path) -> dict:
+    """Derive an elastic schedule. Iterations here are lower bounds before CV extensions."""
+    smoke = table["sequence_id"] == "smoke"
+    dims = dict(MODELS["14b"], **(dict(layers=8, tp=4, pp=2) if smoke else dict(tp=8, pp=4)))
+    world = 16 if smoke else 256
+    if (table["initial_layout"] != layout(dims, world, gbs=128) or table["budget_gib"] != 30.6
+            or table["gbs"] != 128 or table["mtti_s"] not in (600, 1200)
+            or bool(table["calibration_digest"]) == smoke):
+        raise ValueError("invalid chain topology or calibration")
+    events = table["events"]
+    faults = [dict(event_id=i, iteration=20+8*i, kill_ranks=e["failed_ranks"], offset=e["offset"])
+              for i, e in enumerate(events)]
+    spec = dict(schema_version=SCHEMA_VERSION, run_id=run.name, method="soft", model_name="14b",
+                model=dims, world_size=world, gbs=128, repeat_id=0, mode="chain", case_id=table["sequence_id"],
+                seed=1234, faults=faults, checkpoint_interval=0, train_iters=20+13*len(events),
+                recompute=True, image=IMAGE, env=dict(ENV, SOFT_CHAIN_TABLE=str(run / "table.json")),
+                output_dir=str(run), recovery_mtti_seconds=table["mtti_s"], recovery_calibration_root=str(library),
+                recovery_calibration_mode="build" if smoke else "require", overlap_grad_reduce=False,
+                diagnostic=False, index_cache_policy="build", table_digest=digest(table),
+                initial_layer_ranges=initial_layer_ranges(dims))
+    if not smoke:
+        spec["env"]["SOFT_CHAIN_NODE0_RECEIPT"] = str(
+            Path(INDEX_CACHE).parent / "soft_chain_20261214_p1/node0-check/verified.json")
+    spec["contract"] = contract(spec)
+    spec["config_id"] = digest(spec)
+    return spec
+
+
 def validate_spec(spec: dict, *, historical: bool = False) -> None:
     """Check batch, head, layer and fault invariants without GPU imports."""
+    if spec["mode"] == "chain":
+        run = external_dir(spec["output_dir"])
+        table = read_json(run / "table.json")
+        if spec != chain_spec(run, table, Path(spec["recovery_calibration_root"])):
+            raise ValueError("chain spec differs from its frozen table")
+        return
     atomic = spec["mode"] == ATOMIC
     m, world = spec["model"], spec["world_size"]
     feasibility = spec["mode"] in P3_MODES
@@ -452,6 +486,8 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
         args += [f"--{key}", str(value)]
     if spec["recompute"]:
         args += ["--recompute-granularity", "full", "--recompute-method", "uniform", "--recompute-num-layers", "1"]
+    if spec["mode"] == "chain" and spec["world_size"] == 16:
+        args += ["--make-vocab-size-divisible-by", "256"]
     if spec["mode"] == ATOMIC:
         args += ["--lr-decay-iters", "18"]
     if spec["method"] == "soft":
@@ -534,7 +570,8 @@ def validate_train_argv(spec: dict, args: list[str]) -> None:
         i = options.index(key)
         value = args[i].split("=", 1)[1] if "=" in args[i] else (args[i + 1] if i + 1 < len(args) else None)
         if value != expected or (key == "--recovery-calibration-mode" and formal
-                                 and spec["mode"] not in P3_MODES and value != "require"):
+                                 and spec["mode"] not in P3_MODES and value != "require"
+                                 and not (spec["mode"] == "chain" and spec["world_size"] == 16 and value == "build")):
             raise ValueError(f"{key} conflicts with the evaluation spec")
 
 

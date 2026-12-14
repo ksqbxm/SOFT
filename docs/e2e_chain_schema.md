@@ -1,0 +1,67 @@
+# 链式分段测量 v1
+
+## 交接与验收
+
+每条连续训练路径只对应一个目录。交接 `chain_summary.json` 和完整的 `measurements/`，另附对应的冻结故障序列。原始大日志保留在运行目录。失败时另外附上报错 rank 的日志片段。所有秒数以秒为单位，CV 和故障比例为小数，显存为字节，时钟为进程内单调时钟。
+
+在 SOFT 工作树根目录执行下面的 CPU 命令。第一条构造 16 卡、2 次故障的合成证据，第二条校验回传的单条路径目录。自测故意设置第 2 次在线决策不同，并触发一次 CV 延长。它没有运行训练。可在 `--self-test` 后加一个尚不存在的目录保存夹具。
+
+```bash
+python3 -B experiments/e2e_eval/chain_report.py --self-test
+python3 -B experiments/e2e_eval/chain_report.py RUN
+```
+
+SOFT 在 `measurements/` 下保留如下复算材料。
+
+| 文件 | 内容 |
+| --- | --- |
+| `events.jsonl` | 原始逐卡记录，按 rank 文件合并。跨卡的行顺序没有时间含义。每行有 rank、clock_id、attempt 和 event。 |
+| `decision_table.json` | T3 决策表，含冻结事件、初始布局、校准摘要和各次预测值。 |
+| `shared_samples.json` | 共享缓存目录、cache.json 摘要和期望逐批摘要。 |
+| `online/K.json` | 第 K 次故障的后台在线重算和实际执行的离线布局。 |
+
+校验器先检查汇总字段和公式，再对 SOFT 使用上述材料从头复算，并要求与汇总一致。解析失败、缺失证据、OOM、跳步、样本不符、时间或峰值异常均不得算作成功。不会补零或跳过失败后继续生成测量。除明确注明为 SOFT 专用的底层证据外，比较系统沿用以下时间、单位、样本和恢复损失定义，各自标明策略、控制面及可用的诊断字段。
+
+## 汇总与时间轴
+
+| 字段 | 语义 |
+| --- | --- |
+| `schema_version`、`system`、`model`、`sequence_id` | 版本 1、系统、模型和故障序列。 |
+| `world_size`、`gbs`、`mtti_s`、`budget_gib` | 初始卡数、全局批量、决策间隔先验及稳态显存预算。物理 rank 始终等于 8 × node_index + local_gpu，故障卡不修复。 |
+| `initial_layout` | 每个 replica 有 replica_id、num_microbatches 和 stages。每段含 tp_size、物理 ranks 和左闭右开 layers 区间。每个副本覆盖全部层，MBS 1 时所有副本 microbatch 之和等于 GBS。 |
+| `sequence_sha256`、`calibration_digest`、`table_sha256`、`cache_sha256` | 序列、标定、路径和共享样本标识。SOFT 的标定和决策表用排序键的规范 JSON 摘要，缓存取 cache.json 文件的 SHA-256。缩小版先验冒烟实验没有标定摘要。 |
+| `clock_rank`、`clock_id` | 选末次事件后仍活动的最小物理 rank，要求从第一步至末步使用同一进程时钟。禁止用不同卡的时间戳相减。 |
+| `t0`、`steps`、`faults` | 初始 20 步统计、按提交顺序排列的所有步、按事件顺序排列的故障记录。 |
+| `status`、`planned_faults`、`failed_fault_index`、`failure_reason`、`errors` | 正常为 ok，失败为 failed 或 oom。故障编号从 1 开始，启动失败或无法定位时为 null。失败保留已核实的完整步和已收集的原始记录。 |
+| `total_samples`、`total_wall_s` | 所有已核实提交的样本数之和，及首步开始至末次已核实提交的时长，含恢复和等待。失败时仅为已验证前缀。没有完整步时墙钟为空。 |
+
+`steps[]` 的 `iteration` 从 1 开始，`start_s` 和 `end_s` 为训练就绪或上次提交至本次提交，差值为 `duration_s`。不附加跨卡计时屏障。每步保留 `loss_by_rank`，`loss` 取报告 lm loss 的最小物理 rank（`loss_rank`），`loss_agrees` 标识所有已观测值是否相等。
+
+`sample_start` 从零开始，`samples` 为本步提交量。SOFT 的 14B 训练读取统一缓存，预取和故障中止的未提交前缀均不算已消费样本。第一次故障前，`chain_t0_verified` 必须证明前 20 步的 2,560 条 ID 与内容已经逐批核对，汇总端对包括恢复步在内的每次提交再复核一次。各输入端在本地保持顺序，合并后按全局 ID 排序检查完整连续区间和 `batch_sha256`，成功才置 `batch_verified`。摘要格式见 [共享缓存交接说明](handoff_shared_samples14.md)。
+
+## 每次故障
+
+- `fault_index`、`failed_ranks`、`positions`、`active_victims`、`idle_victims`、`cumulative_lost`、`lost_fraction` 记录本次与累计的物理损失。B 序列有 18 次事件，丢 32 卡。
+- `iteration` 是该事件的首个提交步。`offset` 是冻结的步内比例，`reference_step_s` 是上一段稳态中位数。逻辑信号由本地定时器按二者乘积触发，保留 `injection_s` 和相对定时器开始的 `actual_offset_s`。SOFT 执行真实但未提交的前反向前缀，`prefix_microbatches` 记录本地数量。为避免半途退出导致其他卡阻塞于集合通信，进程在安全点才退出。保留 `exit_ready_s`，从信号到该点的等待计入检测。该方式不模拟通信调用中途被强杀。
+- `strategy`、`layout`、`active_ranks`、`idle_ranks`、`mtti_s`、`predicted_step_s` 和 T3 原始成本项随事件保存。SOFT 按表执行。`online` 保留在线重算的 elapsed、状态、在线布局和执行布局，`online_match` 按完整布局及成员和分配逐项比较。重算失败保留差异，不改变已经执行的路径。
+- `phases` 含 `detect_s`、`abort_s`、`decide_s`、`world_rebuild_s`、`group_build_s`、`state_transfer_s`、`barrier_s`、`recovery_step_wall_s`。均取同一个幸存者，状态搬运指本卡可观测的传输。在线重算不计入查表决策。`wall_minus_phase_sum_s` 为恢复墙钟减去这些阶段之和，可能含未标记时间或阶段重叠，保留符号。
+- `donor_wait_by_rank_s` 为各实际 donor 的梯度同步 GPU 暴露时间，`donor_grad_wait_s` 取最大值。包含同步本身的通信，属于恢复步内的诊断子区间，不另加到墙钟。没有 donor 时为 null。
+- `capacity_bytes` 是各卡实测硬件容量。SOFT 放行要求各事件的 `predicted_recovery_peak_bytes` 不超过硬件，稳态预测距 30.6 GiB 至少 1 GiB。`t0.peak` 以及每次事件的 `recovery_peak`、`aftershock_peak`、`steady_peak` 分别覆盖初始窗口、事件首步、后两步和稳态。按每次提交重置分配器计数器。每窗含 `by_rank` 中所有活动卡的 allocated_bytes、reserved_bytes 以及 `max_allocated_bytes`、`allocated_rank`、`max_reserved_bytes`、`reserved_rank`。并列取最小物理 rank。
+
+## 窗口和计费
+
+`windows.raw_steps_s` 保存完整原始步长，`all`、`from_2`、`from_4` 分别给出全窗口、第 2 至末步、第 4 至末步的 n、median_s、cv 和 samples_per_s。CV 使用总体标准差除以均值，吞吐用 GBS 除以中位数。t0 以第 4 至 20 步为稳态。每次事件从恢复提交步重新编号。第 2、3 步为余波，保留但不用于稳态估计。第 4 至 8 步先取 5 步，若 CV 大于 3% 则每次增加 1 步至达标或满 10 步，`cv_extended` 和 `high_cv` 分别标明是否延长、最终是否仍超限。正常两次注入相隔 8 个提交步，延长时按实际步数顺延。
+
+`t_k` 保存最终 5 至 10 步的原始时间，`observed_step_s` 为中位数。恢复成本使用实测吞吐，保持以下原始量。
+
+```text
+Q_post          = GBS / observed_step_s
+R_wall_s        = 事件首个有效提交的 end_s − injection_s
+G_rec           = 该次提交实际核实的有效样本数
+R_eq_base_s     = max(0, R_wall_s − G_rec / Q_post)
+aftershock_s    = 之后两个提交的 duration_s
+aftershock_excess_s[i] = max(0, aftershock_s[i] − observed_step_s)
+R_eq_s          = R_eq_base_s + sum(aftershock_excess_s)
+```
+
+若所有目标卡本来已闲置，仍记录一次 `idle_only` 事件和同样的统计窗口。事件首步为普通提交，计入总样本量。没有恢复过程，因此恢复阶段、G_rec 和恢复损失均为零。窗口中的普通波动仍保留，计费时不作为故障余波。

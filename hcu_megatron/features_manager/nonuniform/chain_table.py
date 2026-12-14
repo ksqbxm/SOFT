@@ -1,0 +1,132 @@
+"""Install the exact T3 path once, separately observing the bounded online choice."""
+import json
+import os
+import subprocess
+import sys
+from dataclasses import asdict
+from datetime import timedelta
+from pathlib import Path
+
+import torch.distributed as dist
+from megatron.core.nonuniform_parallel_layout import (NonuniformParallelLayout,
+                                                      migration_is_feasible)
+from megatron.core.nonuniform_parallel_recovery_policy import (
+    RecoveryAction, RecoveryDecision)
+from megatron.core.recovery_decision.stack import _model_fingerprint
+
+from experiments.e2e_eval.config import digest, read_json
+
+# The subprocess owns no device or process group. Keep the logical training
+# ranks fixed even when c10d WORLD compacts the backend ranks after each fault.
+_worker = None
+_control = None
+
+
+def validate_table(table, initial, args, faults, capacity):
+    """Reject a stale calibration, source, schedule or unsafe path before t0."""
+    library = getattr(args, "recovery_calibration_data", None)
+    if (table["initial_layout"] != initial.to_dict() or table["mtti_s"] != args.recovery_mtti_seconds
+            or table["budget_gib"] != 30.6 or table["gbs"] != args.global_batch_size
+            or table["model_fingerprint"] != _model_fingerprint(args)
+            or table["calibration_digest"] != (digest(library) if library else None)
+            or not table["events"] or len(table["events"]) != len(faults)):
+        raise ValueError("T3 table and live model, calibration or schedule disagree")
+    source = initial
+    choices = {}
+    for i, (row, fault) in enumerate(zip(table["events"], faults), 1):
+        failed = frozenset(fault.kill_ranks)
+        previous = frozenset(source.active_ranks)
+        victims = previous & failed
+        if (not row["feasible"] or row["fault_index"] != i or set(row["failed_ranks"]) != failed
+                or sorted(victims) != row["active_victims"] or 0 in failed
+                or not row["headroom_gib"] >= 1 or not 0 < row["predicted_recovery_peak_bytes"] <= capacity):
+            raise ValueError(f"invalid or unsafe T3 event {i}")
+        target = NonuniformParallelLayout.from_dict(row["layout"])
+        active = frozenset(target.active_ranks)
+        if (target.to_dict() != row["layout"] or target.num_layers != source.num_layers
+                or target.total_num_microbatches != source.total_num_microbatches
+                or not active <= (previous - victims) or sorted(active) != row["active_ranks"]
+                or (not victims and source.to_dict() != row["layout"])
+                or not migration_is_feasible(source, previous - active)):
+            raise ValueError(f"invalid T3 physical target or missing donor at fault {i}")
+        if victims:
+            choices[victims] = (i, source, target)
+        source = target
+    return choices, min(source.active_ranks)
+
+
+def install(args, layout, faults, schema, capacity, hbm):
+    """Initialize the observer on a rank that remains live to the end of this path."""
+    global _control, _worker
+    path = Path(os.environ["SOFT_CHAIN_TABLE"])
+    table = read_json(path)
+    args._chain_targets, coordinator = validate_table(table, layout, args, faults, capacity)
+    _control = dist.PrefixStore("nu-chain/", dist.distributed_c10d._get_default_store())
+    if args.rank != coordinator:
+        return
+    fields = ("num_layers hidden_size num_attention_heads num_query_groups ffn_hidden_size kv_channels "
+              "padded_vocab_size seq_length decoder_seq_length global_batch_size micro_batch_size "
+              "recompute_granularity sequence_parallel use_flash_attn fp32_residual_connection bf16 fp16 "
+              "timing_log_level overlap_grad_reduce recovery_mtti_seconds").split()
+    job = dict(table=table, args={k: getattr(args, k) for k in fields if hasattr(args, k)}, hbm=hbm,
+               library=getattr(args, "recovery_calibration_data", None) or {},
+               schema=[[asdict(k), asdict(v)] for k, v in schema.items()], out=str(path.parent / "online"))
+    _worker = subprocess.Popen(
+        [sys.executable, "-B", "-m", "experiments.e2e_eval.planner_cpu.recovery_decision.online"],
+        env=dict(os.environ, ROCR_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="", CUDA_VISIBLE_DEVICES="",
+                 OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1"),
+        close_fds=True, stdin=subprocess.PIPE, text=True, encoding="utf-8")
+    _worker.stdin.write(json.dumps(job) + "\n")
+    _worker.stdin.flush()
+
+
+def _notify(index):
+    if _worker is not None:
+        _worker.stdin.write(f"{index}\n")
+        _worker.stdin.flush()
+
+
+def record_chain_idle(fault_index):
+    """Record the no-op for an event whose positions are already inactive."""
+    _notify(fault_index)
+
+
+def park_chain_controller():
+    """Keep the node-zero agent alive even if all its training workers retire."""
+    _control.wait(["complete"], timedelta(hours=8))
+
+
+def finish_chain_shadow():
+    """Drain remaining CPU comparisons outside the measured chain, then release rank zero."""
+    global _worker
+    if _worker is not None:
+        try:
+            _notify(0)
+            _worker.stdin.close()
+            if _worker.wait(timeout=60):
+                raise RuntimeError("CPU chain observer failed")
+        finally:
+            if _worker.poll() is None:
+                _worker.kill()
+                _worker.wait()
+            _worker = None
+            _control.set("complete", "1")
+
+
+def lookup(source, failed, args, store):
+    """Check live membership and unanimous table selection before old WORLD teardown."""
+    failed = frozenset(failed)
+    index, expected, target = args._chain_targets[failed]
+    members = sorted(set(source.active_ranks) - failed)
+    # PrefixStore is scoped to this epoch. Include retiring ranks in agreement.
+    value = digest([index, source.to_dict(), target.to_dict()])
+    store.set(f"choice/{args.rank}", value if source.to_dict() == expected.to_dict() else "invalid")
+    if args.rank == members[0]:
+        ok = all(store.get(f"choice/{rank}").decode() == value for rank in members)
+        store.set("confirmed", "1" if ok else "0")
+    if store.get("confirmed") != b"1":
+        raise RuntimeError(f"T3 decision/source disagreement at fault {index}")
+    _notify(index)
+    retired = tuple(sorted({r.replica_id for r in source.replicas} - {r.replica_id for r in target.replicas}))
+    # RECONFIGURE already includes the no-rebuild retirement path and handles mixed node failures.
+    return RecoveryDecision(RecoveryAction.RECONFIGURE, source, target, failed, retired, f"T3 table event {index}")

@@ -137,6 +137,10 @@ def decide_recovery_via_store(source_layout, failed_ranks, model, args, store):
         NonuniformParallelLayout, ParameterSemanticId, ReplicaMicrobatchPlan)
     from megatron.core.nonuniform_parallel_migration import ParameterSpec
 
+    if hasattr(args, "_chain_targets"):
+        from .chain_table import lookup
+
+        return lookup(source_layout, failed_ranks, args, store)
     _check_surviving_coverage(source_layout, frozenset(failed_ranks))
     members = sorted(set(source_layout.active_ranks) - set(failed_ranks))
     rank = args.rank
@@ -288,28 +292,12 @@ def _planner_inputs(source_layout, failed, args):
 
 
 def _planner_decision(source_layout, failed, args, param_schema, budget_ms):
-    from megatron.core.recovery_decision.compiler import decide
-    from megatron.core.recovery_decision.search import SearchConfig
+    from megatron.core.recovery_decision.online import bounded_search
 
     stack, library_data, calibration_note = _planner_inputs(source_layout, failed, args)
-    decision = decide(
-        source=source_layout,
-        failed_ranks=failed,
-        param_schema=param_schema,
-        model_dims=stack.model_dims,
-        gbs=args.global_batch_size,
-        mbs=args.micro_batch_size,
-        qmodel=stack.qmodel,
-        rmodel=stack.rmodel,
-        hazard=stack.hazard,
-        bw_lb=stack.bw_lb,
-        legal_tps=stack.legal_tps,
-        hbm_bytes_per_gpu=_planner_hbm_limit(library_data),
-        stage_memory_bytes=_memory_estimator(args, source_layout, library_data),
-        config=SearchConfig(
-            budget_ms=budget_ms, max_evaluations=DEFAULT_MAX_EVALUATIONS, calibration=calibration_note,
-        ),
-        ranks_per_node=stack.qmodel.node_size, materialize_plan=False,
+    decision = bounded_search(
+        source_layout, failed, args, param_schema, stack, library_data,
+        budget_ms, _planner_hbm_limit(library_data), calibration_note,
     )
     if not decision.ok:
         print(json.dumps(dict(event="recovery_search", failed_ranks=sorted(failed),
@@ -357,7 +345,7 @@ def _scheduled_faults(args) -> tuple:
     return tuple(getattr(elastic, "faults", ()) or ())
 
 
-def install_recovery_engine(*, args, runtime):
+def install_recovery_engine(*, args, runtime, model=None):
     """Startup seam: validate the scheduled fault chain, install the engine.
 
     Returns ``(engine, artifacts)`` mirroring the pre-rebuild contract the
@@ -439,6 +427,16 @@ def install_recovery_engine(*, args, runtime):
                 f"survivors of the previous fault: {unknown}"
             )
         survivors -= failed
+    if os.environ.get("SOFT_CHAIN_TABLE"):
+        from .chain_table import install
+
+        # ParameterSpec encodes logical shapes, not TP-local sizes. Capture
+        # the live schema once, with every owner still present, before t0.
+        schema = _param_schema_from_model(layout, args.rank, model)
+        capacity = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+        install(args, layout, faults, schema, capacity, min(_planner_hbm_limit(library), 30.6 * 2**30))
+        print(f"recovery engine: T3 table, bounded CPU shadow, scheduled_faults={len(faults)}", flush=True)
+        return ENGINE_PLANNER, None
     print(
         f"recovery engine: planner (inline compile, cold-start) "
         f"scheduled_faults={len(faults)}",

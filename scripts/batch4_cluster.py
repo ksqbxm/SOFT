@@ -167,7 +167,7 @@ class Collection:
             print("TRUE_IDLE", self.job, self.nodes, flush=True)
             write_json(self.root / "source.json", dict(source=source_identity(), nodes=self.nodes))
 
-    def step(self, count, log, *command, env=None, timeout=1200):
+    def step(self, count, log, *command, env=None, timeout=1200, cpus=None):
         hosts = ",".join(self.nodes[:count])
         name = f"soft-b4-{self.job}-{len(self.plan)}"
         variables = dict(ENV, BATCH4_HOSTS=hosts)
@@ -189,6 +189,8 @@ class Collection:
                 "scripts/batch4_cluster.py", "worker", *map(str, command)]
         if variables.get("ROCR_VISIBLE_DEVICES") == "":
             argv.insert(1, "--gres=none")
+        if cpus:
+            argv.insert(1, f"--cpus-per-task={cpus}")
         self.plan.append(dict(log=str(log), argv=argv))
         if not self.dry:
             log.parent.mkdir(exist_ok=True, parents=True)

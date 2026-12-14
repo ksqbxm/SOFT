@@ -24,10 +24,12 @@ from .planner_cpu.nonuniform_parallel_migration import (ParameterSpec,
                                                         param_schema_digest)
 from .planner_cpu.recovery_decision import stack as engine
 from .planner_cpu.recovery_decision.compiler import decide
+from .planner_cpu.recovery_decision.rmodel import migration_bytes_by_phase
 from .planner_cpu.recovery_decision.search import SearchConfig
 
 GIB = 2**30
 BUDGET = 30.6
+HARDWARE_BYTES = 64_000_000_000  # Nominal DCU capacity. The launcher also checks the actual cards.
 MTTIS = (300, 600, 1200, 1800, 3600)
 SEQUENCES = ("A-11", "A-22", "A-33", "B-11")
 EXPECTED = {"14b": (40, 1140), "32b": (2, 64)}
@@ -119,6 +121,55 @@ def load_library(path: Path) -> dict:
     return data
 
 
+def _recovery_peak(source, target, schema, best, estimator):
+    """Estimate each survivor's live bytes across transfer, installation and normal training.
+
+    The asynchronous 64 MiB waves retain payloads until a phase's wait. Charge all sends
+    and receives (including potential direct views), but release them between phases.
+    The winning folded plan represents one decoder layer per interval of joint cuts.
+    """
+    def local_params(layout):
+        result = {}
+        for replica in layout.replicas:
+            for stage in replica.stages:
+                count = sum(
+                    math.prod(spec.logical_shape) // (1 if spec.partition_dim is None else stage.tp_size)
+                    for key, spec in schema.items()
+                    if (key.component == "decoder" and stage.layer_start <= key.layer_id < stage.layer_end)
+                    or (key.component == "embedding" and stage.layer_start == 0)
+                    or (key.component in ("output", "final_norm") and stage.layer_end == layout.num_layers)
+                )
+                result.update(dict.fromkeys(stage.tp_ranks, count))
+        return result
+
+    cuts = sorted({cut for obj in (source, target) for replica in obj.replicas for stage in replica.stages
+                   for cut in (stage.layer_start, stage.layer_end)})
+    widths = {lo: hi - lo for lo, hi in zip(cuts, cuts[1:])}
+    plan = best.migration_plan
+    weights = {s.semantic_id: widths[s.semantic_id.layer_id] for s in plan.segments
+               if s.semantic_id.component == "decoder"}
+    traffic = migration_bytes_by_phase(plan, weights)
+    old, new = local_params(source), local_params(target)
+    ranks = {}
+    for replica in target.replicas:
+        rebuilt = replica.replica_id not in best.healthy_ids
+        for stage in replica.stages:
+            steady = math.ceil(estimator.for_replica_stage(stage, replica))
+            for rank in stage.tp_ranks:
+                prior = old[rank] * 18
+                install = new[rank] * 18 if rebuilt else 0
+                targets = new[rank] * 14 if rebuilt else 0
+                buffers = max((int(sum(phase.get(rank, {}).values())) for phase in traffic.values()), default=0)
+                peak = max(steady, prior + targets + max(install, buffers))
+                ranks[rank] = dict(peak_bytes=peak, old_state_bytes=prior, new_state_bytes=install,
+                                   transfer_targets_bytes=targets, transfer_buffers_bytes=buffers,
+                                   steady_bytes=steady)
+    peak = max(item["peak_bytes"] for item in ranks.values())
+    winners = sorted(r for r, info in ranks.items() if info["peak_bytes"] == peak)
+    return dict(predicted_recovery_peak_bytes=peak, recovery_peak_ranks=winners,
+                recovery_peak_components=ranks[winners[0]], recovery_headroom_bytes=HARDWARE_BYTES - peak)
+
+
 def _select(source, victims, schema, args, library, memory, budget):
     stack = engine._cold_start_stack(args, survivors=len(source.active_ranks) - len(victims))
     if library:
@@ -165,6 +216,7 @@ def _select(source, victims, schema, args, library, memory, budget):
     return result.new_layout, dict(
         status="selected", strategy=selected["kind"], evaluated=out.evaluated, truncated=out.truncated,
         predicted_peak_bytes=selected["predicted_peak_bytes"],
+        **_recovery_peak(source, result.new_layout, schema, out.best, memory),
         online_budget_ms=engine.DEFAULT_BUDGET_MS if len(victims) == 1 else engine.MULTI_FAULT_BUDGET_MS,
         **out.certificate(stack.hazard.h(0)),
         **{k: selected[k] for k in ("Q", "R", "J", "predicted_step_s", "Q_components", "R_components")},
@@ -180,15 +232,25 @@ def _memory(target, estimator, budget):
                 predicted_peak_gib=peak / GIB, headroom_gib=budget - peak / GIB)
 
 
-def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, library: dict) -> dict:
+def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, library: dict, *,
+           smoke: bool = False) -> dict:
     """Walk one sequence. A failure closes only this path. No later event is silently removed."""
-    if (model == "14b") != bool(library):
+    if smoke:
+        if model != "14b" or pp != 2 or library:
+            raise ValueError("expected scaled 14B smoke without library")
+    elif (model == "14b") != bool(library):
         raise ValueError("14B requires a library, 32B uses only priors")
     args = model_args(model, mtti)
+    if smoke:
+        args.num_layers = 8
+        raw = layout(dict(MODELS[model], layers=8, tp=4, pp=pp), 16, gbs=128)
+        source = NonuniformParallelLayout.from_dict(raw)
+    else:
+        source = initial_layout(model, pp)
     schema = parameter_schema(args)
-    source = initial_layout(model, pp)
     events = []
-    path = dict(model=model, tp=8, pp=pp, dp=32 // pp, gbs=128, mtti_s=mtti, budget_gib=budget,
+    path = dict(model=model, tp=4 if smoke else 8, pp=pp, dp=len(source.replicas), layers=args.num_layers,
+                gbs=128, mtti_s=mtti, budget_gib=budget, hardware_bytes=HARDWARE_BYTES,
                 sequence_id=sequence["sequence_id"], initial_layout=source.to_dict(), events=events,
                 calibration="14b_e1" if library else "uncalibrated_prior",
                 calibration_digest=digest(library) if library else None,
@@ -197,7 +259,7 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
                 offline_evaluation_cap=engine.DEFAULT_MAX_EVALUATIONS, offline_deadline_ms=None)
     if model == "32b":
         path["prediction_reliability"] = "unreliable_uncalibrated_32b"
-    alive = set(range(256))
+    alive = set(source.active_ranks)
     for event in sequence["events"]:
         failed = set(event["failed_ranks"])
         if not failed or not failed <= alive:
@@ -227,6 +289,12 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
                 raise ValueError("inconsistent peak, Q, J or predicted step")
             row.update(layout=target.to_dict(), active_ranks=sorted(active), idle_ranks=sorted(alive - active),
                        microbatches=[r.num_microbatches for r in target.replicas], **peaks)
+            if not victims:
+                # No active worker failed. The interrupted step is actually a normal step.
+                peak = math.ceil(peaks["predicted_peak_bytes"])
+                row.update(predicted_recovery_peak_bytes=peak, recovery_peak_ranks=peaks["peak_ranks"],
+                           recovery_peak_components=dict(steady_bytes=peak, peak_bytes=peak),
+                           recovery_headroom_bytes=HARDWARE_BYTES - peak)
             if row["headroom_gib"] < 0:
                 raise ValueError("selected layout exceeds the requested cap")
         source = target
@@ -240,7 +308,12 @@ def _summary(path, file, verified):
     blocked = [e["fault_index"] for e in events
                if any(r == 0 or (r < 8 and not verified) for r in e["failed_ranks"])]
     low = [e["fault_index"] for e in events if e["feasible"] and e["headroom_gib"] < 1]
+    transient = [e["fault_index"] for e in events if e["feasible"] and e["recovery_headroom_bytes"] < 0]
     return dict(
+        rank0_idle_events=[e["fault_index"] for e in events if 0 in e.get("idle_ranks", [])],
+        recovery_overflow_events=transient,
+        max_recovery_peak_bytes=max((e["predicted_recovery_peak_bytes"] for e in events if e["feasible"]),
+                                    default=None),
         max_gap=max((e["optimality_gap"] for e in events if e.get("optimality_gap") is not None), default=None),
         unproven_events=[e["fault_index"] for e in events if e.get("proven_optimal") is False],
         file=file, sequence_id=path["sequence_id"], pp=path["pp"], mtti_s=path["mtti_s"],
@@ -250,7 +323,7 @@ def _summary(path, file, verified):
         predicted_peak_gib=worst and worst["predicted_peak_gib"], min_headroom_gib=worst and worst["headroom_gib"],
         worst_fault_index=worst and worst["fault_index"], low_headroom_events=low,
         runtime_blocked_events=blocked, runtime_launchable=not blocked,
-        feasible=failure is None, gate_ok=failure is None and not blocked and not low,
+        feasible=failure is None, gate_ok=failure is None and not blocked and not low and not transient,
     )
 
 

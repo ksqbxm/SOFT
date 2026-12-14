@@ -85,6 +85,8 @@ def finish(run, attempt, history, exit_code, *, exhausted=False):
     """A process exit is raw evidence; only the verified measurement decides success."""
     write_json(run / "execution.json", dict(attempt=attempt, history=history,
                exit_code=exit_code, exhausted=exhausted))
+    if (run / "table.json").is_file():
+        return dict(run_dir=str(run), status="exited" if exit_code == 0 else "failed", exit_code=exit_code)
     return outcome(run)
 
 
@@ -110,12 +112,16 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
     if (not atomic and (not jobid or not nodelist)) or timeout <= 0:
         raise ValueError("jobid, nodelist and positive timeout required")
     # Dry runs can be rendered on Windows without Slurm or cluster paths.
-    placeholders = dry_run and (atomic or not shutil.which("scontrol"))
+    placeholders = dry_run and (atomic or spec["mode"] == "chain" or not shutil.which("scontrol"))
     if not dry_run:
         for path in (ROOT, spec_path, run):
             if not path.is_relative_to(Path("/public/home/qianyj1")):
                 raise ValueError(f"cluster code/config/output must be under the configured shared mount: {path}")
-        run.mkdir(parents=True, exist_ok=False)
+        if spec["mode"] == "chain":
+            if {f.name for f in run.iterdir()} != {"table.json"}:
+                raise FileExistsError(f"chain output must be fresh: {run}")
+        else:
+            run.mkdir(parents=True, exist_ok=False)
         from shared_samples import CACHE, applies, verify
 
         if applies(spec):

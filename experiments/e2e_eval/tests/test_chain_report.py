@@ -1,0 +1,116 @@
+"""CPU synthetic chain checks for normal, mismatched, idle-only and interrupted paths."""
+import json
+
+import pytest
+
+from experiments.e2e_eval.chain_report import (_cost, aggregate, synthetic,
+                                               validate, verify)
+from experiments.e2e_eval.config import read_json
+
+
+def test_cpu_chain(tmp_path):
+    run = tmp_path / "chain"
+    report = synthetic(run)
+    assert report["status"] == "ok" and report["total_samples"] == 37 * 128
+    t0 = report["t0"]["windows"]
+    assert [t0[key]["n"] for key in ("all", "from_2", "from_4")] == [20, 19, 17]
+    assert t0["from_4"]["cv"] == 0
+    first, second = report["faults"]
+    assert first["online_match"] and not second["online_match"]
+    assert first["donor_grad_wait_s"] == .1
+    assert first["R_wall_s"] == 6.5 and first["R_eq_base_s"] == 4.5
+    assert first["R_eq_s"] == pytest.approx(5.1)
+    assert first["recovery_peak"]["allocated_rank"] == 15
+    assert first["steady_peak"]["max_allocated_bytes"] == 115
+    assert second["cv_extended"] and len(second["t_k"]) == 6
+    assert not second["high_cv"]
+    first["R_eq_s"] += .1
+    with pytest.raises(ValueError, match="recovery loss"):
+        validate(report)
+    with (run / "measurements/events.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write("{}\n")
+    with pytest.raises(ValueError, match="per-rank"):
+        verify(run)
+
+
+def test_idle_and_cv_limit():
+    steps = [dict(duration_s=1.0, samples=128) for _ in range(13)]
+    steps[3]["duration_s"] = 3.
+    with pytest.raises(ValueError, match="missing CV"):
+        _cost(steps[:8], 0, 128, True)
+    idle = _cost(steps, 0, 128, True)
+    assert idle["G_rec"] == idle["R_eq_s"] == 0
+    assert idle["cv_extended"] and idle["high_cv"]
+    with pytest.raises(ValueError, match="unnecessary CV"):
+        _cost([steps[0]] * 9, 3.0, 128, False)
+
+
+@pytest.mark.parametrize("change", ["sample", "rank", "clock", "peak", "online"])
+def test_invalid_evidence(tmp_path, change):
+    run = tmp_path / "chain"
+    synthetic(run)
+    table = read_json(run / "measurements/decision_table.json")
+    path = run / "attempts/0/events/rank-0.jsonl"
+    rows = list(map(json.loads, path.read_text().splitlines()))
+    step = next(r for r in rows if r["event"] == "commit" and r["iteration"] == 21)
+    if change == "sample":
+        step["samples"][0][2] = "0" * 64
+    elif change == "rank":
+        rows.remove(step)
+    elif change == "clock":
+        step["interval_end_s"] += 5
+    elif change == "peak":
+        step["peak_reserved_bytes"] = 100 * 2**30
+    else:
+        table["events"][0]["layout"]["replicas"][0]["stages"][0]["ranks"].reverse()
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert aggregate(run, table)["status"] == "failed"
+
+
+def test_oom_keeps_last_verified_steps(tmp_path):
+    run = tmp_path / "chain"
+    synthetic(run)
+    table = read_json(run / "measurements/decision_table.json")
+    for path in (run / "attempts/0/events").glob("*.jsonl"):
+        rows = list(map(json.loads, path.read_text().splitlines()))
+        live = [r for r in rows if r.get("iteration", 0) < 29 or r["event"] == "chain_fault"]
+        if path.name == "rank-0.jsonl":
+            live.append(dict(event="error", rank=0, attempt=0, clock_id="synthetic-0",
+                             status="oom", message="allocator failed"))
+        path.write_text("".join(json.dumps(r) + "\n" for r in live))
+    failure = aggregate(run, table, "launch failed")
+    assert failure["status"] == "oom" and failure["failed_fault_index"] == 2
+    assert failure["total_samples"] == 28 * 128 and len(failure["faults"]) == 1
+    with pytest.raises(ValueError, match="stopped"):
+        verify(run)
+
+
+def test_idle_only_is_an_ordinary_commit(tmp_path):
+    run = tmp_path / "chain"
+    synthetic(run)
+    table = read_json(run / "measurements/decision_table.json")
+    first, second = table["events"]
+    second.update(layout=first["layout"], active_ranks=first["active_ranks"], idle_ranks=[],
+                  active_victims=[], idle_victims=[10], failed_ranks=[10], status="idle_only", strategy="unchanged",
+                  positions=[dict(node_index=1, local_gpu=2)])
+    online = dict(online_match=True, status="idle_only", online_layout=first["layout"],
+                  executed_layout=first["layout"], online_elapsed_s=0.)
+    (run / "online/2.json").write_text(json.dumps(online))
+    records = run / "attempts/0/events"
+    for rank in first["active_ranks"]:
+        path = records / f"rank-{rank}.jsonl"
+        rows = list(map(json.loads, path.read_text().splitlines()))
+        if rank == 9:
+            clone = map(json.loads, (records / "rank-2.jsonl").read_text().splitlines())
+            rows.extend(dict(r, rank=9, clock_id="synthetic-9") for r in clone if r.get("iteration", 0) >= 29)
+        for r in rows:
+            if r.get("iteration") == 29:
+                r.update(donor=False, recovery=False, prefix_microbatches=0)
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows if not (
+            r["event"] == "chain_recovery" and r["fault_index"] == 2
+            or r["event"] == "recovery_diagnostic_span" and r["iteration"] == 29)))
+    result = aggregate(run, table)
+    assert result["status"] == "ok", result.get("failure_reason")
+    assert result["total_samples"] == 37 * 128
+    event = result["faults"][1]
+    assert event["R_eq_s"] == event["G_rec"] == 0 and event["donor_grad_wait_s"] is None

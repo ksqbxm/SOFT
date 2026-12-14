@@ -388,6 +388,7 @@ def reconfigure_nonuniform_parallel_process_groups(
     *,
     force_recreate: bool = False,
     sequence_parallel: bool | None = None,
+    timings_ns: dict[str, int] | None = None,
 ) -> None:
     """Replace cached process groups whose topology membership changed.
 
@@ -435,8 +436,11 @@ def reconfigure_nonuniform_parallel_process_groups(
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
             if thread.is_alive():
                 raise RuntimeError("retired process group abort exceeded 25s before rebuild")
+        abort_end = time.perf_counter_ns()
+        if timings_ns is not None:
+            timings_ns.update(abort_start_ns=abort_start, abort_end_ns=abort_end)
         print(json.dumps(dict(event="recovery_abort_join", start_ns=abort_start,
-                              end_ns=time.perf_counter_ns())), flush=True)
+                              end_ns=abort_end)), flush=True)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
     # Match the parallel-used probe on an unbound RCCL WORLD. A bound
