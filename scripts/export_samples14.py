@@ -17,9 +17,7 @@ from experiments.e2e_eval.shared_samples import (CACHE, COLUMNS, COUNT, GBS,
                                                  VOCAB, sha, verify, witness)
 from scripts import batch4_cluster as cluster
 
-BUILD = CACHE.with_name(CACHE.name + "_build_r2")
-PENDING = CACHE.with_name(CACHE.name + ".partial_r2")
-OLD = RUNS / "soft_chain_20261214_t0_14b/t0-14b"
+T0 = "soft_chain_20261214_t0_14b"
 TOKEN_FILES = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "added_tokens.json", "special_tokens_map.json")
 
 
@@ -88,26 +86,80 @@ def validate_rows(arrays, count):
     return total
 
 
-def compare_events(events, arrays, steps):
-    """Compare every committed sample, independent of the physical replica assignment."""
-    seen, changes = set(), []
+def build_paths(number):
+    """Controller and worker must agree on one revision, including its staging directory."""
+    if number < 3:
+        raise ValueError("reserved sample export revision")
+    return (CACHE.with_name(f"{CACHE.name}_build_r{number}"),
+            CACHE.with_name(f"{CACHE.name}.partial_r{number}"))
+
+
+def next_revision():
+    """Skip abandoned attempts, including ones that ended after only the preview."""
+    number = 3
+    while True:
+        build, pending = build_paths(number)
+        if not os.path.lexists(pending) and not any(
+                os.path.lexists(str(build) + suffix + archive)
+                for suffix in ("", "_preview") for archive in ("", ".tar.gz", ".tar.gz.sha256")):
+            return number
+        number += 1
+
+
+def read_t0(events):
+    """Validate the success receipt and all 20 global batches before building any arrays."""
+    receipt = read_json(events.with_name("t0.json"))
+    expected = dict(status="ok", model="14b", gbs=GBS, steps=20, samples=20*GBS)
+    if not isinstance(receipt, dict) or any(receipt.get(k) != v for k, v in expected.items()):
+        raise ValueError("missing successful 14B t0 receipt")
+    rows = {}
     with events.open(encoding="utf-8") as stream:
         for line in stream:
             e = json.loads(line)
-            if e["event"] != "commit" or e["skipped"]:
+            if e["event"] != "commit":
                 continue
+            if e["skipped"] or e.get("recovery") or e.get("attempt", 0) != 0:
+                raise ValueError("unexpected t0 commit")
             for row in e["samples"]:
-                idx = row[0]
-                if idx in seen or not 0 <= idx < steps * GBS or idx // GBS + 1 != e["iteration"]:
-                    raise ValueError(f"invalid committed ID {idx}")
-                seen.add(idx)
-                current = witness(arrays, idx)
-                if row != current:
-                    changes.append(dict(id=idx, step=e["iteration"], old=row[1:], shared=current[1:]))
-    if len(seen) != steps * GBS:
-        raise ValueError(f"expected {steps * GBS} input witnesses, got {len(seen)}")
-    return dict(checked=len(seen), equal=len(seen)-len(changes), different=len(changes),
-                events_sha256=sha(events), changes=sorted(changes, key=lambda x: x["id"]))
+                idx, valid, checksum = row
+                if (type(idx) is not int or idx in rows or not 0 <= idx < 20 * GBS or idx // GBS + 1 != e["iteration"]
+                        or type(valid) is not int or not 0 <= valid <= SEQ or len(checksum) != 64
+                        or len(bytes.fromhex(checksum)) != 32):
+                    raise ValueError(f"invalid committed witness {idx}")
+                rows[idx] = row
+    if len(rows) != 20 * GBS:
+        raise ValueError(f"expected {20 * GBS} input witnesses, got {len(rows)}")
+    return rows
+
+
+def select_t0(explicit=None):
+    """Prefer the highest successful retry. An explicit path must pass the same checks."""
+    if explicit is not None:
+        return explicit, read_t0(explicit)
+    attempts = {1: RUNS / T0}
+    for path in RUNS.glob(T0 + "_r*"):
+        suffix = path.name[len(T0) + 2:]
+        if suffix.isdecimal() and path.is_dir():
+            attempts[int(suffix)] = path
+    for number in sorted(attempts, reverse=True):
+        for events in sorted((attempts[number] / "t0-14b").glob("**/measurements/events.jsonl")):
+            try:
+                if not events.stat().st_size:
+                    raise ValueError("empty events")
+                return events, read_t0(events)
+            except (FileNotFoundError, ValueError, KeyError, TypeError) as error:
+                print("Skipping invalid t0", events, str(error), flush=True)
+    return None, {}
+
+
+def compare_events(rows, arrays):
+    """Compare every committed sample, independent of the physical replica assignment."""
+    changes = []
+    for idx, row in sorted(rows.items()):
+        current = witness(arrays, idx)
+        if row != current:
+            changes.append(dict(id=idx, step=idx//GBS+1, old=row[1:], shared=current[1:]))
+    return dict(checked=len(rows), equal=len(rows)-len(changes), different=len(changes), changes=changes)
 
 
 def metadata(out, arrays, count, inputs, commit):
@@ -145,7 +197,7 @@ def metadata(out, arrays, count, inputs, commit):
         metadata_sha256={k: sha(out/k) for k in ("effective.json", "samples.json")}))
 
 
-def export(commit):
+def export(commit, build, out, t0_events=None):
     """Use one 192000-row request. The older t0 horizon is comparison-only."""
     import numpy as np
 
@@ -153,16 +205,18 @@ def export(commit):
 
     if any(os.environ.get(k) != "" for k in cluster.CPU_ENV):
         raise RuntimeError("export requires an isolated CPU step")
+    events, rows = select_t0(t0_events)
+    if events:
+        events_sha = sha(events)
     info = tokenizer_check(Path(TOKENIZER))
     paths = [Path(DATA + ext) for ext in (".bin", ".idx")]
     inputs = {**info["files_sha256"], **{p.name: sha(p) for p in paths}}
-    index = BUILD / "indices"
+    index = build / "indices"
     index.mkdir()
     module = prepare()
     ds = training_set(module, DATA, COUNT, index)
     if ds.config.tokenizer.vocab_size != info["vocab_size"]:
         raise ValueError("unexpected vocabulary")
-    out = PENDING
     out.mkdir()
     arrays = write_arrays(out, ds, COUNT)
     arrays.clear()
@@ -172,16 +226,12 @@ def export(commit):
     if not np.array_equal(ids, np.arange(COUNT)):
         raise ValueError("shared sample IDs are not contiguous")
     metadata(out, arrays, COUNT, inputs, commit)
-    # Check actual t0 consumption on the controller's shared filesystem.
-    events = list(OLD.glob("**/measurements/events.jsonl"))
-    if len(events) > 1:
-        raise ValueError("ambiguous historical t0 evidence")
     if events:
-        diff = compare_events(events[0], arrays, 20)
-        diff.update(status="compared", origin=str(events[0]))
+        diff = compare_events(rows, arrays)
+        diff.update(status="compared", origin=str(events), events_sha256=events_sha)
     else:
         # No historic run on this mount. Report only native-horizon differences.
-        short = training_set(module, DATA, 20 * GBS, BUILD / "short_indices")
+        short = training_set(module, DATA, 20 * GBS, build / "short_indices")
         changes = []
         for i in range(20 * GBS):
             item = short[i]
@@ -220,21 +270,31 @@ def main():
     """Render first, then run one CPU-only export and publish only after verification."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", metavar="COMMIT")
+    parser.add_argument("--t0-events", type=Path, help="explicit successful t0 measurements/events.jsonl")
     parser.add_argument("--eval-iters", choices=["0"], required=True)
     parser.add_argument("--eval-interval", choices=["100000"], required=True)
     args = parser.parse_args()
     if args.worker:
-        export(args.worker)
+        revision = int(os.environ["SOFT_SAMPLE_BUILD_REVISION"])
+        export(args.worker, *build_paths(revision), args.t0_events)
         return
     source = source_identity()
-    if source["dirty"] or os.path.lexists(CACHE) or os.path.lexists(PENDING):
+    if source["dirty"] or os.path.lexists(CACHE):
         raise SystemExit("Require a clean worktree and unused shared cache path")
     job = os.getenv("SLURM_JOB_ID") or input("Existing allocation ID: ").strip()
     if not job.isdecimal():
         raise SystemExit("Invalid allocation ID")
     cluster.NODE_COUNTS["samples14"] = cluster.CHAIN_PARTS["samples14"] = 1
+    extra = []
+    events, rows = select_t0(args.t0_events.absolute() if args.t0_events is not None else None)
+    if events:
+        print("Verified historical t0", events, "witnesses", len(rows), flush=True)
+        extra = ["--t0-events", str(events)]
+    revision = next_revision()
+    build, pending = build_paths(revision)
+    print("BUILD_DIR", build, flush=True)
     for dry in (True, False):
-        root = BUILD.with_name(BUILD.name + "_preview") if dry else BUILD
+        root = build.with_name(build.name + "_preview") if dry else build
         suite = cluster.Collection(SimpleNamespace(output=root, dry_run=dry, jobid=job,
                                                    nodelist=None, only=("samples14",)))
         cluster.dataset_preflight(suite, ("samples14",))
@@ -242,22 +302,25 @@ def main():
             print((root / "preflight/import-samples14.log").read_text(encoding="utf-8", errors="replace")[-1800:],
                   flush=True)
         suite.step(1, root / "export.log", "scripts/export_samples14.py", "--worker", source["commit"],
-                   "--eval-iters", "0", "--eval-interval", "100000", env=cluster.CPU_ENV, timeout=3600)
+                   *extra, "--eval-iters", "0", "--eval-interval", "100000",
+                   env=dict(cluster.CPU_ENV, SOFT_SAMPLE_BUILD_REVISION=str(revision)), timeout=3600)
         write_json(root / "collection.json", dict(dry_run=dry, steps=suite.plan))
         if dry:
             print("CPU preview", root, flush=True)
-    checksum = verify(PENDING)
+    checksum = verify(pending)
     if os.path.lexists(CACHE):
         raise FileExistsError(CACHE)
-    PENDING.rename(CACHE)
+    pending.rename(CACHE)
     manifest = read_json(CACHE / "manifest.json")
     print("Tokenizer comparison", manifest["tokenizer"]["identical_by_file"], "actual", manifest["tokenizer"]["path"])
     print("Epochs", manifest["megatron_epochs"], "t0", manifest["t0_comparison"])
     print("CACHE_DIR", CACHE)
     print("CACHE_JSON_SHA256", checksum)
     print("SHA256SUMS_SHA256", sha(CACHE/"SHA256SUMS"))
-    write_json(BUILD / "ckpt_handoff.json", dict(cache_dir=str(CACHE), cache_sha256=checksum,
-                                                  generator=source["commit"], sample_count=COUNT))
+    handoff = build / "ckpt_handoff.json"
+    write_json(handoff, dict(cache_dir=str(CACHE), cache_sha256=checksum,
+                             generator=source["commit"], sample_count=COUNT))
+    print("CKPT_HANDOFF", handoff)
 
 
 if __name__ == "__main__":

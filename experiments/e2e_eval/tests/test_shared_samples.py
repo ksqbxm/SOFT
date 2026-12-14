@@ -40,7 +40,7 @@ def test_cache_training_and_verification(tmp_path, monkeypatch):
 
     from scripts import sample14_dataset
 
-    count = shared.GBS
+    count = 20 * shared.GBS
     base = tmp_path / "stage"
     base.mkdir()
     out = base / "payload"
@@ -72,23 +72,20 @@ def test_cache_training_and_verification(tmp_path, monkeypatch):
     monkeypatch.setattr(export, "contract", lambda spec: dict(
         gbs=128, seed=1234, model_name="14b", split="98,1,1", tokenizer=shared.TOKENIZER,
         data_path=str(prefix)))
-    monkeypatch.setattr(export, "BUILD", base)
-    monkeypatch.setattr(export, "PENDING", out)
     monkeypatch.setattr(export, "COUNT", count)
-    monkeypatch.setattr(export, "OLD", tmp_path / "old")
+    monkeypatch.setattr(export, "RUNS", tmp_path)
     monkeypatch.setattr(export, "tokenizer_check", lambda _: dict(
         files_sha256={"tokenizer.json": shared.TOKENIZER_SHA256}, vocab_size=151669))
     monkeypatch.setattr(sample14_dataset, "prepare", lambda: None)
     monkeypatch.setattr(sample14_dataset, "training_set", training_set)
     for key in export.cluster.CPU_ENV:
         monkeypatch.setenv(key, "")
-    events = tmp_path / "old/measurements/events.jsonl"
-    events.parent.mkdir(parents=True)
-    samples = [[i, 2048, "0"*64] for i in range(count)]
-    events.write_text(json.dumps(dict(event="commit", skipped=False, iteration=1, samples=samples))+"\n")
-    compare = export.compare_events
-    monkeypatch.setattr(export, "compare_events", lambda f, a, steps: compare(f, a, 1))
-    export.export("fixture")
+    old = historical_run(tmp_path, "")
+    old.write_bytes(b"")
+    retry = historical_run(tmp_path, "_r2")
+    export.export("fixture", base, out)
+    assert read_json(out / "t0_diff.json")["origin"] == str(retry)
+    assert read_json(out / "manifest.json")["t0_comparison"]["events_sha256"] == shared.sha(retry)
     assert all(not p.stat().st_mode & stat.S_IWUSR for p in out.iterdir())
     assert read_json(out / "t0_diff.json")["different"] == count
     checksum = shared.verify(out, count)
@@ -105,19 +102,19 @@ def test_cache_training_and_verification(tmp_path, monkeypatch):
             raise AssertionError("training fell back to the short dataset")
 
     entrypoint.tag_training_samples(Train, cache)
-    batches = (torch.utils.data.default_collate([Train()[i]]) for i in range(count))
+    batches = (torch.utils.data.default_collate([Train()[i]]) for i in range(shared.GBS))
     samples = []
     for i, item in enumerate(entrypoint.consumed_batches(batches, samples)):
         assert torch.equal(item["tokens"][0], t[:-1] + i)
     expected = read_json(out / "cache.json")["batch_sha256"]
-    assert expected == [digest(samples)]
+    assert len(expected) == 20 and expected[0] == digest(samples)
     records = [dict(event="commit", attempt=0, iteration=1, rank=1, skipped=False, recovery=True,
-                    duration_s=1, commit_interval_s=1, consumed_samples=count, samples=samples)]
+                    duration_s=1, commit_interval_s=1, consumed_samples=shared.GBS, samples=samples)]
     issues = []
-    parse_logs.committed_batches(records, count, issues, expected)
+    parse_logs.committed_batches(records, shared.GBS, issues, expected)
     assert not issues
     samples[-1][-1] = "1"*64
-    parse_logs.committed_batches(records, count, issues, expected)
+    parse_logs.committed_batches(records, shared.GBS, issues, expected)
     assert "shared cache content" in issues[0]
     del cache, Train
     gc.collect()
@@ -135,3 +132,75 @@ def test_scope():
     assert shared.applies(dict(args, mode="chain"))
     assert not shared.applies(dict(args, model_name="32b"))
     assert not shared.applies(dict(args, gbs=32))
+
+
+def historical_run(root, suffix, status="ok"):
+    folder = root / (export.T0 + suffix) / "t0-14b/soft-14b-no_fault-r0/measurements"
+    folder.mkdir(parents=True)
+    write_json(folder / "t0.json", dict(status=status, model="14b", steps=20, gbs=128, samples=2560))
+    events = folder / "events.jsonl"
+    with events.open("w", encoding="utf-8") as stream:
+        for i in range(20):
+            samples = [[j, 2048, "0"*64] for j in range(i*128, (i+1)*128)]
+            stream.write(json.dumps(dict(event="commit", skipped=False, iteration=i+1, samples=samples))+"\n")
+    return events
+
+
+def test_select_t0_skips_failed_empty_and_incomplete(tmp_path, monkeypatch):
+    monkeypatch.setattr(export, "RUNS", tmp_path)
+    assert export.select_t0() == (None, {})
+    first = historical_run(tmp_path, "")
+    retry = historical_run(tmp_path, "_r2")
+    failed = historical_run(tmp_path, "_r11", "failed")
+    historical_run(tmp_path, "_r12").write_bytes(b"")
+    partial = historical_run(tmp_path, "_r13")
+    partial.write_text(partial.read_text().splitlines()[0])
+    assert export.select_t0()[0] == retry
+    assert export.select_t0(first)[0] == first
+    with pytest.raises(ValueError, match="receipt"):
+        export.select_t0(failed)
+    with pytest.raises(ValueError, match="expected 2560"):
+        export.select_t0(partial)
+    retry10 = historical_run(tmp_path, "_r10")
+    assert export.select_t0()[0] == retry10
+
+
+def test_retry_keeps_prior_builds_and_skips_stale_staging(tmp_path, monkeypatch):
+    monkeypatch.setattr(export, "CACHE", tmp_path / "cache")
+    for name in ("cache_build", "cache_build_r2", "cache.partial_r2"):
+        (tmp_path / name).mkdir()
+    assert export.next_revision() == 3
+    (tmp_path / "cache_build_r3_preview").mkdir()
+    (tmp_path / "cache.partial_r4").mkdir()
+    (tmp_path / "cache_build_r5.tar.gz.sha256").touch()
+    (tmp_path / "cache_build_r6").mkdir()
+    assert export.next_revision() == 7
+    assert export.build_paths(7) == (tmp_path / "cache_build_r7", tmp_path / "cache.partial_r7")
+    assert (tmp_path / "cache.partial_r2").is_dir()
+
+
+def test_controller_pins_retry_and_t0_before_launch(tmp_path, monkeypatch):
+    monkeypatch.setattr(export, "RUNS", tmp_path)
+    monkeypatch.setattr(export, "CACHE", tmp_path / "cache")
+    monkeypatch.setattr(export, "source_identity", lambda: dict(commit="fixture", dirty=False))
+    monkeypatch.setenv("SLURM_JOB_ID", "1234")
+    monkeypatch.setattr("sys.argv", ["export_samples14.py", "--eval-iters", "0", "--eval-interval", "100000"])
+    monkeypatch.setitem(export.cluster.NODE_COUNTS, "samples14", 1)
+    monkeypatch.setitem(export.cluster.CHAIN_PARTS, "samples14", 1)
+    (tmp_path / "cache_build_r3").mkdir()
+    selected = historical_run(tmp_path, "_r2")
+    collection = export.cluster.Collection
+
+    def preview_only(args):
+        if not args.dry_run:
+            raise RuntimeError("end of preview")
+        return collection(args)
+
+    monkeypatch.setattr(export.cluster, "Collection", preview_only)
+    with pytest.raises(RuntimeError, match="end of preview"):
+        export.main()
+    steps = read_json(tmp_path / "cache_build_r4_preview/collection.json")["steps"]
+    argv = steps[-1]["argv"]
+    assert argv[argv.index("--t0-events")+1] == str(selected)
+    assert "SOFT_SAMPLE_BUILD_REVISION=4" in argv and "--gres=none" in argv
+    assert all(argv.count(k) == 1 for k in ("--eval-iters", "--eval-interval"))

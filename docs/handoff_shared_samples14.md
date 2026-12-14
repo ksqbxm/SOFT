@@ -2,9 +2,9 @@
 
 ## 交接
 
-发布目录为 `/public/home/qianyj1/harry/lxh/e2e_runs/soft_samples_14b_s1234_n192000_v1`。请传递该绝对目录和 **cache.json 文件的 SHA-256**。控制器输出的 `CACHE_JSON_SHA256` 即该值。清单自身的 SHA-256 单独用于核对传输。发布成功后，在同级 `soft_samples_14b_s1234_n192000_v1_build_r2/ckpt_handoff.json` 也可以找到交接值。
+发布目录为 `/public/home/qianyj1/harry/lxh/e2e_runs/soft_samples_14b_s1234_n192000_v1`。请传递该绝对目录和 **cache.json 文件的 SHA-256**。控制器输出的 `CACHE_JSON_SHA256` 即该值。清单自身的 SHA-256 单独用于核对传输。发布成功后，控制器会打印 `CKPT_HANDOFF`，对应当次构建目录下的 `ckpt_handoff.json`。
 
-在干净的 SOFT 工作树上使用现有分配。先执行 `df -h /public/home/qianyj1`，确认可用空间至少 200 GB，再执行 `python3 -B scripts/export_samples14.py --eval-iters 0 --eval-interval 100000`。脚本使用 check_idle.py、预览和两次无设备 CPU 启动。第一次在真实镜像冷导入 torch、GPTDataset 和 helpers_cpp，第二次导出。两次只读挂载 /opt/hyhal，均不映射设备。保留旧构建目录，使用独立的 _build_r2 和 .partial_r2 目录。构建区、预览区、临时缓存和目标目录均不能复用。导出在独立的进程中直接加载 Megatron 的数据集模块，按需编译该工作树的 CPU 索引扩展。导出不修改共享索引。正式目录仅在逐文件复验成功后发布，文件权限 0444，目录 0555。不要在缓存目录写训练状态。验证时在目录内运行 `sha256sum -c SHA256SUMS`。
+在干净的 SOFT 工作树上使用现有分配。先执行 `df -h /public/home/qianyj1`，确认可用空间至少 200 GB，再执行 `python3 -B scripts/export_samples14.py --eval-iters 0 --eval-interval 100000`。脚本使用 check_idle.py、预览和两次无设备 CPU 启动。第一次在真实镜像冷导入 torch、GPTDataset 和 helpers_cpp，第二次导出。两次只读挂载 /opt/hyhal，均不映射设备。保留已有目录。从 r3 起自动选择可用的同一编号 N，用于 `_build_rN`、`_build_rN_preview` 和 `.partial_rN`。构建区、预览区、临时缓存和目标目录均不能复用。导出在独立的进程中直接加载 Megatron 的数据集模块，按需编译该工作树的 CPU 索引扩展。导出不修改共享索引。正式目录仅在逐文件复验成功后发布，文件权限 0444，目录 0555。不要在缓存目录写训练状态。验证时在目录内运行 `sha256sum -c SHA256SUMS`。
 
 ## 合同
 
@@ -18,4 +18,6 @@
 
 对于经 experiments/e2e_eval/launcher.py 和 entrypoint.py 启动的 14B TP8×PP4、GBS128 运行，启动前复验清单并写 shared_samples.json。训练集按全局样本 ID 读取只读行，验证和测试集不变。实际提交的输入端证据沿用原记录位置，parse_logs.py 在计时外核对每步内容和顺序。错误将导致 batch_verified 为 false。将来从其他入口发起链式运行时，也要接入同一读取器、交接值和提交检查。
 
-历史 t0 不重跑。t0_diff.json 比较 soft_chain_20261214_t0_14b/t0-14b 下 events.jsonl 中 20 步的 2560 份实际证据，没有这份文件时会明确标注 reconstructed_no_historical_events，使用原生 2560 行请求做 CPU 重建对照。仅报告差异，不修改历史测量。
+历史 t0 不重跑。导出前按重试编号从大到小检查 `soft_chain_20261214_t0_14b_rN`，最后检查原目录。只接受同一 measurements 目录内成功的 14B t0.json 与完整的 events.jsonl，要求 20 个全局批次的 2560 个样本 ID、步号和内容摘要有效。自动查找时跳过空文件、失败运行和残缺记录。没有可用证据时，原生 2560 行 CPU 重建对照标记为 `reconstructed_no_historical_events`。
+
+可用 `--t0-events /public/home/qianyj1/harry/lxh/e2e_runs/soft_chain_20261214_t0_14b_r2/t0-14b/soft-14b-no_fault-r0/measurements/events.jsonl` 指定历史记录。指定路径无效时直接报错，不切换其他运行。t0_diff.json 和 manifest.json 会记录实际选中的路径、事件文件 SHA-256 和差异统计。
