@@ -312,6 +312,10 @@ class QModel:
             ]
         return gradient_finish(layout, ready, self.workload.model_shape, self.grad_bytes_per_s, hops)
 
+    def baseline_sync_s(self, dp: int) -> float:
+        """Use the same ordinary DP exposure for every multi-replica candidate."""
+        return self.rho_sync * self.c_sync_s if dp > 1 else 0.0
+
     def step_components(self, layout: NonuniformParallelLayout) -> dict[str, float]:
         """Return additive seconds, exposing only sync beyond the slowest replica."""
         ready = self._stage_ready(layout)
@@ -319,7 +323,7 @@ class QModel:
         synced = self.synchronized_ready(layout, ready)
         finish = max(map(max, synced))
         return dict(compute_s=compute, cross_layout_sync_s=finish - compute,
-                    baseline_sync_s=self.rho_sync * self.c_sync_s, residual_s=self.t_residual_s)
+                    baseline_sync_s=self.baseline_sync_s(len(layout.replicas)), residual_s=self.t_residual_s)
 
     def t_hat(self, layout: NonuniformParallelLayout) -> float:
         """Outlet 3: full scorer T-hat (seconds)."""

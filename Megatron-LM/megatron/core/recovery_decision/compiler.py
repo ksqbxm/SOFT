@@ -102,7 +102,7 @@ def decide(
         if defer_gc:
             gc.enable()
     if outcome.best is None:
-        if outcome.truncated or not checker.context_report().ok:
+        if outcome.truncated or outcome.recovery_filtered or not checker.context_report().ok:
             return RecoveryDecision(
                 new_layout=None,
                 recovery_microbatch_plans={},

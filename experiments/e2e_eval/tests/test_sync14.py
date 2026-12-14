@@ -87,6 +87,8 @@ def test_sync14_fit_and_readback(tmp_path, monkeypatch):
         assert narrow["exposed_delta_s"] == pytest.approx(.14)
         assert narrow["step_delta_s"] == pytest.approx(.14)
         assert narrow["fitted"]["cross_layout_sync_s"] == pytest.approx(.14)
+        for row in report["summary"].values():
+            assert row["fitted"]["baseline_sync_s"] == pytest.approx(.10)
         assert report["summary"]["holdout"]["exposed_delta_s"] == pytest.approx(held - .1)
         assert report["runs"]["narrow"][0]["steps"][4]["slowest_local_s"] == pytest.approx(.74)
         bandwidths.append(data["comm"]["gradient_bytes_per_s"])
@@ -164,3 +166,55 @@ def test_resume_rejects_bad_pair_before_training(tmp_path, monkeypatch, bad):
     with pytest.raises(ValueError, match="library|rank 31|step 5"):
         probe.collect(suite)
     assert all("torchrun" not in item["argv"] for item in suite.plan)
+
+
+def test_overlap_probe_only_two_runs_and_paired_report(tmp_path, monkeypatch):
+    path = _library(tmp_path / "library", monkeypatch)
+    monkeypatch.setenv("DTK_VERSION", "test")
+    off = tmp_path / "old" / "sync14"
+    runs(off, read_json(path))
+    probe.fit(off, path.parent)
+    before = {p: p.read_bytes() for p in off.rglob("*.json")}
+    suite = cluster.Collection(SimpleNamespace(
+        dry_run=True, output=tmp_path / "new", only=("sync14",),
+        calibration_root=path.parent, overlap_control=off.parent))
+    probe.collect(suite)
+    commands = [item["argv"] for item in suite.plan]
+    assert len(commands) == 3 and commands[0][-2] == "check"
+    out = suite.root / "sync14"
+    for argv, (name, _) in zip(commands[1:], probe.REUSE, strict=True):
+        run = out / "raw" / name / "r1"
+        assert argv[argv.index("-N") + 1] == "4" and argv[argv.index("worker", argv.index("torchrun")) + 1] == str(run)
+        assert "--overlap-grad-reduce" in argv and "--nonuniform-overlap-grad-reduce" not in argv
+        assert "--timing-log-level" not in argv and "--nonuniform-parallel-profile-timers" not in argv
+        assert read_json(run / "layout.json") == probe.layout(name)
+        for rank in range(32):
+            row = read_json(off / "raw" / name / f"r1/rank-{rank}.json")
+            row["overlap_grad_reduce"] = True
+            for e in row["steps"]:
+                e.update(windows_before_finalize=0 if e["step"] == 1 else 3, windows_total=4)
+                # Simulate a shorter tail but a slower whole step under overlap.
+                e["done_s"] -= .05
+                e["step_s"] += .02
+            write_json(run / f"rank-{rank}.json", row)
+    suite.dry = False
+    suite.step = lambda *a, **kw: None
+    probe.collect(suite)
+    report = read_json(out / "report.json")
+    assert report["window"] == list(range(4, 11))
+    assert report["runs"]["narrow"]["steps"][3]["ranks_dispatching_early"] == 32
+    for name in ("control", "narrow"):
+        row = report["summary"][name]
+        assert row["on_minus_off_median"] == pytest.approx(dict(step_s=.02, exposed_s=-.05))
+        assert row["on_minus_off_r1"] == row["on_minus_off_median"]
+    assert before == {p: p.read_bytes() for p in off.rglob("*.json")}
+    assert not (out / "library").exists()
+    with pytest.raises(ValueError, match="rank 0"):
+        probe.summarize(run, name)
+    for r in range(32):
+        path = run / f"rank-{r}.json"
+        row = read_json(path)
+        row["steps"][3]["windows_before_finalize"] = 0
+        write_json(path, row)
+    probe.collect(suite)
+    assert read_json(out / "report.json")["summary"][name]["no_early_dispatch_steps"] == [4]

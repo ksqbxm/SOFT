@@ -114,13 +114,30 @@ def test_scale_preview_reserves_three_cpu_workers(tmp_path, monkeypatch):
     assert "--scale" in cmd and "--cpus-per-task=3" in cmd and "--gres=none" in cmd
 
 
-@pytest.mark.parametrize("timed", [False, True])
-def test_prefix_and_commit_hooks(tmp_path, monkeypatch, timed):
+def test_observer_checks_margin_against_actual_device(tmp_path):
+    import chain_observer as observer
+
+    table = dict(events=[dict(active_ranks=[0], predicted_recovery_peak_bytes=200)], recovery_margin_bytes=10)
+    write_json(tmp_path / "table.json", table)
+    write_json(tmp_path / "shared_samples.json", dict(batch_sha256=[]))
+    spec = dict(output_dir=str(tmp_path), env={"SOFT_CHAIN_TABLE": str(tmp_path / "table.json")},
+                table_digest=digest(table))
+    with pytest.raises(ValueError, match="safety margin"):
+        observer.ChainObserver(spec, NS(runtime_identity=dict(memory_bytes=209)), {})
+    observer.ChainObserver(spec, NS(runtime_identity=dict(memory_bytes=210)), {})
+
+
+@pytest.mark.parametrize("timed,interrupt", [(False, False), (True, False), (False, True)])
+def test_prefix_and_commit_hooks(tmp_path, monkeypatch, timed, interrupt):
     """Drive two transitions through the real recorder hooks, using a simulated rank and clocks."""
     import chain_observer as observer
     import entrypoint
     import torch
+    from megatron.core.rerun_state_machine import (RerunMode, RerunState,
+                                                   RerunStateMachine)
 
+    machine = RerunStateMachine(mode=RerunMode.VALIDATE_RESULTS)
+    machine.current_iteration = 19
     events = [dict(offset=.25, predicted_recovery_peak_bytes=200, active_victims=[13]),
               dict(offset=.6, predicted_recovery_peak_bytes=200, active_victims=[10])]
     table = dict(events=events, mtti_s=600, initial_layout=dict(replicas=[dict(stages=[dict(ranks=[1])])]))
@@ -161,7 +178,8 @@ def test_prefix_and_commit_hooks(tmp_path, monkeypatch, timed):
                         NS(_get_all_rng_states=lambda: (7,), _set_all_rng_states=restored.append))
     monkeypatch.setattr(entrypoint, "observe_forward", lambda fn, samples: samples)
     cursor = NS(duration=10. if timed else 2.)
-    space = dict(batches=batches, clock=clock, cursor=cursor, torch=torch, get_num_microbatches=lambda: 16,
+    space = dict(get_rerun_state_machine=lambda: machine, RerunMode=RerunMode,
+                 batches=batches, clock=clock, cursor=cursor, torch=torch, get_num_microbatches=lambda: 16,
                  get_active_nonuniform_parallel_runtime=lambda: NS(advance_membership_epoch=lambda **k: None))
     exec("""
 def train(): pass
@@ -191,14 +209,31 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(): pass
 
     def partial(**kw):
         assert cfg.finalize_model_grads_func is None
+        # The last pipeline stage runs loss validation even on an interrupted prefix.
+        machine.validate_result(torch.tensor(1.), rejection_func=torch.isnan, message="NaN loss",
+                                tolerance=0, fatal=True)
+        machine.is_unexpectedly_large(torch.tensor(1.), threshold=10, context="loss")
         prefix.append(kw["num_microbatches"])
+        if interrupt:
+            raise RuntimeError("prefix failed")
 
     for i in range(len(hashes)):
         state = None
         if i == controller.next_iteration:
-            controller.before_iteration(i, object(), [NS(zero_grad_buffer=lambda: None)],
-                                        NS(zero_grad=lambda: None), cfg, None, None, partial, None, None, cfg)
+            inputs = (i, object(), [NS(zero_grad_buffer=lambda: None)], NS(zero_grad=lambda: None),
+                      cfg, None, None, partial, None, None, cfg)
+            if interrupt:
+                with pytest.raises(RuntimeError, match="prefix failed"):
+                    controller.before_iteration(*inputs)
+            else:
+                controller.before_iteration(*inputs)
             assert cfg.finalize_model_grads_func == "finalize"
+            assert machine.get_mode() is RerunMode.VALIDATE_RESULTS
+            assert machine.state is RerunState.NOT_RUNNING_YET and machine.current_iteration == 19
+            assert not machine.large_value_counts and not machine.max_values
+            if interrupt:
+                assert restored == [7] and not any(e["event"] == "chain_fault" for e in emitted)
+                return
             state = NS(timings_ns=dict.fromkeys(("abort_start_ns", "abort_end_ns", "decision_start_ns",
                 "decision_end_ns", "world_start_ns", "world_end_ns", "groups_end_ns"), clock.perf_counter_ns()))
             state.timings_ns.update(donor=0, transfer_ns=0, barrier_ns=0)

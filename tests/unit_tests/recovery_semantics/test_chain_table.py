@@ -26,6 +26,7 @@ def scenario():
                 for j in range(2)]) for i in range(start, 3)])
 
     table = dict(initial_layout=layout(0), mtti_s=600, gbs=12, budget_gib=30.6,
+                 recovery_margin_bytes=2**30, recovery_limit_bytes=63 * 2**30,
                  model_fingerprint=_model_fingerprint(args), calibration_digest=None, events=[])
     faults = []
     for i, (rank, start) in enumerate(((1, 1), (2, 1), (5, 2)), 1):
@@ -55,11 +56,13 @@ def test_retired_controller_idle_victim_and_noncontiguous_ranks(tmp_path):
         source = decisions[0].target_layout
 
 
-@pytest.mark.parametrize("bad", ["margin", "peak", "library", "schedule", "source", "resurrection"])
+@pytest.mark.parametrize("bad", ["margin", "peak", "reserve", "library", "schedule", "source", "resurrection"])
 def test_reject_stale_or_unsafe_path(bad):
     table, source, args, faults = scenario()
     if bad == "margin":
         table["events"][0]["headroom_gib"] = .95
+    if bad == "reserve":
+        table["events"][0]["predicted_recovery_peak_bytes"] = 63 * 2**30 + 1
     if bad == "peak":
         table["events"][0]["predicted_recovery_peak_bytes"] = 65 * 2**30
     if bad == "library":

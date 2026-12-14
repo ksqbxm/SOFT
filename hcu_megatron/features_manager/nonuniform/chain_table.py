@@ -27,11 +27,13 @@ def validate_table(table, initial, args, faults, capacity):
     """Reject a stale calibration, source, schedule or unsafe path before t0."""
     library = getattr(args, "recovery_calibration_data", None)
     if (table["initial_layout"] != initial.to_dict() or table["mtti_s"] != args.recovery_mtti_seconds
+            or table.get("recovery_margin_bytes") != 2**30 or not table.get("recovery_limit_bytes")
             or table["budget_gib"] != 30.6 or table["gbs"] != args.global_batch_size
             or table["model_fingerprint"] != _model_fingerprint(args)
             or table["calibration_digest"] != (digest(library) if library else None)
             or not table["events"] or len(table["events"]) != len(faults)):
         raise ValueError("T3 table and live model, calibration or schedule disagree")
+    limit = min(capacity - table["recovery_margin_bytes"], table["recovery_limit_bytes"])
     source = initial
     choices = {}
     for i, (row, fault) in enumerate(zip(table["events"], faults), 1):
@@ -40,7 +42,7 @@ def validate_table(table, initial, args, faults, capacity):
         victims = previous & failed
         if (not row["feasible"] or row["fault_index"] != i or set(row["failed_ranks"]) != failed
                 or sorted(victims) != row["active_victims"] or 0 in failed
-                or not row["headroom_gib"] >= 1 or not 0 < row["predicted_recovery_peak_bytes"] <= capacity):
+                or not row["headroom_gib"] >= 1 or not 0 < row["predicted_recovery_peak_bytes"] <= limit):
             raise ValueError(f"invalid or unsafe T3 event {i}")
         target = NonuniformParallelLayout.from_dict(row["layout"])
         active = frozenset(target.active_ranks)

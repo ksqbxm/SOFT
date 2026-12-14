@@ -193,12 +193,14 @@ def _measure(summary, run, table, errors):
     for plan in table["events"]:
         k = plan["fault_index"]
         summary["failed_fault_index"] = k
+        _check(k in marks, f"missing chain_fault event at fault {k} on clock rank {clock}")
         mark = marks[k]
         begin = mark["iteration"]
         end = marks[k + 1]["iteration"] if k + 1 in marks else max(commits) + 1
         _check(begin == len(summary["steps"]) + 1, f"unexpected boundary at fault {k}")
         active = set(plan["active_ranks"])
         steps = collect(begin, end, active)
+        _check(steps, f"no committed step at fault {k}")
         idle = plan["status"] == "idle_only"
         _check(mark["requested_offset"] == plan["offset"] and (k in phases) != idle,
                f"wrong frozen offset or missing recovery timing at fault {k}")
@@ -277,7 +279,9 @@ def validate(report: dict) -> None:
                f"invalid physical victims at fault {k}")
         alive -= failed
         target = _ranks(event["layout"], gbs, layers)
-        _check(0 < event["predicted_recovery_peak_bytes"] <= min(capacity.values()) and event["headroom_gib"] >= 1,
+        margin = report.get("recovery_margin_bytes", 0)
+        _check(margin >= 0 and 0 < event["predicted_recovery_peak_bytes"] <= min(capacity.values()) - margin
+               and event["headroom_gib"] >= 1,
                f"failure of launch memory gate at fault {k}")
         _check(target <= active & alive and event["active_ranks"] == sorted(target)
                and event["idle_ranks"] == sorted(alive - target) and event["strategy"]
@@ -336,6 +340,8 @@ def _build(run, table, failure=None):
                   mtti_s=table["mtti_s"], calibration_digest=table.get("calibration_digest"),
                   sequence_sha256=table.get("sequence_sha256"), planned_faults=len(table["events"]),
                   status="ok", failed_fault_index=None, errors=[], steps=[], faults=[])
+    if "recovery_margin_bytes" in table:
+        report["recovery_margin_bytes"] = table["recovery_margin_bytes"]
     if "interval_s" in table:
         report["interval_s"] = table["interval_s"]
     try:
@@ -343,7 +349,14 @@ def _build(run, table, failure=None):
     except (OSError, ValueError, ArithmeticError, TypeError, KeyError, IndexError) as error:
         failure = f"{failure or ''} {type(error).__name__}: {error}".strip()
     if report["errors"]:
-        failure = failure or report["errors"][0]["message"]
+        causes = defaultdict(list)
+        for row in report["errors"]:
+            cause = f"{row.get('error_type', 'error')}: {row.get('message', '')}"
+            causes[cause].append(row["rank"])
+        details = [f"ranks {','.join(map(str, sorted(ranks)))} {cause}" for cause, ranks in causes.items()]
+        if failure:
+            details.append(str(failure))
+        failure = " | ".join(details)
     steps = report["steps"]
     report.update(total_samples=sum(s["samples"] for s in steps),
                   total_wall_s=steps[-1]["end_s"] - steps[0]["start_s"] if steps else None)

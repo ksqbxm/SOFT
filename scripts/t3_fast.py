@@ -72,6 +72,10 @@ def load_path(root: Path, name: str, mtti: int, library: Path | None) -> dict:
     expected = dict(model="14b", sequence_id=name, mtti_s=mtti, budget_gib=30.6, gbs=128,
                     sequence_sha256=sha, calibration_digest=calibration,
                     initial_layout=layout(dims, trace["world_size"], gbs=128))
+    if (table.get("recovery_margin_bytes") != 2**30
+            or table.get("recovery_limit_bytes") != table["hardware_bytes"] - 2**30
+            or (not smoke and table["provenance"].get("dp_gradient_sync") != "measured_dp2_constant")):
+        raise ValueError("regenerate T3 with candidate recovery limits and measured DP sync")
     if any(table.get(k) != v for k, v in expected.items()):
         raise ValueError("wrong T3 calibration, run, or initial layout")
     active = alive = set(range(trace["world_size"]))
@@ -83,7 +87,9 @@ def load_path(root: Path, name: str, mtti: int, library: Path | None) -> dict:
                 or set(row["active_victims"]) != active & victims or sorted(target) != row["active_ranks"]
                 or not target <= active & alive or row["idle_ranks"] != sorted(alive - target)
                 or sum(r["num_microbatches"] for r in row["layout"]["replicas"]) != 128
-                or row["predicted_peak_bytes"] > 29.6 * 2**30 or row["predicted_recovery_peak_bytes"] > 64_000_000_000):
+                or row["predicted_peak_bytes"] > 29.6 * 2**30
+                or row["recovery_headroom_bytes"] != table["hardware_bytes"] - row["predicted_recovery_peak_bytes"]
+                or not 0 < row["predicted_recovery_peak_bytes"] <= table["recovery_limit_bytes"]):
             raise ValueError(f"T3 gate failed at event {original['fault_index']}")
         active = target
     return table

@@ -49,8 +49,10 @@ class ChainObserver:
         self.done = False
         self.idle = False
         self.grad = None
-        if max(e["predicted_recovery_peak_bytes"] for e in self.events) > recorder.runtime_identity["memory_bytes"]:
-            raise ValueError("transient recovery prediction exceeds device capacity")
+        margin = self.table.get("recovery_margin_bytes", 0)
+        peak = max(e["predicted_recovery_peak_bytes"] for e in self.events)
+        if margin < 0 or peak + margin > recorder.runtime_identity["memory_bytes"]:
+            raise ValueError("transient recovery prediction plus safety margin exceeds device capacity")
 
     def setup(self, args):
         """Capture the agent's live store before the first membership transition."""
@@ -151,7 +153,16 @@ class ChainObserver:
         runtime = self.space["get_active_nonuniform_parallel_runtime"]()
         runtime.advance_membership_epoch(step=iteration)
         finalize = config.finalize_model_grads_func
+        machine = self.space["get_rerun_state_machine"]()
+        if machine.state is not type(machine.state).NOT_RUNNING_YET:
+            raise RuntimeError("fault prefix must start between training iterations")
+        mode = machine.get_mode()
+        counts, maxima = machine.large_value_counts, machine.max_values
         try:
+            # This schedule bypasses train_step. Use Megatron's validate-without-rerun
+            # path (fatal NaN/Inf still raise), without counting the replayed batch twice.
+            machine.set_mode(self.space["RerunMode"].DISABLED)
+            machine.large_value_counts, machine.max_values = counts.copy(), maxima.copy()
             # No cross-replica gradient commit for the interrupted prefix.
             config.finalize_model_grads_func = None
             schedule(forward_step_func=forward, data_iterator=iterator, model=model, num_microbatches=n,
@@ -160,6 +171,8 @@ class ChainObserver:
                      p2p_communicator=p2p, pg_collection=groups)
             torch.cuda.synchronize()
         finally:
+            machine.large_value_counts, machine.max_values = counts, maxima
+            machine.set_mode(mode)
             config.finalize_model_grads_func = finalize
             _set_all_rng_states(*rng)
         self.timer.join()

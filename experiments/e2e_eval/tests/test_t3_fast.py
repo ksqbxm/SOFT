@@ -8,14 +8,24 @@ from experiments.e2e_eval import chain_planner as cp
 from experiments.e2e_eval.config import IMAGE, read_json, write_json
 from experiments.e2e_eval.planner_cpu.nonuniform_parallel_migration import \
     build_migration_plan
+from experiments.e2e_eval.planner_cpu.recovery_decision.rmodel import \
+    migration_bytes_by_phase
 from experiments.e2e_eval.tests.test_chain_planner import _library
-from scripts import chain_run
+from scripts import chain_run, sync14_analysis
 from scripts import t3_fast as fast
+
+
+def test_loss_accounting_and_signed_scaling():
+    terms = sync14_analysis.breakdown(64, 8, 4, 55, 62)
+    assert terms == dict(physical=2, idle_retire_and_layout=0, cross=7, idle_equivalent=1,
+                         layout_residual=-1)
+    assert sum(terms[k] for k in ("physical", "idle_retire_and_layout", "cross")) == 64 - 55
 
 
 def test_smoke_two_rebuilds_and_payload_bounds(tmp_path):
     root = tmp_path / "smoke"
     summary = fast.run(root, None, None, True)
+    assert chain_run.JOBS == {name: (name, 600) for name in fast.FORMAL}
     assert summary["gate_ok"] and summary["event_count"] == 2
     table = fast.load_path(root, "smoke", 600, None)
     assert table["sequence_id"] == "smoke" and table["calibration_digest"] is None
@@ -31,7 +41,7 @@ def test_smoke_two_rebuilds_and_payload_bounds(tmp_path):
         assert target.replicas[1].stages != source.replicas[1].stages
         plan = build_migration_plan(source, target, schema, set(source.active_ranks) - set(target.active_ranks))
         assert any(s.source_class == "donor" for s in plan.segments)
-        traffic = cp.migration_bytes_by_phase(plan)
+        traffic = migration_bytes_by_phase(plan)
         rank = row["recovery_peak_ranks"][0]
         components = row["recovery_peak_components"]
         assert components["transfer_buffers_bytes"] == max(
@@ -99,6 +109,9 @@ def test_scale_replays_one_frozen_fault_at_each_world_size(tmp_path, monkeypatch
         assert len(source.active_ranks) == world
         assert all(rep.num_microbatches == 128 // table["dp"] for rep in source.replicas)
         row, = table["events"]
+        assert table["provenance"]["dp_gradient_sync"] == "measured_dp2_constant"
+        assert table["recovery_limit_bytes"] == cp.HARDWARE_BYTES - 2**30
+        assert row["Q_components"]["baseline_sync_s"] == (.2 if len(row["microbatches"]) > 1 else 0)
         assert row["active_victims"] == [34] and row["lost_fraction"] == 1 / world
         assert row["positions"] == [{"node_index": 4, "local_gpu": 2}]
         assert row["offset"] == trace["events"][0]["offset"]

@@ -5,17 +5,22 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from ..nonuniform_parallel_layout import (NonuniformParallelLayout,
-                                          ParameterSemanticId)
+from ..nonuniform_parallel_layout import NonuniformParallelLayout, ParameterSemanticId
 from ..nonuniform_parallel_migration import ParameterSpec, param_schema_digest
 from .compiler import decide
 from .search import SearchConfig
-from .stack import (DEFAULT_BUDGET_MS, DEFAULT_MAX_EVALUATIONS,
-                    MULTI_FAULT_BUDGET_MS, _apply_calibration_overrides,
-                    _cold_start_stack, _memory_estimator)
+from .stack import (
+    DEFAULT_BUDGET_MS,
+    DEFAULT_MAX_EVALUATIONS,
+    MULTI_FAULT_BUDGET_MS,
+    _apply_calibration_overrides,
+    _cold_start_stack,
+    _memory_estimator,
+)
 
 
-def bounded_search(source, failed, args, schema, stack, library, budget_ms, hbm, calibration):
+def bounded_search(source, failed, args, schema, stack, library, budget_ms, hbm, calibration,
+                   *, recovery_limit_bytes=None):
     """Run exactly the live planner with a finite deadline, without device imports."""
     return decide(
         source=source, failed_ranks=failed, param_schema=schema, model_dims=stack.model_dims,
@@ -23,12 +28,12 @@ def bounded_search(source, failed, args, schema, stack, library, budget_ms, hbm,
         rmodel=stack.rmodel, hazard=stack.hazard, bw_lb=stack.bw_lb, legal_tps=stack.legal_tps,
         hbm_bytes_per_gpu=hbm, stage_memory_bytes=_memory_estimator(args, source, library),
         config=SearchConfig(budget_ms=budget_ms, max_evaluations=DEFAULT_MAX_EVALUATIONS,
-                            calibration=calibration),
+                            calibration=calibration, recovery_limit_bytes=recovery_limit_bytes),
         ranks_per_node=stack.qmodel.node_size, materialize_plan=False,
     )
 
 
-def observe(source, event, args, schema, library, hbm):
+def observe(source, event, args, schema, library, hbm, *, recovery_limit_bytes=None):
     """Compare an actual lookup with an independent bounded search on its source."""
     victims = frozenset(event["active_victims"])
     report = dict(fault_index=event["fault_index"], active_victims=sorted(victims),
@@ -46,7 +51,8 @@ def observe(source, event, args, schema, library, hbm):
                 stack, library, world_size=len(layout.active_ranks), survivor_count=survivors)
         budget = DEFAULT_BUDGET_MS if len(victims) == 1 else MULTI_FAULT_BUDGET_MS
         result = bounded_search(layout, victims, args, schema, stack, library, budget, hbm,
-                                "calibration=hit" if library else "calibration=miss")
+                                "calibration=hit" if library else "calibration=miss",
+                                recovery_limit_bytes=recovery_limit_bytes)
         out = result.outcome
         report.update(status="selected" if result.ok else "failed", budget_ms=budget,
                       evaluated=out.evaluated, truncated=out.truncated,
@@ -77,7 +83,8 @@ def main() -> None:
             return
         event = table["events"][index - 1]
         source = table["initial_layout"] if index == 1 else table["events"][index - 2]["layout"]
-        result = observe(source, event, args, schema, job["library"], job["hbm"])
+        result = observe(source, event, args, schema, job["library"], job["hbm"],
+                         recovery_limit_bytes=table.get("recovery_limit_bytes"))
         result.update(param_schema_digest=actual, schema_match=actual == table.get("param_schema_digest"))
         write_json(Path(job["out"]) / f"{index}.json", result)
 

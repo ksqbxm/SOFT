@@ -37,6 +37,17 @@ def test_cpu_chain(tmp_path):
         verify(run)
 
 
+def test_recovery_gate_keeps_hardware_margin(tmp_path):
+    run = tmp_path / "chain"
+    synthetic(run)
+    table = read_json(run / "measurements/decision_table.json")
+    table["recovery_margin_bytes"] = 64 * 2**30 - 400
+    assert aggregate(run, table)["status"] == "ok"
+    assert verify(run)["recovery_margin_bytes"] == table["recovery_margin_bytes"]
+    table["recovery_margin_bytes"] += 1
+    assert "failure of launch memory gate at fault 1" in aggregate(run, table)["failure_reason"]
+
+
 def test_injection_policy_verifies_legacy_without_rewriting(tmp_path):
     run = tmp_path / "chain"
     synthetic(run)
@@ -130,6 +141,28 @@ def test_invalid_evidence(tmp_path, change):
         table["events"][0]["layout"]["replicas"][0]["stages"][0]["ranks"].reverse()
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     assert aggregate(run, table)["status"] == "failed"
+
+
+def test_prefix_failure_preserves_rank_errors_before_first_fault(tmp_path):
+    run = tmp_path / "chain"
+    synthetic(run)
+    table = read_json(run / "measurements/decision_table.json")
+    message = "validate_result should not be called outside of the forward-backward pass"
+    for path in (run / "attempts/0/events").glob("*.jsonl"):
+        rows = list(map(json.loads, path.read_text().splitlines()))
+        live = [r for r in rows if r.get("iteration", 0) <= 20]
+        rank = live[0]["rank"]
+        if rank in (12, 13):
+            live.append(dict(event="error", rank=rank, attempt=0, clock_id=live[0]["clock_id"],
+                             error_type="AssertionError", status="failed", message=message))
+        path.write_text("".join(json.dumps(r) + "\n" for r in live))
+    failure = aggregate(run, table, "launch failed")
+    assert failure["status"] == "failed" and failure["failed_fault_index"] == 1
+    assert failure["total_samples"] == 20 * 128 and failure["t0"]["batch_verified"]
+    reason = failure["failure_reason"]
+    assert reason.startswith(f"ranks 12,13 AssertionError: {message}")
+    assert "launch failed" in reason and "missing chain_fault event at fault 1" in reason
+    assert "KeyError" not in reason
 
 
 def test_oom_keeps_last_verified_steps(tmp_path):

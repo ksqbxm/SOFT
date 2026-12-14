@@ -20,7 +20,7 @@ from scripts.t3_fast import FORMAL, MTTIS, SCALE, load_path
 
 RUNS = batch.RUNS
 PROBE = RUNS / "soft_chain_20261214_p1/node0-check/verified.json"
-JOBS = {**{name: (name, 600) for name in FORMAL}, "A-22-1200": ("A-22", 1200)}
+JOBS = {name: (name, 600) for name in FORMAL}
 EVIDENCE = ["run/" + name for name in (
     "chain_summary.json", "measurements", "evidence.json", "spec.json", "provenance.json",
     "shared_samples.json", "execution.json", "failure_excerpt.json", "attempts/0/rendezvous.json")]

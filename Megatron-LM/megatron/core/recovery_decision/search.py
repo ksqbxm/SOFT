@@ -6,6 +6,7 @@ The cap-check allocator determines microbatches for every evaluated structure.
 """
 
 import itertools
+import math
 import time
 from dataclasses import dataclass, field, replace
 
@@ -24,6 +25,7 @@ from .layout_gen import layout_from_spec
 from .objective import ExponentialHazard
 from .rmodel import (
     BwTrack,
+    migration_bytes_by_phase,
     replica_time_linear,
     t_rec_capcheck,
     t_tr_cut,
@@ -45,6 +47,7 @@ class SearchConfig:
     near_tie_sigma: float = 0.0  # residual sigma; 0 disables the near-tie stop
     max_evaluations: int | None = None
     calibration: str = "unavailable"
+    recovery_limit_bytes: float | None = None
 
 
 @dataclass(frozen=True)
@@ -86,12 +89,16 @@ class SearchOutcome:
     generated: int = 0
     remaining_upper_j: float = 0.0
     stop_reason: str = ""
+    recovery_filtered: int = 0
+    min_rejected_recovery_peak_bytes: int | None = None
 
     def certificate(self, horizon):
         """Normalize J and U by the same H(0) to express both in samples/s."""
         value = self.best.j if self.best else None
         gap = None if not value else max(0., (self.remaining_upper_j - value) / value)
         return dict(generated=self.generated, stop_reason=self.stop_reason, proof_scope="template_pool",
+                    recovery_filtered=self.recovery_filtered,
+                    min_rejected_recovery_peak_bytes=self.min_rejected_recovery_peak_bytes,
                     Q_star=value / horizon if value is not None else None,
                     U=self.remaining_upper_j / horizon, remaining_upper_j=self.remaining_upper_j,
                     optimality_gap=gap, proven_optimal=bool(value and not self.truncated and gap == 0))
@@ -131,6 +138,7 @@ class RecoverySearch:
         # by (layer-free path, spec) for layer folding.
         self._alive_by_unavailable = {}
         self._plans = {}
+        self._stage_params = {}
         self._unfolded_schema = {}
         self._decoder_by_layer = {}
         for semantic, spec in param_schema.items():
@@ -268,6 +276,57 @@ class RecoverySearch:
                         schema[semantic] = self.param_schema[semantic]
                         weights[semantic] = 1
         return schema, weights
+
+    def _local_params(self, stage):
+        """Parameter count per TP rank, reusable across placements and allocations."""
+        lo, hi, tp = stage.layer_start, stage.layer_end, stage.tp_size
+        key = lo, hi, tp
+        if key not in self._stage_params:
+            self._stage_params[key] = sum(
+                math.prod(spec.logical_shape) // (1 if spec.partition_dim is None else tp)
+                for sid, spec in self.param_schema.items()
+                if (sid.component == "decoder" and lo <= sid.layer_id < hi)
+                or (sid.component == "embedding" and lo == 0)
+                or (sid.component in ("output", "final_norm") and hi == self.source.num_layers)
+            )
+        return self._stage_params[key]
+
+    def _recovery_peak(self, candidate, old_state):
+        """Bound co-resident bytes per rank using the cached, layer-folded migration.
+
+        Old training state (18 B/param) coexists with rebuilt transfer targets
+        (14 B/param) and either installation (18 B/param) or all send and
+        receive payloads of one asynchronous phase. Healthy donors keep only
+        their old state and traffic. Compare each rank with normal training too.
+        """
+        plan, weights = self._plan_for(candidate.layout)
+        traffic = migration_bytes_by_phase(plan, weights)
+        buffers = {}
+        for phase in traffic.values():
+            for rank, directions in phase.items():
+                buffers[rank] = max(buffers.get(rank, 0), int(sum(directions.values())))
+        peak, winners, components = -1, [], {}
+        for replica in candidate.layout.replicas:
+            rebuilt = replica.replica_id not in candidate.healthy_ids
+            for stage in replica.stages:
+                steady = math.ceil(self.checker.estimate_bytes(stage, replica))
+                params = self._local_params(stage) if rebuilt else 0
+                install, targets = params * 18, params * 14
+                for rank in stage.tp_ranks:
+                    prior, payload = old_state[rank], buffers.get(rank, 0)
+                    size = max(steady, prior + targets + max(install, payload))
+                    if size < peak:
+                        continue
+                    if size > peak:
+                        peak, winners = size, []
+                    if not winners or rank < first:
+                        first = rank
+                        components = dict(peak_bytes=size, old_state_bytes=prior, new_state_bytes=install,
+                                          transfer_targets_bytes=targets, transfer_buffers_bytes=payload,
+                                          steady_bytes=steady)
+                    winners.append(rank)
+        return dict(predicted_recovery_peak_bytes=peak, recovery_peak_ranks=sorted(winners),
+                    recovery_peak_components=components)
 
     def _plan_for(self, layout):
         """``(folded plan, weights)`` for ``layout``, or None if unplannable.
@@ -503,7 +562,7 @@ class RecoverySearch:
         lower = max(longest, (self.gbs // self.mbs + fill) / rate)
         # Round conservatively across the finite number of additions in a step.
         lower *= 1 - 1e-12 * (self.gbs // self.mbs + self.source.num_layers)
-        lower += self.qmodel.rho_sync * self.qmodel.c_sync_s + self.qmodel.t_residual_s
+        lower += self.qmodel.baseline_sync_s(len(spec)) + self.qmodel.t_residual_s
         recovery_lb = 0.0
         if oracle:
             # Explicit CPU universes can afford routing before simulation.
@@ -546,6 +605,10 @@ class RecoverySearch:
             outcome.elapsed_ms = (time.perf_counter() - start) * 1000
             return outcome
 
+        if config.recovery_limit_bytes is not None:
+            old_state = {rank: self._local_params(stage) * 18
+                         for replica in self.source.replicas for stage in replica.stages
+                         for rank in stage.tp_ranks}
         stream = self._templates()
         if universe is not None:
             stream = itertools.chain(stream, (("universe", spec) for spec in universe))
@@ -580,11 +643,24 @@ class RecoverySearch:
             outcome.counts_by_class[kind] += 1
             if evaluated is None:
                 continue
+            # Never let an infeasible high-J layout become the incumbent or
+            # prune the lower-ranked feasible candidates behind it.
+            recovery = {}
+            if config.recovery_limit_bytes is not None:
+                recovery = self._recovery_peak(evaluated, old_state)
+                transient = recovery["predicted_recovery_peak_bytes"]
+                if transient > config.recovery_limit_bytes:
+                    outcome.recovery_filtered += 1
+                    lowest = outcome.min_rejected_recovery_peak_bytes
+                    if lowest is None or transient < lowest:
+                        outcome.min_rejected_recovery_peak_bytes = transient
+                    continue
             layout = evaluated.layout
             peak = max((self.checker.estimate_bytes(stage, replica)
                         for replica in layout.replicas for stage in replica.stages),
                        default=None) if self.checker.stage_memory_bytes is not None else None
             outcome.candidates.append({
+                **recovery,
                 "kind": kind, "Q": evaluated.q, "R": evaluated.r, "J": evaluated.j,
                 "upper_j": upper, "MTTI": self.hazard.h(0), "calibration": config.calibration,
                 "layout": layout.to_dict(), "microbatches": evaluated.microbatches,
@@ -598,6 +674,7 @@ class RecoverySearch:
                 outcome.best = evaluated
         else:
             outcome.remaining_upper_j = 0.0
-            outcome.stop_reason = "exhausted"
+            outcome.stop_reason = ("recovery_memory_filtered"
+                                   if outcome.best is None and outcome.recovery_filtered else "exhausted")
         outcome.elapsed_ms = (time.perf_counter() - start) * 1000
         return outcome
