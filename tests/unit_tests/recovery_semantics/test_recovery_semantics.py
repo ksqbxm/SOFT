@@ -829,3 +829,26 @@ def test_real_migration_and_optimizer_landing_across_pp_scopes(
                     rtol=0,
                     atol=0,
                 )
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_refresh_only_binds_current_ddp_gradient_hooks(overlap):
+    class Wrapper:
+        def __init__(self):
+            self.ddp_config = NS(overlap_grad_reduce=overlap)
+            self.no_sync = Mock()
+
+    hooks = load_source(
+        TRAINING,
+        dict(DDP=Wrapper, megatron_FSDP=Wrapper, get_active_nonuniform_parallel_runtime=lambda: object()),
+        names={"_assert_align_grad_reduce_locked_off", "_refresh_train_step_model_hooks"},
+    )
+    args = NS(overlap_grad_reduce=overlap, align_grad_reduce=False, overlap_param_gather=False)
+    config = NS(no_sync_func=Mock(), grad_sync_func=Mock())
+    current = Wrapper()
+    hooks._refresh_train_step_model_hooks(args, config, [current])
+    assert config.no_sync_func is (current.no_sync if overlap else None)
+    assert config.grad_sync_func is None
+    current.ddp_config.overlap_grad_reduce = not overlap
+    with pytest.raises(RuntimeError, match="overlap mode"):
+        hooks._refresh_train_step_model_hooks(args, config, [current])

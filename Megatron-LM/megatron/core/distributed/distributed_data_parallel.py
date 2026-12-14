@@ -99,6 +99,7 @@ class DistributedDataParallel(_BaseDataParallel):
         self.bucket_size = self.ddp_config.bucket_size
         self.force_all_reduce = False
         self._sync_finishes = 0
+        self._discarded_prefix_step = None
         self._zero_grad_buffer_ready_for_zero_sync = False
         if isinstance(self.pp_group, list):
             pp_rank = self.pp_group[0].rank()
@@ -547,24 +548,89 @@ class DistributedDataParallel(_BaseDataParallel):
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.start_grad_sync()
 
-    def has_valid_grad_ready_count_baseline(self, expected_count: int = 1) -> bool:
-        """Require one completed sync or a complete overlap ready-count baseline."""
+    @contextmanager
+    def recovery_prefix(self, step: int):
+        """Isolate uncommitted forward/backward work from the last completed gradient sync.
 
+        The caller must drain the prefix on the device before leaving the context.
+        A prefix never contributes gradients to the optimizer or to the migration.
+        """
+        if step <= 0 or not self.has_valid_grad_ready_count_baseline():
+            raise RuntimeError(
+                f"invalid completed DDP step before fault prefix at step {step}: "
+                f"overlap={self.ddp_config.overlap_grad_reduce}, finishes={self._sync_finishes}"
+            )
+        self.zero_grad_buffer()
+        with self.no_sync():
+            yield
+        # A failed schedule or device drain cannot publish the previous step's evidence.
+        self._zero_grad_buffer_ready_for_zero_sync = False
+        if self._sync_finishes or not self._valid_recovery_buckets(expected_count=1, prefix=True):
+            raise RuntimeError(f"fault prefix at step {step} left invalid gradients or bucket work")
+        self._discarded_prefix_step = step
+
+    def has_valid_grad_ready_count_baseline(
+        self, expected_count: int = 1, *, step: int | None = None
+    ) -> bool:
+        """Check a finalized DDP step or its immediately following discarded prefix."""
+        prefix = self._discarded_prefix_step is not None
+        if prefix and (self._discarded_prefix_step != step or expected_count != 1):
+            return False
+        if self._sync_finishes != (0 if prefix else 1):
+            return False
+        return self._valid_recovery_buckets(expected_count, prefix=prefix)
+
+    def _valid_recovery_buckets(self, expected_count: int, *, prefix: bool) -> bool:
         bucket_groups = self.bucket_groups + self.expert_parallel_bucket_groups
-        if not self.ddp_config.overlap_grad_reduce:
-            # No per-parameter readiness hooks run in synchronous mode. Count only
-            # completed finalizations since the last zero_grad_buffer instead.
-            return bool(bucket_groups) and self._sync_finishes == expected_count and all(
-                group.grad_reduce_handle is None for group in bucket_groups
+        overlap = self.ddp_config.overlap_grad_reduce
+        params = set(self.params_with_grad)
+        if not params or params != set(self.param_to_bucket_group):
+            return False
+        for group in bucket_groups:
+            if (
+                not group.params
+                or group.ddp_config.overlap_grad_reduce != overlap
+                or not group.is_last_microbatch
+                or group.grad_reduce_handle is not None
+                or group.param_gather_handle is not None
+            ):
+                return False
+            for param in group.params:
+                grad = getattr(param, "main_grad", None)
+                if (
+                    param not in params
+                    or self.param_to_bucket_group.get(param) is not group
+                    or not param.requires_grad
+                    or not isinstance(grad, torch.Tensor)
+                    or grad.shape != param.shape
+                    or grad.device != param.device
+                    or not grad.is_floating_point()
+                    or (self.ddp_config.grad_reduce_in_fp32 and grad.dtype != torch.float32)
+                ):
+                    return False
+                params.remove(param)
+            if prefix and (group.per_param_grad_ready_counts or group.grad_reduce_finished):
+                return False
+            if not overlap and (
+                group.per_param_grad_ready_counts or group.golden_per_param_grad_ready_counts
+            ):
+                return False
+        if params:
+            return False
+        # With overlap off no readiness hooks fire. finish_grad_sync counts only
+        # successful completion of the entire group loop, including hook waits.
+        if not overlap:
+            return expected_count == 1
+        if not prefix and any(
+            not group.grad_reduce_finished
+            or (
+                not group.is_first_batch
+                and group.per_param_grad_ready_counts != group.golden_per_param_grad_ready_counts
             )
-        valid = (
-            bool(bucket_groups)
-            and all(
-                bucket_group.has_valid_grad_ready_count_baseline(expected_count)
-                for bucket_group in bucket_groups
-            )
-        )
-        if valid:
+            for group in bucket_groups
+        ):
+            return False
+        if all(group.has_valid_grad_ready_count_baseline(expected_count) for group in bucket_groups):
             return True
         for bucket_group_index, bucket_group in enumerate(bucket_groups):
             counts = (
@@ -643,9 +709,8 @@ class DistributedDataParallel(_BaseDataParallel):
         """
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
-        if not self.ddp_config.overlap_grad_reduce:
-            self._sync_finishes += 1
-            self._zero_grad_buffer_ready_for_zero_sync = False
+        self._sync_finishes += 1
+        self._zero_grad_buffer_ready_for_zero_sync = False
 
     def register_grad_sync_hooks(self, presync_hook=None, postsync_hook=None):
         """Register bucket-ready gradient sync hooks.
@@ -685,6 +750,7 @@ class DistributedDataParallel(_BaseDataParallel):
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.reset()
         self._sync_finishes = 0
+        self._discarded_prefix_step = None
         self._zero_grad_buffer_ready_for_zero_sync = True
 
     def broadcast_params(self):

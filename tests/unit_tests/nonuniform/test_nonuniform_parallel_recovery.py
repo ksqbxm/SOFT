@@ -597,7 +597,7 @@ def test_rebuild_lands_model_master_param_and_optimizer_state_on_target_objects(
     runtime = SimpleNamespace(_semantic_id_for_param_name=mapper)
 
     source_model = torch.nn.Module()
-    source_model.has_valid_grad_ready_count_baseline = lambda expected_count: expected_count == 1
+    source_model.has_valid_grad_ready_count_baseline = lambda expected_count, step: expected_count == 1
     source_param = torch.nn.Parameter(torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float16))
     source_model.register_parameter("weight", source_param)
     source_main = torch.nn.Parameter(torch.tensor([11.0, 12.0, 13.0, 14.0]))

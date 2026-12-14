@@ -1570,6 +1570,17 @@ class NonuniformParallelRuntime:
 
         return bool(self._plan_dispatch or self._next_grad_exchange_window_idx)
 
+    def assert_grad_sync_idle(self) -> None:
+        """Require a finalized nonuniform gradient epoch at a fault-prefix boundary."""
+        self._assert_bucket_membership_mutable()
+        if (
+            self._bucket_sync_epoch is not None
+            or self._has_pending_bucket_dispatch_state()
+            or self._defer_grad_sync_until_finalize
+            or self._pending_recovery_sequence_hash
+        ):
+            raise RuntimeError("fault prefix requires a completed gradient synchronization epoch")
+
     def begin_deferred_grad_sync(self) -> None:
         """Defer canonical gradient collectives until model-gradient finalization."""
 

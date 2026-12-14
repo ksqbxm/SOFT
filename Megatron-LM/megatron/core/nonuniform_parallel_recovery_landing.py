@@ -95,19 +95,16 @@ def _validate_survivor_grad_ready_baseline(
     step: int,
     previous_iteration_skipped: bool = False,
 ) -> None:
-    """Symmetrically reject an incomplete source-DDP ready baseline."""
+    """Require all survivors to have finalized the last step and drained any prefix."""
 
-    # Reject without touching the source DDPs when no completed training step
-    # backs the baseline (fresh start, or the previous iteration was skipped):
-    # the grad-ready golden map cannot exist yet, so the transfer would
-    # silently rebuild from an undefined source state.
+    # Neither a fresh start nor a skipped step can back a recovery prefix.
     if step == 0 or previous_iteration_skipped:
         raise RuntimeError(
             "nonuniform parallel recovery requires every survivor source DDP to have "
             "a complete grad-ready count baseline of exactly one"
         )
 
-    local_invalid = False
+    local_invalid = not model
     for model_chunk in model:
         source_ddp = model_chunk
         while not hasattr(source_ddp, "has_valid_grad_ready_count_baseline") and hasattr(
@@ -118,7 +115,7 @@ def _validate_survivor_grad_ready_baseline(
         if not callable(validator):
             local_invalid = True
             continue
-        local_invalid = local_invalid or not validator(expected_count=1)
+        local_invalid = local_invalid or not validator(expected_count=1, step=step)
 
     device = (
         torch.device("cuda", torch.cuda.current_device())
@@ -139,8 +136,9 @@ def _validate_survivor_grad_ready_baseline(
         dist.all_reduce(invalid, op=dist.ReduceOp.MAX, group=recovery_group)
     if invalid.item():
         raise RuntimeError(
-            "nonuniform parallel recovery requires every survivor source DDP to have "
-            "a complete grad-ready count baseline of exactly one"
+            f"invalid survivor DDP at step {step} (local_invalid={local_invalid}): require "
+            "one completed gradient sync, valid gradient buffers, no outstanding work "
+            "and, for overlap, a complete grad-ready count baseline of exactly one"
         )
 
 

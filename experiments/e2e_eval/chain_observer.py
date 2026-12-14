@@ -3,6 +3,7 @@ import json
 import statistics
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from config import digest, read_json
@@ -182,12 +183,11 @@ class ChainObserver:
         # signal, including overshoot, and replay the uncommitted batch after migration.
         rng = _get_all_rng_states()
         n = max(1, int(self.space["get_num_microbatches"]() * self.current["offset"]))
-        for chunk in model:
-            chunk.zero_grad_buffer()
-        optimizer.zero_grad()
         runtime = self.space["get_active_nonuniform_parallel_runtime"]()
+        runtime.assert_grad_sync_idle()
         runtime.advance_membership_epoch(step=iteration)
         finalize = config.finalize_model_grads_func
+        no_sync, grad_sync = config.no_sync_func, config.grad_sync_func
         machine = self.space["get_rerun_state_machine"]()
         if machine.state is not type(machine.state).NOT_RUNNING_YET:
             raise RuntimeError("fault prefix must start between training iterations")
@@ -198,16 +198,23 @@ class ChainObserver:
             # path (fatal NaN/Inf still raise), without counting the replayed batch twice.
             machine.set_mode(self.space["RerunMode"].DISABLED)
             machine.large_value_counts, machine.max_values = counts.copy(), maxima.copy()
-            # No cross-replica gradient commit for the interrupted prefix.
-            config.finalize_model_grads_func = None
-            schedule(forward_step_func=forward, data_iterator=iterator, model=model, num_microbatches=n,
-                     seq_length=args.seq_length, micro_batch_size=1, decoder_seq_length=args.decoder_seq_length,
-                     forward_only=False, adjust_tensor_shapes_fn=None, force_all_reduce=False,
-                     p2p_communicator=p2p, pg_collection=groups)
-            torch.cuda.synchronize()
+            # Hold DDP.no_sync across *all* microbatches. A nested schedule-level
+            # no_sync would re-enable the overlap hooks on its last backward.
+            config.no_sync_func = config.grad_sync_func = config.finalize_model_grads_func = None
+            with ExitStack() as prefix:
+                for chunk in model:
+                    prefix.enter_context(chunk.recovery_prefix(iteration))
+                optimizer.zero_grad()
+                schedule(forward_step_func=forward, data_iterator=iterator, model=model, num_microbatches=n,
+                         seq_length=args.seq_length, micro_batch_size=1, decoder_seq_length=args.decoder_seq_length,
+                         forward_only=False, adjust_tensor_shapes_fn=None, force_all_reduce=False,
+                         p2p_communicator=p2p, pg_collection=groups)
+                torch.cuda.synchronize()
+                runtime.assert_grad_sync_idle()
         finally:
             machine.large_value_counts, machine.max_values = counts, maxima
             machine.set_mode(mode)
+            config.no_sync_func, config.grad_sync_func = no_sync, grad_sync
             config.finalize_model_grads_func = finalize
             _set_all_rng_states(*rng)
         self.timer.join()

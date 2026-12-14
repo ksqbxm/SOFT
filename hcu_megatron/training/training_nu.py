@@ -1946,6 +1946,11 @@ def _assert_align_grad_reduce_locked_off(args) -> None:
 
 def _refresh_train_step_model_hooks(args, config, model) -> None:
     _assert_align_grad_reduce_locked_off(args)
+    # A surviving config can still own bound methods of the retired DDP.
+    config.no_sync_func = config.grad_sync_func = None
+    for chunk in model:
+        if isinstance(chunk, DDP) and chunk.ddp_config.overlap_grad_reduce != args.overlap_grad_reduce:
+            raise RuntimeError("recovered DDP gradient overlap mode disagrees with training")
     if isinstance(model[0], (megatron_FSDP, DDP)) and args.overlap_grad_reduce:
         config.no_sync_func = [model_chunk.no_sync for model_chunk in model]
         if len(model) == 1:

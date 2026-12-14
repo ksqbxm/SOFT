@@ -1,6 +1,7 @@
 """Controller preview, live window timing, paused training and shared-batch checks on CPU."""
 import sys
 import tarfile
+from contextlib import nullcontext
 from types import SimpleNamespace as NS
 
 import pytest
@@ -170,7 +171,8 @@ def test_prefix_and_commit_hooks(tmp_path, monkeypatch, timed, interrupt):
     cfg = NS(consumed_train_samples=0, timing_log_level=0, overlap_grad_reduce=False, global_batch_size=gbs,
              nonuniform_parallel_rank=NS(replica_id=0, stage_id=0, tp_rank=0),
              micro_batch_size=1, padded_vocab_size=152576, sequence_parallel=False, recovery_mtti_seconds=600,
-             seq_length=2048, decoder_seq_length=2048, finalize_model_grads_func="finalize")
+             seq_length=2048, decoder_seq_length=2048, finalize_model_grads_func="finalize",
+             no_sync_func="no_sync", grad_sync_func="sync")
     clock = NS(now=10.)
     clock.perf_counter = lambda: clock.now
     clock.perf_counter_ns = lambda: int(clock.now*1e9)
@@ -190,7 +192,8 @@ def test_prefix_and_commit_hooks(tmp_path, monkeypatch, timed, interrupt):
     cursor = NS(duration=10. if timed else 2.)
     space = dict(get_rerun_state_machine=lambda: machine, RerunMode=RerunMode,
                  batches=batches, clock=clock, cursor=cursor, torch=torch, get_num_microbatches=lambda: 16,
-                 get_active_nonuniform_parallel_runtime=lambda: NS(advance_membership_epoch=lambda **k: None))
+                 get_active_nonuniform_parallel_runtime=lambda: NS(advance_membership_epoch=lambda **k: None,
+                                                                    assert_grad_sync_idle=lambda: None))
     exec("""
 def train(): pass
 def train_step(forward_step_func, iteration, recovery_step_state, config):
@@ -218,7 +221,7 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(): pass
     prefix = []
 
     def partial(**kw):
-        assert cfg.finalize_model_grads_func is None
+        assert cfg.finalize_model_grads_func is cfg.no_sync_func is cfg.grad_sync_func is None
         # The last pipeline stage runs loss validation even on an interrupted prefix.
         machine.validate_result(torch.tensor(1.), rejection_func=torch.isnan, message="NaN loss",
                                 tolerance=0, fatal=True)
@@ -230,7 +233,7 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(): pass
     for i in range(len(batches)):
         state = None
         if i == controller.next_iteration:
-            inputs = (i, object(), [NS(zero_grad_buffer=lambda: None)], NS(zero_grad=lambda: None),
+            inputs = (i, object(), [NS(recovery_prefix=lambda step: nullcontext())], NS(zero_grad=lambda: None),
                       cfg, None, None, partial, None, None, cfg)
             if interrupt:
                 with pytest.raises(RuntimeError, match="prefix failed"):
@@ -238,6 +241,7 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(): pass
             else:
                 controller.before_iteration(*inputs)
             assert cfg.finalize_model_grads_func == "finalize"
+            assert (cfg.no_sync_func, cfg.grad_sync_func) == ("no_sync", "sync")
             assert machine.get_mode() is RerunMode.VALIDATE_RESULTS
             assert machine.state is RerunState.NOT_RUNNING_YET and machine.current_iteration == 19
             assert not machine.large_value_counts and not machine.max_values

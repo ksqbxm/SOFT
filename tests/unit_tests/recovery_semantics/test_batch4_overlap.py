@@ -8,6 +8,7 @@ import torch
 from megatron.core.distributed import param_and_grad_buffer as mcore
 from megatron.core.distributed.distributed_data_parallel import \
     DistributedDataParallel as DDP
+from megatron.core.nonuniform_parallel import NonuniformParallelRuntime
 from megatron.core.nonuniform_parallel_p2p import \
     NonuniformPipelineCommunicator
 from megatron.core.timers import Timers
@@ -47,13 +48,107 @@ def test_grad_overlap_keeps_p2p_overlap(monkeypatch, choice, enabled):
     assert args.overlap_p2p_comm is True
 
 
+def _source_ddp(overlap):
+    param = torch.nn.Parameter(torch.ones(2))
+    param.main_grad = torch.zeros_like(param)
+    group = mcore._ParamAndGradBucketGroup.__new__(mcore._ParamAndGradBucketGroup)
+    group.ddp_config = SimpleNamespace(overlap_grad_reduce=overlap, grad_reduce_in_fp32=True)
+    group.params = {param}
+    group.is_first_batch = True
+    group.grad_reduce_handle = group.param_gather_handle = None
+    group.per_param_grad_ready_counts = group.golden_per_param_grad_ready_counts = {}
+    model = DDP.__new__(DDP)
+    torch.nn.Module.__init__(model)
+    model.config, model.ddp_config = SimpleNamespace(), group.ddp_config
+    model.bucket_groups, model.expert_parallel_bucket_groups = [group], []
+    model.buffers, model.expert_parallel_buffers = [], []
+    model.params_with_grad, model.param_to_bucket_group = [param], {param: group}
+    model._param_to_name = {param: 'weight'}
+    model.zero_grad_buffer()
+    return model, group, param
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_recovery_requires_a_completed_step_and_a_drained_prefix(overlap):
+    model, group, param = _source_ddp(overlap)
+    with pytest.raises(RuntimeError, match="completed DDP step"):
+        with model.recovery_prefix(20):
+            pytest.fail("entered without a completed step")
+    group.finish_grad_sync = lambda **kw: setattr(group, "grad_reduce_finished", overlap)
+    if overlap:
+        group.per_param_grad_ready_counts = {param: 1}
+    model.finish_grad_sync()
+    assert model.has_valid_grad_ready_count_baseline()
+    with model.recovery_prefix(20):
+        assert not group.is_last_microbatch and not model.has_valid_grad_ready_count_baseline(step=20)
+    assert group.is_last_microbatch and model._sync_finishes == 0
+    assert model.has_valid_grad_ready_count_baseline(step=20)
+    assert not model.has_valid_grad_ready_count_baseline(step=21)
+    with pytest.raises(RuntimeError, match="immediately before"):
+        model.start_zero_grad_sync()
+    group.grad_reduce_handle = object()
+    assert not model.has_valid_grad_ready_count_baseline(step=20)
+    group.grad_reduce_handle = None
+    model.zero_grad_buffer()
+    assert not model.has_valid_grad_ready_count_baseline(step=20)
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_recovery_rejects_invalid_buckets_and_aborted_prefix(overlap):
+    model, group, param = _source_ddp(overlap)
+    group.finish_grad_sync = lambda **kw: setattr(group, "grad_reduce_finished", overlap)
+    group.per_param_grad_ready_counts = {param: 2}
+    model.finish_grad_sync()
+    assert not model.has_valid_grad_ready_count_baseline()
+    group.per_param_grad_ready_counts = {param: 1} if overlap else {}
+    assert model.has_valid_grad_ready_count_baseline()
+    grad = param.main_grad
+    for invalid in (None, torch.zeros(1), grad.long(), grad.bfloat16()):
+        param.main_grad = invalid
+        assert not model.has_valid_grad_ready_count_baseline()
+    param.main_grad = grad
+    group.param_gather_handle = object()
+    assert not model.has_valid_grad_ready_count_baseline()
+    group.param_gather_handle = None
+    with pytest.raises(RuntimeError, match="prefix exception"):
+        with model.recovery_prefix(20):
+            raise RuntimeError("prefix exception")
+    assert group.is_last_microbatch and not model.has_valid_grad_ready_count_baseline(step=20)
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_prefix_cannot_commit_or_carry_unfinished_communication(overlap):
+    model, group, param = _source_ddp(overlap)
+    group.finish_grad_sync = lambda **kw: setattr(group, "grad_reduce_finished", overlap)
+    group.per_param_grad_ready_counts = {param: 1} if overlap else {}
+    model.finish_grad_sync()
+    with pytest.raises(RuntimeError, match="invalid gradients or bucket work"):
+        with model.recovery_prefix(20):
+            group.grad_reduce_handle = object()
+    group.grad_reduce_handle = None
+    assert not model.has_valid_grad_ready_count_baseline(step=20)
+
+
+def test_prefix_rejects_unfinished_nonuniform_work():
+    runtime = NonuniformParallelRuntime.__new__(NonuniformParallelRuntime)
+    runtime._bucket_sync_started = runtime._defer_grad_sync_until_finalize = False
+    runtime._bucket_sync_epoch = None
+    runtime._pending_recovery_sequence_hash = False
+    runtime._plan_dispatch, runtime._next_grad_exchange_window_idx = {}, 0
+    runtime.assert_grad_sync_idle()
+    for field in ("_plan_dispatch", "_next_grad_exchange_window_idx", "_bucket_sync_started",
+                  "_bucket_sync_epoch", "_defer_grad_sync_until_finalize", "_pending_recovery_sequence_hash"):
+        old = getattr(runtime, field)
+        setattr(runtime, field, True)
+        with pytest.raises(RuntimeError):
+            runtime.assert_grad_sync_idle()
+        setattr(runtime, field, old)
+
+
 def test_sync_recovery_drains_zero_buckets_once_at_finalize():
     launches = []
-    group = SimpleNamespace(grad_reduce_handle=None, reset=lambda: None,
-                            finish_grad_sync=lambda **kw: launches.append(kw))
-    model = SimpleNamespace(config=SimpleNamespace(), ddp_config=SimpleNamespace(overlap_grad_reduce=False),
-                            bucket_groups=[group], expert_parallel_bucket_groups=[],
-                            buffers=[], expert_parallel_buffers=[], params_with_grad=[])
+    model, group, _ = _source_ddp(False)
+    group.finish_grad_sync = lambda **kw: launches.append(kw)
     for _ in range(2):
         DDP.zero_grad_buffer(model)
         assert not DDP.has_valid_grad_ready_count_baseline(model)

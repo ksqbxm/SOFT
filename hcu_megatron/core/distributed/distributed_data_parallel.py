@@ -20,6 +20,7 @@ class DistributedDataParallel():
             if is_graph_capturing():
                 return
 
+            self._zero_grad_buffer_ready_for_zero_sync = False
             if param in self.param_to_bucket_group:
                 assert param.requires_grad
                 if self.ddp_config.overlap_grad_reduce:
