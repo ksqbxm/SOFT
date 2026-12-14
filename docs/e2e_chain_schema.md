@@ -85,3 +85,12 @@ R_eq_s          = R_eq_base_s + sum(aftershock_excess_s)
 ```
 
 若所有目标卡本来已闲置，仍记录一次 `idle_only` 事件和同样的统计窗口。事件首步为普通提交，计入总样本量。此时只记录定时信号，`exit_ready_s` 在普通步提交后采集，无进程退出。没有恢复过程，因此恢复阶段、G_rec 和恢复损失均为零。窗口中的普通波动仍保留，计费时不作为故障余波。
+
+## 主链逐故障预测对账
+
+在 CPU 上运行 `python3 -B experiments/e2e_eval/chain_cost_report.py --out NEW_DIR RUN1 RUN2`。每个输入是含 `measurements/` 的 run 目录，或单独的 `chain_summary.json`。前者还从逐卡事件重算并校验，后者只检查摘要的自洽性。输出 `report.md` 和每次故障一行的 `faults.csv`。新目录必须不存在。原始证据和放行时的提交号不变。
+
+- `predicted_R_s` 读取当次实际执行的离线表。WORLD、abort、训练建组和搬运分别对照 `world_s`、`abort_s`、`init_s` 和 `transfer_s`。预测原始合计还加恢复步和通用附加项 `extra_s`，减去 `overlap_s` 和 `credit_s`，最后取非负值。常规恢复假设首步与预测稳态步一样长。没有单独预测的阶段仅展示实测值。
+- `first_excess_s` 为恢复计算开始至提交的 `recovery_step_wall_s` 减实测稳态中位数。保留正负号。首个提交间隔还含故障前工作和恢复准备，不能代替恢复计算时间。`unattributed_s` 为 wall 减八段之和。建组已经扣除 abort，donor 等待属于首步内部。实测 `R_eq_s` 仍按上式计算。
+- `discarded_timer_s` 从故障计时器启动到信号，`discarded_since_commit_s` 从上次提交到信号，后者还包含启动计时器前的开销。两者是同一段工作的不同起点，均不计入 R。信号到安全点已进入检测时间。`prefix_plus_R_eq_s` 另列从上次提交计的作废时间加等效损失，便于核对完整间隔。只命中闲置卡时作废和计费均为零。
+- R 和 tₖ 的秒数误差为预测减实测，百分比以实测为分母，分母为零时留空。
