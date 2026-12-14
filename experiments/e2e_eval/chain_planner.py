@@ -314,6 +314,19 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
     return path
 
 
+def path_averages(path: dict) -> dict:
+    """Average all post-fault intervals, including the last and idle-only events."""
+    events = path["events"]
+    if not events or not all(e["feasible"] for e in events):
+        return dict(mean_event_q_ratio=None, mean_600s_q_ratio=None, effective_600s_q_ratio=None)
+    # Each event owns exactly 600 s, even when the path was selected at another MTTI.
+    # The constant weight cancels. Charge predicted net R only in the separate effective rate.
+    mean = math.fsum(e["q_ratio"] for e in events) / len(events)
+    useful = math.fsum(e["q_ratio"] * max(0., 600 - e["R"]) for e in events)
+    return dict(mean_event_q_ratio=mean, mean_600s_q_ratio=mean,
+                effective_600s_q_ratio=useful / (600 * len(events)))
+
+
 def _summary(path, file, verified):
     events = path["events"]
     worst = min((e for e in events if e["feasible"]), key=lambda e: e["headroom_gib"], default=None)
@@ -328,6 +341,7 @@ def _summary(path, file, verified):
         retirements=sum(e.get("strategy") == "drop_replica" for e in events),
         replica_decrease=sum(e.get("replica_decrease", 0) for e in events),
         global_repairs=sum(e.get("strategy") == "global_uniform_repair" for e in events),
+        **(path_averages(path) if "Q0" in path else {}),
         final_q_ratio=events[-1].get("q_ratio") if events else None,
         rank0_idle_events=[e["fault_index"] for e in events if 0 in e.get("idle_ranks", [])],
         recovery_overflow_events=transient,

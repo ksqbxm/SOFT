@@ -23,6 +23,19 @@ def test_loss_accounting_and_signed_scaling():
     assert sum(terms[k] for k in ("physical", "idle_retire_and_layout", "cross")) == 64 - 55
 
 
+def test_path_averages_include_idle_and_final_intervals():
+    path = dict(mtti_s=1200, events=[
+        dict(feasible=True, status="selected", q_ratio=.5, R=60),
+        dict(feasible=True, status="idle_only", q_ratio=.9, R=0),
+    ])
+    assert cp.path_averages(path) == pytest.approx(dict(
+        mean_event_q_ratio=.7, mean_600s_q_ratio=.7, effective_600s_q_ratio=.675))
+    path["events"][0]["R"] = 650
+    assert cp.path_averages(path)["effective_600s_q_ratio"] == pytest.approx(.45)
+    path["events"].append(dict(feasible=False))
+    assert all(value is None for value in cp.path_averages(path).values())
+
+
 def test_smoke_two_rebuilds_and_payload_bounds(tmp_path, monkeypatch):
     monkeypatch.setattr(fast, "checked_probe", lambda _: True)
     root = tmp_path / "smoke"
@@ -30,6 +43,9 @@ def test_smoke_two_rebuilds_and_payload_bounds(tmp_path, monkeypatch):
     assert fast.MTTIS == (600, 1200)
     assert summary["gate_ok"] and summary["event_count"] == 2
     table = fast.load_path(root, "smoke", 600, None)
+    row, = summary["paths"]
+    ratios = [e["Q"] / table["Q0"] for e in table["events"]]
+    assert row["mean_event_q_ratio"] == row["mean_600s_q_ratio"] == pytest.approx(sum(ratios) / 2)
     assert table["sequence_id"] == "smoke" and table["calibration_digest"] is None
     assert (table["layers"], table["tp"], table["pp"], table["dp"]) == (8, 4, 2, 2)
     assert table["gbs"] == 256 and table["events"][0]["strategy"] == "global_uniform_repair"
