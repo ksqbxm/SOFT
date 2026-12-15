@@ -10,6 +10,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from experiments.e2e_eval.chain_ablation import (ABLATIONS,
+                                                 validate_ablation_event)
 from experiments.e2e_eval.config import (ENV, MODELS, RECOVERY_PROBE_ENV,
                                          digest, layout, rank_mapping,
                                          read_json, write_json)
@@ -23,6 +25,8 @@ FORMAL = ("A-11", "A-22", "A-33", "B-11")
 WORLD_PATHS = {64: ("A-11-w64", "B-11-w64"), 128: ("A-11-w128", "B-11-w128"), 256: FORMAL}
 WORLD_MTTI = {64: 2400, 128: 1200, 256: 600}
 SCALE = {f"T4-{world}": world for world in (64, 128, 256)}
+ABLATION_BASE = "5358fc663b423f0dee5a85ab2128abdc1b8bc2c0"
+ABLATION_PATH = "A-11-w64"
 
 
 def path_file(root: Path, name: str, mtti: int) -> Path:
@@ -57,11 +61,15 @@ def _library_path(path):
     return matches[0]
 
 
-def load_path(root: Path, name: str, mtti: int, library: Path | None) -> dict:
+def load_path(root: Path, name: str, mtti: int, library: Path | None, *, ablation: str | None = None) -> dict:
     """Verify the gate, trace, contents and calibration binding on a stdlib-only host."""
     file = path_file(root, name, mtti)
     summary = read_json(root / "summary.json")
     table = read_json(file)
+    if table.get("ablation") != ablation or summary.get("ablation") != ablation:
+        raise ValueError("wrong T3 ablation")
+    if ablation and (ablation not in ABLATIONS or name != ABLATION_PATH or table["dp_sync"]["commit"] != ABLATION_BASE):
+        raise ValueError("ablation requires the original 64-card A chain calibration")
     matches = [r for r in summary["paths"] if r["file"] == file.relative_to(root).as_posix()]
     smoke = name == "smoke"
     if (len(matches) != 1 or not matches[0]["gate_ok"] or matches[0]["digest"] != digest(table)
@@ -89,6 +97,7 @@ def load_path(root: Path, name: str, mtti: int, library: Path | None) -> dict:
     if any(table.get(k) != v for k, v in expected.items()):
         raise ValueError("wrong T3 calibration, run, or initial layout")
     active = alive = set(range(trace["world_size"]))
+    previous = initial
     for original, row in zip(trace["events"], table["events"], strict=True):
         if trace["schema_version"] == 2:
             original = resolve_event(original, active, alive, trace["world_size"])
@@ -109,20 +118,22 @@ def load_path(root: Path, name: str, mtti: int, library: Path | None) -> dict:
             raise ValueError(f"T3 gate failed at event {original['fault_index']}")
         if smoke and (0 in target or (original["fault_index"] == 1 and row["strategy"] != "global_uniform_repair")):
             raise ValueError("smoke must park rank zero using global repair")
+        if ablation:
+            validate_ablation_event(ablation, previous, row)
+            previous = row["layout"]
         active = target
     return table
 
 
-def _worker(output, name, mtti, data, verified, dp_record):
+def _worker(output, name, mtti, data, verified, dp_record, ablation=None):
     from experiments.e2e_eval import chain_planner as cp
 
     start = time.monotonic()
-    os.environ.update({key: "0" for key in RECOVERY_PROBE_ENV}, LOCAL_WORLD_SIZE="8",
-                      NU_DISABLE_SPLIT_GROUP=ENV["NU_DISABLE_SPLIT_GROUP"], TORCH_COMPILE_DISABLE="1")
+    os.environ.update(cp.chain_environment())
     trace, sha = _trace(name)
     smoke = name == "smoke"
     path = cp.replay("14b", 2 if smoke else 8, trace, mtti, cp.BUDGET, data, smoke=smoke,
-                     global_uniform=True, dp_sync=dp_record)
+                     global_uniform=True, dp_sync=dp_record, ablation=ablation)
     path["sequence_sha256"] = sha
     file = path_file(output, name, mtti)
     write_json(file, path)
@@ -133,11 +144,13 @@ def _worker(output, name, mtti, data, verified, dp_record):
 
 
 def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: bool, *,
-        scale: bool = False, dp_sync: Path | None = None, world_size: int = 256) -> dict:
+        scale: bool = False, dp_sync: Path | None = None, world_size: int = 256, ablation: str | None = None) -> dict:
     """Run the frozen streams for one scale in parallel, using its own t0 bandwidth."""
     from experiments.e2e_eval import chain_planner as cp
 
     start = time.monotonic()
+    if ablation and (ablation not in ABLATIONS or world_size != 64 or smoke or scale):
+        raise ValueError("ablation only supports 64-card A-11-w64")
     if not checked_probe(node0_verified):
         raise ValueError("successful node0 probe required")
     dp_record = None
@@ -156,13 +169,17 @@ def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: 
         dp_record = validate_dp_sync(read_json(dp_sync), world_size)
         jobs = [(name, 600) for name in SCALE] if scale else [
             (name, WORLD_MTTI[world_size]) for name in WORLD_PATHS[world_size]]
+        if ablation:
+            if dp_record["commit"] != ABLATION_BASE:
+                raise ValueError("ablation needs 5358fc6 t0")
+            jobs = [(ABLATION_PATH, WORLD_MTTI[world_size])]
     output.mkdir(parents=True, exist_ok=False)
     (output / "paths").mkdir()
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
     print("T3 workers", len(jobs), "available CPUs", cpus, flush=True)
     rows = []
     with ProcessPoolExecutor(max_workers=len(jobs)) as pool:
-        futures = [pool.submit(_worker, output, name, mtti, data, verified, dp_record) for name, mtti in jobs]
+        futures = [pool.submit(_worker, output, name, mtti, data, verified, dp_record, ablation) for name, mtti in jobs]
         for future in as_completed(futures):
             row = future.result()
             rows.append(row)
@@ -172,6 +189,8 @@ def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: 
                    node0_verified=verified, dp_sync_digest=digest(dp_record), available_cpus=cpus, workers=len(jobs),
                    calibration_digest=digest(data) if data else None, elapsed_s=time.monotonic() - start,
                    gate_ok=all(row["gate_ok"] for row in rows))
+    if ablation:
+        summary["ablation"] = ablation
     write_json(output / "summary.json", summary)
     return summary
 
@@ -184,6 +203,7 @@ if __name__ == "__main__":
     parser.add_argument("--dp-sync", type=Path, help="t0-14b/dp_sync.json")
     parser.add_argument("--world-size", type=int, choices=WORLD_PATHS, default=256)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--ablation", choices=ABLATIONS)
     modes.add_argument("--smoke", action="store_true")
     modes.add_argument("--scale", action="store_true", help="T4 first A-11 event at 64, 128 and 256 GPUs")
     result = run(**vars(parser.parse_args()))

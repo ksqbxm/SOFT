@@ -12,11 +12,13 @@ from collections import defaultdict
 from pathlib import Path
 
 if __package__:
+    from .chain_ablation import validate_ablation_event
     from .config import digest, parse_json, rank_mapping, read_json, write_json
     from .dp_exposure import exposure
     from .faults.gen_sequences import V2, read_sequence, resolve_event
     from .shared_samples import COUNT, GBS, VOCAB, committed_rows, verify_batch
 else:
+    from chain_ablation import validate_ablation_event
     from config import digest, parse_json, rank_mapping, read_json, write_json
     from dp_exposure import exposure
     from faults.gen_sequences import V2, read_sequence, resolve_event
@@ -339,6 +341,11 @@ def validate(report: dict) -> None:
                f"bad T3 path at fault {k}")
         active = target
         online = event["online"]
+        if "ablation" in report:
+            validate_ablation_event(report["ablation"], layout, event)
+            layout = event["layout"]
+            _check(online and online.get("ablation") == report["ablation"],
+                   f"wrong online ablation at fault {k}")
         if timed:
             origin = steps[T0-1]["end_s"]
             previous_signal = origin if k == 1 else faults[k-2]["injection_s"]
@@ -387,6 +394,8 @@ def _build(run, table, failure=None):
                   mtti_s=table["mtti_s"], calibration_digest=table.get("calibration_digest"),
                   sequence_sha256=table.get("sequence_sha256"), planned_faults=len(table["events"]),
                   status="ok", failed_fault_index=None, errors=[], steps=[], faults=[])
+    if "ablation" in table:
+        report["ablation"] = table["ablation"]
     if table.get("fault_stream_version") == 2:
         report["fault_stream_version"] = 2
     if table["gbs"] != GBS:

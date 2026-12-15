@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from experiments.e2e_eval.chain_ablation import ABLATIONS
 from experiments.e2e_eval.config import (chain_spec, digest, read_json,
                                          source_identity, write_json)
 from experiments.e2e_eval.dp_exposure import validate_dp_sync
@@ -17,7 +18,8 @@ from experiments.e2e_eval.shared_samples import CACHE, sha
 from experiments.e2e_eval.store_launch import check_exchange
 from scripts import batch4_cluster as batch
 from scripts.chain_stages import CPU_ENV, failure_excerpt
-from scripts.t3_fast import SCALE, WORLD_MTTI, WORLD_PATHS, load_path
+from scripts.t3_fast import (ABLATION_BASE, ABLATION_PATH, SCALE, WORLD_MTTI,
+                             WORLD_PATHS, load_path)
 
 RUNS = batch.RUNS
 PROBE = RUNS / "soft_chain_20261214_p1/node0-check/verified.json"
@@ -112,7 +114,7 @@ def measure(suite, label, table, library, *, defer_package=False):
             package(root, EVIDENCE)
 
 
-def fast_paths(suite, library, smoke, *, scale=False, dp_sync=None, world_size=256):
+def fast_paths(suite, library, smoke, *, scale=False, dp_sync=None, world_size=256, ablation=None):
     """Use isolated CPU workers, one per decision path."""
     out = suite.root / "report"
     suite.step(1, suite.root / "imports.log", "scripts/cpu_import_smoke.py", "chain", env=CPU_ENV, timeout=300)
@@ -123,6 +125,9 @@ def fast_paths(suite, library, smoke, *, scale=False, dp_sync=None, world_size=2
         extra += ("--world-size", str(world_size))
     expected_paths, expected_events = ((3, 3) if scale else (1, 2) if smoke else
                                        (len(WORLD_PATHS[world_size]), {64: 13, 128: 25, 256: 114}[world_size]))
+    if ablation:
+        extra += ("--ablation", ablation)
+        expected_paths, expected_events = 1, 8
     suite.step(1, suite.root / "t3.log", "scripts/t3_fast.py", "--output", out, *extra,
                cpus=None if smoke else expected_paths, env=CPU_ENV, timeout=3600)
     write_json(suite.root / "steps.json", suite.plan)
@@ -132,15 +137,18 @@ def fast_paths(suite, library, smoke, *, scale=False, dp_sync=None, world_size=2
                 or summary["path_count"] != expected_paths):
             raise ValueError(f"incomplete or blocked paths: {out}")
         if not smoke and not scale:
-            for name in WORLD_PATHS[world_size]:
-                load_path(out, name, WORLD_MTTI[world_size], library)
+            chain_jobs(out, library, world_size=world_size, ablation=ablation)
             package(suite.root, ["report", "source.json", "inputs.json"])
             print("T3", out, "seconds", summary.get("elapsed_s"), flush=True)
     return out
 
 
-def chain_jobs(paths, library, only=None, world_size=256, group=None):
+def chain_jobs(paths, library, only=None, world_size=256, group=None, *, ablation=None):
     """Load one measured scale, optionally selecting a 256-card group or one stream."""
+    if ablation:
+        if world_size != 64 or group is not None or only not in (None, ABLATION_PATH):
+            raise ValueError("ablation only supports A-11-w64")
+        return {ABLATION_PATH: load_path(paths, ABLATION_PATH, WORLD_MTTI[64], library, ablation=ablation)}
     names = WORLD_PATHS[world_size]
     if group is not None:
         names = {1: ("A-11", "B-11"), 2: ("A-22", "A-33")}[group]
@@ -151,16 +159,17 @@ def chain_jobs(paths, library, only=None, world_size=256, group=None):
     return {name: load_path(paths, name, WORLD_MTTI[world_size], library) for name in names}
 
 
-def checked_dp(path: Path):
-    record = validate_dp_sync(read_json(path))
+def checked_dp(path: Path, *, ablation: str | None = None) -> dict:
+    """Bind ablation calibration to the original 64-card t0, all other runs to HEAD."""
+    record = validate_dp_sync(read_json(path), 64 if ablation else None)
     if path.name != "dp_sync.json":
         raise ValueError("expected t0-14b/dp_sync.json")
     receipt = (path.parent / "SHA256SUMS").read_text().splitlines()
     if f"{sha(path)}  {path.name}" not in receipt:
         raise ValueError("DP evidence does not match t0 checksums")
-    if (record["commit"] != source_identity()["commit"]
+    if (record["commit"] != (ABLATION_BASE if ablation else source_identity()["commit"])
             or record["cache_sha256"] != sha(CACHE / "cache.json")):
-        raise ValueError("t0 and launch must use the same commit and shared samples")
+        raise ValueError("wrong t0 commit or shared samples")
     return record
 
 
@@ -204,6 +213,7 @@ def main():
     parser.add_argument("--paths", type=Path, help="new T3 report directory")
     parser.add_argument("--smoke", type=Path, help="successful two-node smoke output")
     parser.add_argument("--world-size", type=int, choices=WORLD_PATHS, default=256)
+    parser.add_argument("--ablation", choices=ABLATIONS)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--only", choices=sum(WORLD_PATHS.values(), ()))
     selection.add_argument("--group", type=int, choices=(1, 2), help="256-card group 1 (A-11/B-11) or 2 (A-22/A-33)")
@@ -212,6 +222,9 @@ def main():
     parser.add_argument("--jobid", default=os.getenv("SLURM_JOB_ID"))
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    if args.ablation and (args.world_size != 64 or args.phase not in ("t3", "main")
+                          or args.only not in (None, ABLATION_PATH)):
+        parser.error("--ablation is only for 64-card t3/main on A-11-w64")
     if args.world_size != 256 and args.phase not in ("t3", "main"):
         parser.error("--world-size is only for t3 and main")
     if args.group and (args.phase != "main" or args.world_size != 256):
@@ -238,13 +251,14 @@ def main():
         args.library = Path(inputs["library"])
         args.dp_sync = Path(inputs["dp_sync"])
         summary = read_json(args.paths / "summary.json")
-        if (not summary["gate_ok"] or digest(checked_dp(args.dp_sync)) != summary["dp_sync_digest"]
+        if (not summary["gate_ok"] or inputs.get("ablation") != args.ablation
+                or digest(checked_dp(args.dp_sync, ablation=args.ablation)) != summary["dp_sync_digest"]
                 or read_json(args.paths.parent / "source.json")["source"]["commit"] != source_identity()["commit"]):
             raise ValueError("blocked T3 or mismatched t0/commit")
     elif args.phase == "t3":
         if not args.dp_sync.is_absolute():
             parser.error("use an absolute t0 DP evidence path")
-        validate_dp_sync(checked_dp(args.dp_sync), args.world_size)
+        validate_dp_sync(checked_dp(args.dp_sync, ablation=args.ablation), args.world_size)
     if args.phase != "smoke" and (not args.library or not args.library.is_absolute() or not args.library.is_dir()):
         parser.error("--library needs an absolute sync14/library directory")
     if args.phase == "main":
@@ -255,11 +269,12 @@ def main():
         proof = args.smoke / "smoke/run"
         verify_smoke_exchange(proof)
         summary = verify(proof)
+        smoke_commit = ABLATION_BASE if args.ablation else source_identity()["commit"]
         if (summary["status"] != "ok" or len(summary["faults"]) != 2
                 or read_json(proof / "shared_samples.json")["cache_sha256"] != sha(CACHE / "cache.json")
-                or read_json(proof / "provenance.json")["source"]["commit"] != source_identity()["commit"]):
+                or read_json(proof / "provenance.json")["source"]["commit"] != smoke_commit):
             raise ValueError("two-node smoke did not validate this cache and commit")
-        tables = chain_jobs(args.paths, args.library, args.only, args.world_size, args.group)
+        tables = chain_jobs(args.paths, args.library, args.only, args.world_size, args.group, ablation=args.ablation)
     if supplement:
         if args.phase == "t5":
             tables = {"T5": timed_path(args.paths, args.library)}
@@ -276,12 +291,14 @@ def main():
                                            jobid=jobid, nodelist=None, only=("chain",)))
     if args.phase != "smoke":
         inputs = dict(library=str(args.library), node0_verified=str(PROBE), dp_sync=str(args.dp_sync))
+        if args.ablation:
+            inputs["ablation"] = args.ablation
         if args.paths:
             inputs["paths"] = str(args.paths)
         write_json(suite.root / "inputs.json", inputs)
     if args.phase in ("t3", "smoke", "t4"):
         out = fast_paths(suite, args.library, args.phase == "smoke", scale=args.phase == "t4",
-                         dp_sync=args.dp_sync, world_size=args.world_size)
+                         dp_sync=args.dp_sync, world_size=args.world_size, ablation=args.ablation)
         if args.phase == "t3" or args.dry_run:
             return
         if args.phase == "t4":

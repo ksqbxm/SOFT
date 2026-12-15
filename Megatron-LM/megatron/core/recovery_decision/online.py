@@ -2,6 +2,7 @@
 import json
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -37,8 +38,8 @@ def bounded_search(source, failed, args, schema, stack, library, budget_ms, hbm,
     )
 
 
-def observe(source, event, args, schema, library, hbm, *, recovery_limit_bytes=None):
-    """Compare an actual lookup with an independent bounded search on its source."""
+def observe(source, event, args, schema, library, hbm, *, recovery_limit_bytes=None, ablation=None):
+    """Compare an actual lookup with an independent decision under the same policy."""
     victims = frozenset(event["active_victims"])
     report = dict(fault_index=event["fault_index"], active_victims=sorted(victims),
                   executed_layout=event["layout"], online_layout=None, online_match=False)
@@ -48,11 +49,29 @@ def observe(source, event, args, schema, library, hbm, *, recovery_limit_bytes=N
     started = time.perf_counter()
     try:
         layout = NonuniformParallelLayout.from_dict(source)
+        if ablation is not None:
+            from experiments.e2e_eval.chain_ablation import effective_victims
+
+            report["ablation"] = ablation
+            victims = effective_victims(ablation, layout, victims)
+            if ablation != "drop_group_planner":
+                from experiments.e2e_eval.chain_planner import GIB, _heuristic
+
+                target, fields = _heuristic(layout, victims, schema, args, library,
+                                            _memory_estimator(args, layout, library),
+                                            hbm / GIB, recovery_limit_bytes)
+                online = target.to_dict() if target is not None else None
+                return dict(report, status=fields["status"], stop_reason=fields.get("stop_reason"),
+                            evaluated=0, generated=0, truncated=False, proof_scope="no_search",
+                            online_layout=online, online_match=online == event["layout"],
+                            online_elapsed_s=time.perf_counter() - started)
         survivors = len(layout.active_ranks) - len(victims)
         stack = _cold_start_stack(args, survivors=survivors)
         if library:
             stack, _ = _apply_calibration_overrides(
                 stack, library, world_size=len(layout.active_ranks), survivor_count=survivors)
+        if ablation == "drop_group_planner":
+            stack = replace(stack, legal_tps=(4,))
         budget = DEFAULT_BUDGET_MS if len(victims) == 1 else MULTI_FAULT_BUDGET_MS
         result = bounded_search(layout, victims, args, schema, stack, library, budget, hbm,
                                 "calibration=hit" if library else "calibration=miss",
@@ -93,7 +112,7 @@ def main() -> None:
         event = table["events"][index - 1]
         source = table["initial_layout"] if index == 1 else table["events"][index - 2]["layout"]
         result = observe(source, event, args, schema, job["library"], job["hbm"],
-                         recovery_limit_bytes=table.get("recovery_limit_bytes"))
+                         recovery_limit_bytes=table.get("recovery_limit_bytes"), ablation=table.get("ablation"))
         result.update(param_schema_digest=actual, schema_match=actual == table.get("param_schema_digest"))
         write_json(Path(job["out"]) / f"{index}.json", result)
 
