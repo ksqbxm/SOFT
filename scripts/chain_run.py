@@ -12,12 +12,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from experiments.e2e_eval.config import (chain_spec, digest, read_json,
                                          source_identity, write_json)
 from experiments.e2e_eval.dp_exposure import validate_dp_sync
-from experiments.e2e_eval.faults.gen_sequences import FROZEN, read_sequence
+from experiments.e2e_eval.faults.gen_sequences import V2, read_sequence
 from experiments.e2e_eval.shared_samples import CACHE, sha
 from experiments.e2e_eval.store_launch import check_exchange
 from scripts import batch4_cluster as batch
 from scripts.chain_stages import CPU_ENV, failure_excerpt
-from scripts.t3_fast import FORMAL, MTTIS, SCALE, load_path
+from scripts.t3_fast import SCALE, WORLD_MTTI, WORLD_PATHS, load_path
 
 RUNS = batch.RUNS
 PROBE = RUNS / "soft_chain_20261214_p1/node0-check/verified.json"
@@ -29,7 +29,7 @@ EVIDENCE = ["run/" + name for name in (
 def timed_path(paths: Path, library: Path) -> dict:
     """Reuse the admitted A-11/600 decisions for the four frozen wall-clock events."""
     source = load_path(paths, "A-11", 600, library)
-    file = FROZEN / "A-11-short.json"
+    file = V2 / "A-11-short.json"
     short = read_sequence(file)
     events = source["events"][:4]
     for raw, row in zip(short["events"], events, strict=True):
@@ -112,14 +112,17 @@ def measure(suite, label, table, library, *, defer_package=False):
             package(root, EVIDENCE)
 
 
-def fast_paths(suite, library, smoke, *, scale=False, dp_sync=None):
+def fast_paths(suite, library, smoke, *, scale=False, dp_sync=None, world_size=256):
     """Use isolated CPU workers, one per decision path."""
     out = suite.root / "report"
     suite.step(1, suite.root / "imports.log", "scripts/cpu_import_smoke.py", "chain", env=CPU_ENV, timeout=300)
     extra = ("--node0-verified", PROBE) + (("--smoke",) if smoke else ("--library", library, "--dp-sync", dp_sync))
     if scale:
         extra += ("--scale",)
-    expected_paths, expected_events = (3, 3) if scale else (1, 2) if smoke else (8, 228)
+    if not (smoke or scale):
+        extra += ("--world-size", str(world_size))
+    expected_paths, expected_events = ((3, 3) if scale else (1, 2) if smoke else
+                                       (len(WORLD_PATHS[world_size]), {64: 13, 128: 25, 256: 114}[world_size]))
     suite.step(1, suite.root / "t3.log", "scripts/t3_fast.py", "--output", out, *extra,
                cpus=None if smoke else expected_paths, env=CPU_ENV, timeout=3600)
     write_json(suite.root / "steps.json", suite.plan)
@@ -129,27 +132,23 @@ def fast_paths(suite, library, smoke, *, scale=False, dp_sync=None):
                 or summary["path_count"] != expected_paths):
             raise ValueError(f"incomplete or blocked paths: {out}")
         if not smoke and not scale:
-            for name in FORMAL:
-                for mtti in MTTIS:
-                    load_path(out, name, mtti, library)
+            for name in WORLD_PATHS[world_size]:
+                load_path(out, name, WORLD_MTTI[world_size], library)
             package(suite.root, ["report", "source.json", "inputs.json"])
             print("T3", out, "seconds", summary.get("elapsed_s"), flush=True)
     return out
 
 
-def chain_jobs(paths, library, only=None):
-    """Select all 600 s chains and only genuinely different 1200 s layouts."""
-    jobs = {}
-    for name in FORMAL:
-        base, other = (load_path(paths, name, m, library) for m in MTTIS)
-        jobs[name] = base
-        if any(a["layout"] != b["layout"] for a, b in zip(base["events"], other["events"], strict=True)):
-            jobs[name + "-1200"] = other
+def chain_jobs(paths, library, only=None, world_size=256, group=None):
+    """Load one measured scale, optionally selecting a 256-card group or one stream."""
+    names = WORLD_PATHS[world_size]
+    if group is not None:
+        names = {1: ("A-11", "B-11"), 2: ("A-22", "A-33")}[group]
     if only:
-        if only not in jobs:
-            raise ValueError(f"{only} duplicates the 600 s layout path or is not an admitted chain")
-        return {only: jobs[only]}
-    return jobs
+        if only not in names:
+            raise ValueError("wrong stream for this scale")
+        names = (only,)
+    return {name: load_path(paths, name, WORLD_MTTI[world_size], library) for name in names}
 
 
 def checked_dp(path: Path):
@@ -204,12 +203,19 @@ def main():
     parser.add_argument("--library", type=Path, help="fitted sync14/library")
     parser.add_argument("--paths", type=Path, help="new T3 report directory")
     parser.add_argument("--smoke", type=Path, help="successful two-node smoke output")
-    parser.add_argument("--only", choices=FORMAL + tuple(n+"-1200" for n in FORMAL))
-    parser.add_argument("--dp-sync", type=Path, help="measured DP8 evidence from t0-14b")
+    parser.add_argument("--world-size", type=int, choices=WORLD_PATHS, default=256)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--only", choices=sum(WORLD_PATHS.values(), ()))
+    selection.add_argument("--group", type=int, choices=(1, 2), help="256-card group 1 (A-11/B-11) or 2 (A-22/A-33)")
+    parser.add_argument("--dp-sync", type=Path, help="measured DP evidence from t0-14b")
     parser.add_argument("--resume-from", type=Path, action="append", default=[], help="previous main output root")
     parser.add_argument("--jobid", default=os.getenv("SLURM_JOB_ID"))
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    if args.world_size != 256 and args.phase not in ("t3", "main"):
+        parser.error("--world-size is only for t3 and main")
+    if args.group and (args.phase != "main" or args.world_size != 256):
+        parser.error("--group is only for 256-card main")
     if not args.output.startswith("soft_chain_") or args.output != Path(args.output).name:
         parser.error("choose a fresh soft_chain_ directory name")
     if args.phase == "t3" and args.library is None:
@@ -238,7 +244,7 @@ def main():
     elif args.phase == "t3":
         if not args.dp_sync.is_absolute():
             parser.error("use an absolute t0 DP evidence path")
-        checked_dp(args.dp_sync)
+        validate_dp_sync(checked_dp(args.dp_sync), args.world_size)
     if args.phase != "smoke" and (not args.library or not args.library.is_absolute() or not args.library.is_dir()):
         parser.error("--library needs an absolute sync14/library directory")
     if args.phase == "main":
@@ -253,7 +259,7 @@ def main():
                 or read_json(proof / "shared_samples.json")["cache_sha256"] != sha(CACHE / "cache.json")
                 or read_json(proof / "provenance.json")["source"]["commit"] != source_identity()["commit"]):
             raise ValueError("two-node smoke did not validate this cache and commit")
-        tables = chain_jobs(args.paths, args.library, args.only)
+        tables = chain_jobs(args.paths, args.library, args.only, args.world_size, args.group)
     if supplement:
         if args.phase == "t5":
             tables = {"T5": timed_path(args.paths, args.library)}
@@ -264,7 +270,7 @@ def main():
     jobid = args.jobid or ("1234" if args.dry_run else input("Existing allocation ID: ").strip())
     if not jobid.isdecimal():
         raise ValueError("invalid job ID")
-    count = {"t3": 1, "smoke": 2}.get(args.phase, 32)
+    count = {"t3": 1, "smoke": 2}.get(args.phase, args.world_size // 8)
     batch.NODE_COUNTS["chain"] = batch.CHAIN_PARTS["chain"] = count
     suite = batch.Collection(SimpleNamespace(output=RUNS / args.output, dry_run=args.dry_run,
                                            jobid=jobid, nodelist=None, only=("chain",)))
@@ -274,7 +280,8 @@ def main():
             inputs["paths"] = str(args.paths)
         write_json(suite.root / "inputs.json", inputs)
     if args.phase in ("t3", "smoke", "t4"):
-        out = fast_paths(suite, args.library, args.phase == "smoke", scale=args.phase == "t4", dp_sync=args.dp_sync)
+        out = fast_paths(suite, args.library, args.phase == "smoke", scale=args.phase == "t4",
+                         dp_sync=args.dp_sync, world_size=args.world_size)
         if args.phase == "t3" or args.dry_run:
             return
         if args.phase == "t4":

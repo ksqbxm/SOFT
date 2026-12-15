@@ -6,7 +6,7 @@
 
 发布目录为 `/public/home/qianyj1/harry/lxh/e2e_runs/soft_samples_14b_s1234_n192000_v1`。请传递该绝对目录和 **cache.json 文件的 SHA-256**。控制器输出的 `CACHE_JSON_SHA256` 即该值。清单自身的 SHA-256 单独用于核对传输。发布成功后，控制器会打印 `CKPT_HANDOFF`，对应当次构建目录下的 `ckpt_handoff.json`。
 
-在干净的 SOFT 工作树上使用现有分配。先执行 `df -h /public/home/qianyj1`，确认可用空间至少 200 GB，再执行 `python3 -B scripts/export_samples14.py --eval-iters 0 --eval-interval 100000`。脚本使用 check_idle.py、预览和两次无设备 CPU 启动。第一次在真实镜像冷导入 torch、GPTDataset 和 helpers_cpp，第二次导出。两次只读挂载 /opt/hyhal，均不映射设备。保留已有目录。从 r3 起自动选择可用的同一编号 N，用于 `_build_rN`、`_build_rN_preview` 和 `.partial_rN`。构建区、预览区、临时缓存和目标目录均不能复用。导出在独立的进程中直接加载 Megatron 的数据集模块，按需编译该工作树的 CPU 索引扩展。导出不修改共享索引。正式目录仅在逐文件复验成功后发布，文件权限 0444，目录 0555。不要在缓存目录写训练状态。验证时在目录内运行 `sha256sum -c SHA256SUMS`。
+在干净的 SOFT 工作树上使用现有分配。先执行 `df -h /public/home/qianyj1`，确认可用空间至少 30 GB，再执行 `python3 -B scripts/export_samples14.py --eval-iters 0 --eval-interval 100000`。脚本使用 check_idle.py、预览和两次无设备 CPU 启动。第一次在真实镜像冷导入 torch、GPTDataset 和 helpers_cpp，第二次导出。两次只读挂载 /opt/hyhal，均不映射设备。保留已有目录。从 r3 起自动选择可用的同一编号 N，用于 `_build_rN`、`_build_rN_preview` 和 `.partial_rN`。构建区、预览区、临时缓存和目标目录均不能复用。导出在独立的进程中直接加载 Megatron 的数据集模块，按需编译该工作树的 CPU 索引扩展。导出不修改共享索引。正式目录仅在逐文件复验成功后发布，文件权限 0444，目录 0555。不要在缓存目录写训练状态。验证时在目录内运行 `sha256sum -c SHA256SUMS`。
 
 ## 合同
 

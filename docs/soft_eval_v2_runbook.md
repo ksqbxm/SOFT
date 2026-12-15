@@ -20,7 +20,7 @@ cd "$RUNS/soft-eval-v2-src"
 df -BG "$RUNS"
 ```
 
-先设置 `RUNS` 为共享输出父目录，并确认至少 200 GB 可用。上面的 fetch 在修复分支发布后执行。正式 atomic 启动器通过 `check_idle.py` 逐节点选择 TRUE_IDLE；磁盘、八卡和节点状态检查均须完成。容器内从仓库根运行：
+先设置 `RUNS` 为共享输出父目录，并确认至少 30 GB 可用。上面的 fetch 在修复分支发布后执行。正式 atomic 启动器通过 `check_idle.py` 逐节点选择 TRUE_IDLE；磁盘、八卡和节点状态检查均须完成。容器内从仓库根运行：
 
 ```bash
 export LAUNCH_BACKEND=torchrun

@@ -14,39 +14,38 @@ from experiments.e2e_eval.config import (ENV, MODELS, RECOVERY_PROBE_ENV,
                                          digest, layout, rank_mapping,
                                          read_json, write_json)
 from experiments.e2e_eval.dp_exposure import validate_dp_sync
-from experiments.e2e_eval.faults.gen_sequences import FROZEN, read_sequence
+from experiments.e2e_eval.faults.gen_sequences import (FROZEN, V2,
+                                                       read_sequence,
+                                                       resolve_event)
 from experiments.e2e_eval.node0_evidence import checked_probe
 
 FORMAL = ("A-11", "A-22", "A-33", "B-11")
-MTTIS = (600, 1200)
+WORLD_PATHS = {64: ("A-11-w64", "B-11-w64"), 128: ("A-11-w128", "B-11-w128"), 256: FORMAL}
+WORLD_MTTI = {64: 2400, 128: 1200, 256: 600}
 SCALE = {f"T4-{world}": world for world in (64, 128, 256)}
 
 
 def path_file(root: Path, name: str, mtti: int) -> Path:
     """Find one table relative to the fresh output root."""
-    if not ((name in FORMAL and mtti in MTTIS) or ((name == "smoke" or name in SCALE) and mtti == 600)):
+    if not (any(name in paths and mtti == WORLD_MTTI[w] for w, paths in WORLD_PATHS.items())
+            or ((name == "smoke" or name in SCALE) and mtti == 600)):
         raise ValueError("unknown T3 path")
     pp = 2 if name == "smoke" else 8
     return root / "paths" / f"{name}-pp{pp}-mtti{mtti}-hbm30.6.json"
 
 
 def _trace(name):
-    if name != "smoke":
-        file = FROZEN / ("A-11.json" if name in SCALE else f"{name}.json")
+    if name in SCALE:
+        # Historical T4 only. Never use v1 physical targets for a chain.
+        file = FROZEN / "A-11.json"
         trace = read_sequence(file)
-        if name in SCALE:
-            # Bind every scale to the same frozen input. Only the loss denominator changes.
-            world = SCALE[name]
-            first = dict(trace["events"][0], lost_fraction=1 / world)
-            trace.update(sequence_id=name, world_size=world, events=[first])
-        return trace, hashlib.sha256(file.read_bytes()).hexdigest()
-    # Separate from the cross-system 256-card traces. The first repair must park rank zero and keep its control process alive.
-    trace = dict(sequence_id=name, world_size=16, gpus_per_node=8, repair=False, events=[
-        dict(fault_index=i, kind="single_gpu", failed_ranks=[rank], offset=offset,
-             positions=[dict(node_index=rank // 8, local_gpu=rank % 8)], cumulative_lost=i, lost_fraction=i / 16)
-        for i, (rank, offset) in enumerate(((7, .25), (10, .6)), 1)
-    ])
-    return trace, digest(trace)
+        world = SCALE[name]
+        first = dict(trace["events"][0], lost_fraction=1 / world)
+        trace.update(sequence_id=name, world_size=world, events=[first])
+    else:
+        file = V2 / f"{name}.json"
+        trace = read_sequence(file)
+    return trace, hashlib.sha256(file.read_bytes()).hexdigest()
 
 
 def _library_path(path):
@@ -71,16 +70,16 @@ def load_path(root: Path, name: str, mtti: int, library: Path | None) -> dict:
     calibration = None if smoke else digest(read_json(_library_path(library)))
     trace, sha = _trace(name)
     dims = dict(MODELS["14b"], layers=8, tp=4, pp=2) if smoke else dict(MODELS["14b"], tp=4, pp=8)
-    gbs = 256 if smoke else 1024
+    gbs = 256 if smoke else 1024 if name in SCALE else 4 * trace["world_size"]
     initial = layout(dims, trace["world_size"], gbs=gbs)
-    expected = dict(model="14b", sequence_id=name, mtti_s=mtti, budget_gib=30.6, gbs=gbs,
+    expected = dict(model="14b", world_size=trace["world_size"], sequence_id=name, mtti_s=mtti, budget_gib=30.6, gbs=gbs,
                     global_uniform=True, allow_node0_idle=True, padded_vocab_size=152576,
                     tp=4, pp=dims["pp"], dp=len(initial["replicas"]), layers=dims["layers"],
                     rank_mapping=rank_mapping(initial, trace["world_size"]),
                     sequence_sha256=sha, calibration_digest=calibration,
                     initial_layout=initial)
     if not smoke:
-        validate_dp_sync(table["dp_sync"])
+        validate_dp_sync(table["dp_sync"], 256 if name in SCALE else trace["world_size"])
     if digest(table["dp_sync"]) != summary["dp_sync_digest"]:
         raise ValueError("wrong t0 DP calibration")
     if (table["hardware_bytes"] != 68_702_699_520 or table.get("recovery_margin_bytes") != 2**30
@@ -91,6 +90,11 @@ def load_path(root: Path, name: str, mtti: int, library: Path | None) -> dict:
         raise ValueError("wrong T3 calibration, run, or initial layout")
     active = alive = set(range(trace["world_size"]))
     for original, row in zip(trace["events"], table["events"], strict=True):
+        if trace["schema_version"] == 2:
+            original = resolve_event(original, active, alive, trace["world_size"])
+            if (table.get("fault_stream_version") != 2 or row["zero_copies"] or row["min_copies"] < 1
+                    or row["dp"] != len(row["layout"]["replicas"])):
+                raise ValueError("invalid v2 stream or missing state")
         victims = set(original["failed_ranks"])
         alive = alive - victims
         target = {r for rep in row["layout"]["replicas"] for stage in rep["stages"] for r in stage["ranks"]}
@@ -129,8 +133,8 @@ def _worker(output, name, mtti, data, verified, dp_record):
 
 
 def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: bool, *,
-        scale: bool = False, dp_sync: Path | None = None) -> dict:
-    """Retain per-path evidence and compare 1200 s against 600 s without serializing the search."""
+        scale: bool = False, dp_sync: Path | None = None, world_size: int = 256) -> dict:
+    """Run the frozen streams for one scale in parallel, using its own t0 bandwidth."""
     from experiments.e2e_eval import chain_planner as cp
 
     start = time.monotonic()
@@ -148,9 +152,10 @@ def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: 
         if data["provenance"].get("cross_layout_sync") != "measured_14b_dp2" or "sync_probe" not in data:
             raise ValueError("expected the fitted sync14 library")
         if not dp_sync:
-            raise ValueError("measured t0 DP8 required")
-        dp_record = validate_dp_sync(read_json(dp_sync))
-        jobs = [(name, 600) for name in SCALE] if scale else [(name, mtti) for name in FORMAL for mtti in MTTIS]
+            raise ValueError("measured t0 DP sync required")
+        dp_record = validate_dp_sync(read_json(dp_sync), world_size)
+        jobs = [(name, 600) for name in SCALE] if scale else [
+            (name, WORLD_MTTI[world_size]) for name in WORLD_PATHS[world_size]]
     output.mkdir(parents=True, exist_ok=False)
     (output / "paths").mkdir()
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
@@ -163,12 +168,6 @@ def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: 
             rows.append(row)
             print(row["file"], "elapsed_s", row["elapsed_s"], "gate_ok", row["gate_ok"], flush=True)
     rows.sort(key=lambda r: (r["sequence_id"], r["mtti_s"]))
-    comparisons = []
-    if not smoke and not scale:
-        for name in FORMAL:
-            ref, other = [read_json(path_file(output, name, m)) for m in MTTIS]
-            comparisons.append(dict(sequence_id=name, **cp.compare(ref, other)))
-    write_json(output / "comparisons.json", comparisons)
     summary = dict(paths=rows, path_count=len(rows), event_count=sum(r["events"] for r in rows),
                    node0_verified=verified, dp_sync_digest=digest(dp_record), available_cpus=cpus, workers=len(jobs),
                    calibration_digest=digest(data) if data else None, elapsed_s=time.monotonic() - start,
@@ -183,6 +182,7 @@ if __name__ == "__main__":
     parser.add_argument("--library", type=Path)
     parser.add_argument("--node0-verified", type=Path, required=True)
     parser.add_argument("--dp-sync", type=Path, help="t0-14b/dp_sync.json")
+    parser.add_argument("--world-size", type=int, choices=WORLD_PATHS, default=256)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--smoke", action="store_true")
     modes.add_argument("--scale", action="store_true", help="T4 first A-11 event at 64, 128 and 256 GPUs")

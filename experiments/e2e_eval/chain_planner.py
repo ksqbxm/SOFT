@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from .config import (ENV, IMAGE, MODELS, RECOVERY_PROBE_ENV, digest, layout,
                      rank_mapping, read_json, write_json)
-from .faults.gen_sequences import read_sequence
+from .faults.gen_sequences import read_sequence, resolve_event
 from .node0_evidence import checked_probe
 from .planner_cpu.nonuniform_parallel_layout import (NonuniformParallelLayout,
                                                      ParameterSemanticId)
@@ -207,6 +207,25 @@ def _memory(target, estimator, budget):
                 predicted_peak_gib=peak / GIB, headroom_gib=budget - peak / GIB)
 
 
+def minimum_copies(source, victims) -> int:
+    """Count surviving copies of the least-replicated TP slice before the repair.
+
+    The common grid exactly resolves every fractional TP boundary. The first
+    and last layer cover input and output parameters respectively.
+    """
+    width = math.lcm(*(stage.tp_size for rep in source.replicas for stage in rep.stages))
+    counts = [[len(source.replicas)] * width for _ in range(source.num_layers)]
+    for rep in source.replicas:
+        for stage in rep.stages:
+            stride = width // stage.tp_size
+            for i, rank in enumerate(stage.tp_ranks):
+                if rank in victims:
+                    for layer in range(stage.layer_start, stage.layer_end):
+                        for part in range(i * stride, (i+1) * stride):
+                            counts[layer][part] -= 1
+    return min(map(min, counts))
+
+
 def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, library: dict, *,
            smoke: bool = False, global_uniform: bool | None = None, dp_sync=None) -> dict:
     """Walk one sequence. A failure closes only this path. No later event is silently removed."""
@@ -220,7 +239,8 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
     if v2:
         if model != "14b" or pp != (2 if smoke else 8):
             raise ValueError("TP4 chain topology mismatch")
-        args.global_batch_size = 256 if smoke else 1024
+        args.global_batch_size = (256 if smoke else 1024 if sequence["sequence_id"].startswith("T4-")
+                                  else 4 * sequence["world_size"])
         args.global_uniform, args.initial_pp, args.allow_node0_idle = global_uniform, pp, True
         args.dp_sync = None if smoke else (dp_sync or dp2_prior(library))
     gbs = args.global_batch_size
@@ -235,7 +255,7 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
         source = initial_layout(model, pp, sequence["world_size"])
     schema = parameter_schema(args)
     events = []
-    path = dict(model=model, tp=4 if smoke or v2 else 8, pp=pp, dp=len(source.replicas), layers=args.num_layers,
+    path = dict(model=model, world_size=sequence["world_size"], tp=4 if smoke or v2 else 8, pp=pp, dp=len(source.replicas), layers=args.num_layers,
                 gbs=gbs, mtti_s=mtti, budget_gib=budget, hardware_bytes=HARDWARE_BYTES,
                 sequence_id=sequence["sequence_id"], initial_layout=source.to_dict(), events=events,
                 calibration="14b_e1" if library else "uncalibrated_prior",
@@ -262,7 +282,15 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
                     padded_vocab_size=args.padded_vocab_size, Q0=gbs/initial.qmodel.t_hat(source),
                     rank_mapping=rank_mapping(path["initial_layout"], sequence["world_size"]))
     alive = set(source.active_ranks)
+    stream = sequence.get("schema_version") == 2
+    if stream:
+        path["fault_stream_version"] = 2
     for event in sequence["events"]:
+        if stream:
+            if source is None:
+                events.append(dict(event, status="not_run", feasible=None, optimality_gap=None))
+                continue
+            event = resolve_event(event, source.active_ranks, alive, sequence["world_size"])
         failed = set(event["failed_ranks"])
         if not failed or not failed <= alive:
             raise ValueError("invalid or repeated physical failure")
@@ -274,6 +302,14 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
             continue
         victims = frozenset(failed.intersection(source.active_ranks))
         row.update(active_victims=sorted(victims), idle_victims=sorted(failed - victims))
+        if stream:
+            copies = minimum_copies(source, victims)
+            row.update(dp_before=len(source.replicas), min_copies=copies, zero_copies=copies == 0)
+            if not copies:
+                row.update(status="coverage_gap", stop_reason="coverage_gap", feasible=False,
+                           proven_optimal=False, dp=0)
+                source = None
+                continue
         estimator = engine._memory_estimator(args, source, library)
         if v2 and smoke:
             args.force_uniform_pp = 1 if event["fault_index"] == 1 else None
@@ -293,7 +329,7 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
                     or not math.isclose(row["Q"] * row["predicted_step_s"], args.global_batch_size)
                     or not math.isclose(row["Q"] * mtti * math.exp(-row["R"] / mtti), row["J"])):
                 raise ValueError("inconsistent peak, Q, J or predicted step")
-            row.update(layout=target.to_dict(), active_ranks=sorted(active), idle_ranks=sorted(alive - active),
+            row.update(layout=target.to_dict(), dp=len(target.replicas), active_ranks=sorted(active), idle_ranks=sorted(alive - active),
                        microbatches=[r.num_microbatches for r in target.replicas], **peaks)
             if v2:
                 row.update(q_ratio=row["Q"]/path["Q0"], rank_mapping=rank_mapping(row["layout"], sequence["world_size"]),
@@ -332,12 +368,12 @@ def _summary(path, file, verified):
     worst = min((e for e in events if e["feasible"]), key=lambda e: e["headroom_gib"], default=None)
     failure = next((e for e in events if e["feasible"] is False), None)
     blocked = [e["fault_index"] for e in events
-               if any(r == 0 or (r < 8 and not verified) for r in e["failed_ranks"])]
+               if any(r == 0 or (r < 8 and not verified) for r in e.get("failed_ranks", []))]
     low = [e["fault_index"] for e in events if e["feasible"] and e["headroom_gib"] < 1]
     transient = [e["fault_index"] for e in events if e["feasible"]
                  and e["recovery_headroom_bytes"] < path.get("recovery_margin_bytes", 0)]
     return dict(
-        final_active=len(events[-1].get("active_ranks", [])) if events else 0,
+        final_active=len(events[-1]["active_ranks"]) if events and events[-1]["feasible"] else None,
         retirements=sum(e.get("strategy") == "drop_replica" for e in events),
         replica_decrease=sum(e.get("replica_decrease", 0) for e in events),
         global_repairs=sum(e.get("strategy") == "global_uniform_repair" for e in events),
@@ -350,7 +386,7 @@ def _summary(path, file, verified):
         max_gap=max((e["optimality_gap"] for e in events if e.get("optimality_gap") is not None), default=None),
         unproven_events=[e["fault_index"] for e in events if e.get("proven_optimal") is False],
         file=file, sequence_id=path["sequence_id"], pp=path["pp"], mtti_s=path["mtti_s"],
-        budget_gib=path["budget_gib"], events=len(events), lost_cards=sum(len(e["failed_ranks"]) for e in events),
+        budget_gib=path["budget_gib"], events=len(events), lost_cards=sum(len(e.get("failed_ranks", [])) for e in events),
         idle_only=sum(e["status"] == "idle_only" for e in events),
         first_failure=failure and failure["fault_index"], failure_reason=failure and failure["status"],
         predicted_peak_gib=worst and worst["predicted_peak_gib"], min_headroom_gib=worst and worst["headroom_gib"],

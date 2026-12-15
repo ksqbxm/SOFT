@@ -1,6 +1,6 @@
 # 8b 校准与建库
 
-在与正式评测相同的 HCU 容器和 DTK 环境里执行。需要可由 `srun` 启动的两台空闲节点，每台 8 卡，所有节点可见同一份代码、分词器、数据集和输出目录。按主 runbook 用 `check_idle.py` 核实节点，并确认输出盘至少有 200 GB 空间。脚本会用 `experiments/e2e_eval/config.py` 的 8b 训练参数和环境启动，记录每个布局的实际 argv 和硬件指纹。模型为 36 层、隐藏维 4096、32 个查询头、8 个 KV 组、head dim 128、padding 后词表 152064、序列 2048、microbatch size 1。
+在与正式评测相同的 HCU 容器和 DTK 环境里执行。需要可由 `srun` 启动的两台空闲节点，每台 8 卡，所有节点可见同一份代码、分词器、数据集和输出目录。按主 runbook 用 `check_idle.py` 核实节点，并确认输出盘至少有 30 GB 空间。脚本会用 `experiments/e2e_eval/config.py` 的 8b 训练参数和环境启动，记录每个布局的实际 argv 和硬件指纹。模型为 36 层、隐藏维 4096、32 个查询头、8 个 KV 组、head dim 128、padding 后词表 152064、序列 2048、microbatch size 1。
 
 ## 采集
 

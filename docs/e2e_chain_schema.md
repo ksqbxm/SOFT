@@ -24,7 +24,7 @@ SOFT 在 `measurements/` 下保留如下复算材料。
 
 校验器先检查汇总字段和公式，再对 SOFT 使用上述材料从头复算，并要求与汇总一致。解析失败、缺失证据、OOM、跳步、样本不符、时间或峰值异常均不得算作成功。不会补零或跳过失败后继续生成测量。除明确注明为 SOFT 专用的底层证据外，比较系统沿用以下时间、单位、样本和恢复损失定义，各自标明策略、控制面及可用的诊断字段。
 
-历史 GBS128 链沿用原先 5–10 个稳态步的校验规则。下文的窗口定义用于本轮 GBS1024 和 256 冒烟。
+历史 GBS128 链沿用原先 5–10 个稳态步的校验规则。下文的窗口定义用于本轮 GBS256、512、1024 和 16 卡冒烟。
 
 ## 汇总与时间轴
 
@@ -44,15 +44,18 @@ SOFT 在 `measurements/` 下保留如下复算材料。
 
 `steps[]` 的 `iteration` 从 1 开始，`start_s` 和 `end_s` 为训练就绪或上次提交至本次提交，差值为 `duration_s`。不附加跨卡计时屏障。每步保留 `loss_by_rank`，`loss` 取报告 lm loss 的最小物理 rank（`loss_rank`），`loss_agrees` 标识所有已观测值是否相等。
 
-`sample_start` 从零开始计算逻辑消费量，`cache_start` 为它对 192000 取模的结果，`samples` 为本步提交量。正式 GBS 1024，冒烟 GBS 256。零基步 s 内第 i 条的缓存 ID 是 `(s × GBS + i) mod 192000`。预取、故障前未提交的前缀和重算不推进消费量。按布局中的副本顺序连接每个首段 TP0 的见证，逐条验证 ID，按 128 行缓存块验证内容，保存整个有序批次的 `batch_sha256`。第 188 个正式步的批内回绕必须保序。第 20 步的 `chain_t0_verified` 覆盖正式 20480 条或冒烟 5120 条。离线校验覆盖所有已提交步，包括恢复步。详见[四仓交接](handoff_gbs1024.md)。
+`sample_start` 从零开始计算逻辑消费量，`cache_start` 为它对 192000 取模的结果，`samples` 为本步提交量。64、128、256 卡正式 GBS 依次为 256、512、1024，冒烟 GBS 256。零基步 s 内第 i 条的缓存 ID 是 `(s × GBS + i) mod 192000`。预取、故障前未提交的前缀和重算不推进消费量。按布局中的副本顺序连接每个首段 TP0 的见证，逐条验证 ID，按 128 行缓存块验证内容，保存整个有序批次的 `batch_sha256`。256 卡第 188 步的批内回绕必须保序。第 20 步的 `chain_t0_verified` 覆盖20 × GBS 条。离线校验覆盖所有已提交步，包括恢复步。详见[四仓交接](handoff_gbs1024.md)。
 
 `spec.json` 的 `execution_contract_digest` 覆盖完整 `contract`，含 `padded_vocab_size=152576`、`initial_layout` 和按物理 rank 索引的 `rank_mapping`。每项是零基数组 `[replica_id, stage_id, tp_rank]`，非活动卡为 null。初始与逐事件映射同时写入表和汇总，从每卡的 `rank_location` 与有效词表复核。跨策略布局比较用 `layout.json` 和 `rank_mapping.json`，工作负载摘要单独保存。只有物理 rank 0 受保护。闲置不可逆，若 0 退出训练，`measurements/control_plane.json` 需证实同一 PID 在停车与链结束时分别应答。
 
-新链的 `dp_sync` 来自独立 t0 的 DP8 标定。DP 暴露估计为最重卡 FP32 梯度字节乘 `2(n−1)/n` 再除以带宽。`dp_gradient` 保留峰值、均值和最重卡位置。T4 各规模的 `t0.dp_sync` 同时报告实测、预测及相对误差，沿用 DP8 带宽。全局均匀候选名为 `global_uniform_repair`。当没有保持原训练状态的 donor 时，donor 列表为空，等待为 null，状态传输仍照实计时。
+新链的 `dp_sync` 来自本规模独立 t0 的 DP2、DP4 或 DP8 标定。DP 暴露估计为最重卡 FP32 梯度字节乘 `2(n−1)/n` 再除以带宽。`dp_gradient` 保留峰值、均值和最重卡位置。T4 各规模的 `t0.dp_sync` 同时报告实测、预测及相对误差，沿用 DP8 带宽。全局均匀候选名为 `global_uniform_repair`。当没有保持原训练状态的 donor 时，donor 列表为空，等待为 null，状态传输仍照实计时。
+
+新版步骤另存 `commit_wall_ns`、`learning_rate`、`active_count` 和 `idle_count`。时间间隔仍按同一个幸存者的单调时钟计算。无故障报告的逐步记录在 `intervals` 中。
 
 ## 每次故障
 
-- `fault_index`、`failed_ranks`、`positions`、`active_victims`、`idle_victims`、`cumulative_lost`、`lost_fraction` 记录本次与累计的物理损失。B 序列有 18 次事件，丢 32 卡。
+- `fault_index`、`failed_ranks`、`positions`、`active_victims`、`idle_victims`、`cumulative_lost`、`lost_fraction` 记录本次与累计的物理损失。`fault_stream_version=2` 使用[共享随机流](handoff_faults_v2.md)。按上一提交的训练布局和 `u` 算出 `target_ranks`，并记录 `active_count_before`。每张物理卡只计一次，`previously_failed_ranks` 不重复计入 `failed_ranks`。节点可有旧故障，最终丢卡按实际并集统计。
+- `dp_before` 和 `dp` 分别表示故障前和恢复后的训练副本数。`min_copies` 是故障后、搬运前旧布局中每层 TP 分片的最少幸存份数。按 TP 宽度的最小公倍数细分分片。若 `zero_copies` 为真，报告 `coverage_gap`，停止该路径，不虚构后续映射。
 - `iteration` 是该事件的首个提交步。`offset` 是冻结的步内比例，`reference_step_s` 是上一段稳态中位数。逻辑信号由本地定时器按二者乘积触发，保留 `injection_s` 和相对定时器开始的 `actual_offset_s`。命中活动卡时，SOFT 排空未提交的前反向前缀（`prefix_microbatches`）并通过通信安全点。`exit_ready_s` 是计时幸存者到达安全点后的观测时刻，不能据此推断故障进程实际退出时刻。`detect_s` 从定时信号计至决策开始，包含排空及安全点等待。
 - `strategy`、`layout`、`active_ranks`、`idle_ranks`、`mtti_s`、`predicted_step_s` 和 T3 原始成本项随事件保存。SOFT 按表执行。`online` 保留在线重算的 elapsed、状态、在线布局和执行布局，`online_match` 按完整布局及成员和分配逐项比较。重算失败保留差异，不改变已经执行的路径。
 - `phases` 含 `detect_s`、`abort_s`、`decide_s`、`world_rebuild_s`、`group_build_s`、`state_transfer_s`、`barrier_s`、`recovery_step_wall_s`。均取同一个幸存者，状态搬运指本卡可观测的传输。`barrier_s` 单列迁移后、恢复步前的活动组同步屏障，已含在恢复墙钟内，与注入安全点等待和恢复步内的 donor 梯度等待分开。在线重算不计入查表决策。`wall_minus_phase_sum_s` 为恢复墙钟减去这些阶段之和，可能含未标记时间或阶段重叠，保留符号。
@@ -63,8 +66,8 @@ SOFT 在 `measurements/` 下保留如下复算材料。
 
 两项沿用主链的共享缓存、GBS 1024、每步证据和恢复计费。每项单独生成一个压缩包和同名 `.sha256`。包内每条路径的 `run/` 含 `chain_summary.json` 与 `measurements/`。
 
-- T4 依次使用同一 32 节点列表的前 8、16、32 个节点，TP4×PP8，DP2、4、8。三个初始布局每副本分别分配 512、256、128 个 microbatch。每个规模独立从第 1 条样本开始，首次故障均取冻结 A-11 第 1 个事件（节点 4、本地卡 2、rank 34），保留原偏移，丢卡比例按各自规模计算。控制器用主链的 sync14 库、600 秒 MTTI 和 30.6 GiB 为三个规模分别生成并核验决策表，再逐个测量。
-- T5 在 256 卡上读取已验证的 A-11/600 表的前四项，逐项核对 `A-11-short.json`。表中的代价列沿用主链，`source_table_sha256` 保存源表摘要。不额外算预测，`online` 和 `online_match` 均为 null。
+- 历史 T4（本轮不运行）依次使用同一 32 节点列表的前 8、16、32 个节点，TP4×PP8，DP2、4、8。三个初始布局每副本分别分配 512、256、128 个 microbatch。每个规模独立从第 1 条样本开始，首次故障均取冻结 A-11 第 1 个事件（节点 4、本地卡 2、rank 34），保留原偏移，丢卡比例按各自规模计算。控制器用主链的 sync14 库、600 秒 MTTI 和 30.6 GiB 为三个规模分别生成并核验决策表，再逐个测量。
+- T5 在 256 卡上读取已验证的 A-11/600 表的前四项，逐项核对 `v2/A-11-short.json`。表中的代价列沿用主链，`source_table_sha256` 保存源表摘要。不额外算预测，`online` 和 `online_match` 均为 null。
 - T5 顶层 `interval_s=600`。以第 20 步提交时刻为起点，目标 `scheduled_injection_s` 为起点加上故障编号乘 600 秒。中间持续训练，恢复也占用这段时间。计时幸存者在距目标不超过一个实测参考步时通知所有活动卡选定下一步。冻结 `offset` 仍决定未提交前缀的 microbatch 数，定时器按墙钟目标触发。实际触发由 `injection_s` 给出，`actual_interval_s` 是相邻两次信号的时间差（第一次相对起点），`injection_error_s` 是实际减目标。步长抖动或调度可能导致晚到，原样保留，后续目标不顺延。安全点退出和检测时间口径不变。
 - T5 的前 20 步和各事件的 6 至 9 步统计窗口与主链相同。首个故障前和各窗口结束后至下一次故障之间的普通步均进入 `steps`、总样本和总墙钟，事件的 `extra_steps` 记录窗口结束后的普通步数。`steady_peak` 覆盖该事件第 4 步至下一次故障前的全部步。最后一次故障完成统计窗口即结束。若达到 1,500 步仍未完成，保留失败证据。缓存按上述规则循环。
 
@@ -84,7 +87,7 @@ aftershock_excess_s[i] = max(0, aftershock_s[i] − observed_step_s)
 R_eq_s          = R_eq_base_s + sum(aftershock_excess_s)
 ```
 
-若所有目标卡本来已闲置，仍记录一次 `idle_only` 事件和同样的统计窗口。事件首步为普通提交，计入总样本量。此时只记录定时信号，`exit_ready_s` 在普通步提交后采集，无进程退出。没有恢复过程，因此恢复阶段、G_rec 和恢复损失均为零。窗口中的普通波动仍保留，计费时不作为故障余波。
+只有旧物理序列可能命中纯闲置卡。若所有目标卡本来已闲置，仍记录一次 `idle_only` 事件和同样的统计窗口。事件首步为普通提交，计入总样本量。此时只记录定时信号，`exit_ready_s` 在普通步提交后采集，无进程退出。没有恢复过程，因此恢复阶段、G_rec 和恢复损失均为零。窗口中的普通波动仍保留，计费时不作为故障余波。
 
 ## 主链逐故障预测对账
 

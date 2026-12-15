@@ -88,13 +88,15 @@ def test_p3_memory_requires_all_ranks_and_steps(tmp_path, mode):
     folder = tmp_path / "measurements"
     t0 = mode == "t0-14b"
     gbs = 1024 if t0 else 128
-    spec = dict(mode=mode, gbs=gbs, config_id="p3")
+    spec = dict(mode=mode, gbs=gbs, config_id="p3", world_size=256, train_iters=20)
     if t0:
         raw = config.layout(config.model_preset("14b", 256, mode), 256, gbs=gbs)
         contract = dict(padded_vocab_size=152576, rank_mapping=config.rank_mapping(raw, 256), initial_layout=raw)
         spec.update(contract=contract, execution_contract_digest=config.digest(contract), workload_id="b" * 64)
         config.write_json(tmp_path / "provenance.json", dict(source=dict(commit="a"*40, dirty=False)))
-        config.write_json(tmp_path / "shared_samples.json", dict(cache_sha256="c"*64))
+        batches = [[[i, 2048, "sample"] for i in range(start, start + 128)] for start in range(0, gbs * 20, 128)]
+        config.write_json(tmp_path / "shared_samples.json",
+                          dict(cache_sha256="c"*64, batch_sha256=[config.digest(batch) for batch in batches]))
     config.write_json(tmp_path / "spec.json", spec)
     config.write_json(folder / "measurements.json", dict(status="ok", config_id="p3", overlap_grad_reduce=False))
     with (folder / "events.jsonl").open("w") as stream:
@@ -109,7 +111,8 @@ def test_p3_memory_requires_all_ranks_and_steps(tmp_path, mode):
                     sync = dict(ready_s=.5 if rank == 5 else .25, done_s=.75 if rank == 9 else .625,
                                 grad_bytes=2048 if rank == 0 else 1024)
                     extra.update(rank_location=contract["rank_mapping"][rank], padded_vocab_size=152576,
-                                 dp_sync=sync)
+                                 dp_sync=sync, learning_rate=1e-5, loss=2.5 if rank % 32 >= 28 else None,
+                                 samples=batches[8 * (step - 1) + rank // 32] if rank % 32 == 0 else [])
                 heavy = rank == 244 and (not t0 or step == 1)
                 emit("commit", iteration=step, skipped=False, recovery=False, consumed_samples=gbs*step,
                      interval_start_s=step*(step-1)//2, interval_end_s=step*(step+1)//2, commit_interval_s=step,

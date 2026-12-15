@@ -14,8 +14,8 @@ import sys
 import time
 from pathlib import Path
 
-from config import (ATOMIC, DATA, P3_MODES, ROOT, TOKENIZER, read_json,
-                    validate_train_argv, write_json)
+from config import (ATOMIC, DATA, P3_MODES, ROOT, TOKENIZER, cyclic_samples,
+                    read_json, validate_train_argv, write_json)
 from nfs import publish_marker
 
 
@@ -129,7 +129,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
     pending = {"fault": False, "step": None, "previous_commit": None, "saved_s": 0.0}
     faults = {e["iteration"]: e for e in spec["faults"] if e["event_id"] >= attempt["next_event"]}
     first = True
-    cyclic = spec.get("mode") in ("chain", "t0-14b") and spec.get("gbs") in (256, 1024)
+    cyclic = cyclic_samples(spec)
     measure_dp = cyclic and (spec["mode"] == "t0-14b" or spec["case_id"].startswith("T4-"))
     diagnostics = None
     donor = None
@@ -187,7 +187,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             location = [position.replica_id, position.stage_id, position.tp_rank]
             if effective.padded_vocab_size != spec["contract"]["padded_vocab_size"] or effective.padded_vocab_size != 152576:
                 raise ValueError("padded vocabulary must be 152576")
-            if iteration < 20 and location != spec["contract"]["rank_mapping"][physical]:
+            if (not chain or iteration < 20) and location != spec["contract"]["rank_mapping"][physical]:
                 raise ValueError(f"wrong initial placement on rank {physical}: {location}")
         if first:
             first = False
@@ -195,11 +195,13 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                 pending["grad_bytes"] = gradient_bytes(bound.arguments["model"])
             if "overlap_grad_reduce" in spec and effective.overlap_grad_reduce is not False:
                 raise ValueError("formal evaluation requires effective overlap_grad_reduce=False")
+            if cyclic and "lr_decay_iters" in spec["contract"] and effective.lr_decay_iters != spec["contract"]["lr_decay_iters"]:
+                raise ValueError("effective learning rate horizon differs from the scale contract")
             if spec.get("mode") in P3_MODES:
                 if (effective.timing_log_level != 0 or effective.global_batch_size != spec["gbs"]
-                        or effective.micro_batch_size != 1 or effective.train_iters != 20
+                        or effective.micro_batch_size != 1 or effective.train_iters != spec.get("train_iters", 20)
                         or getattr(effective, "nonuniform_parallel_profile_timers", False)):
-                    raise ValueError("P3/t0 requires 20 steps, contracted GBS, MBS1, timers and profiling off")
+                    raise ValueError("no-fault run requires contracted steps and GBS, MBS1, timers and profiling off")
             if "comparison_overlap" in spec:
                 if (effective.overlap_grad_reduce != (spec["comparison_overlap"] == "on")
                         or effective.timing_log_level != 0
@@ -226,7 +228,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                 evidence = dict(input_sha256=fingerprint_inputs(), runtime=recorder.runtime_identity,
                                 effective_model={k: str(getattr(effective, k, None)) for k in fields})
                 if cyclic:
-                    evidence.update(padded_vocab_size=effective.padded_vocab_size,
+                    evidence.update(padded_vocab_size=effective.padded_vocab_size, lr_decay_iters=effective.lr_decay_iters,
                                     rank_mapping=spec["contract"]["rank_mapping"],
                                     execution_contract_digest=spec["execution_contract_digest"])
                 if "overlap_grad_reduce" in spec:
@@ -336,10 +338,11 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             pending["step"]["dp_sync"] = dict(ready_s=origin.elapsed_time(grad[1]) / 1000,
                                               done_s=origin.elapsed_time(grad[3]) / 1000,
                                               grad_bytes=pending["grad_bytes"])
-        if chain:
+        if cyclic:
             loss = result[0].get("lm loss")
-            pending["step"].update(loss=float(loss.detach().item()) if loss is not None else None,
-                                   donor=bool(watch), compute_start_s=start)
+            pending["step"]["loss"] = float(loss.detach().item()) if loss is not None else None
+        if chain:
+            pending["step"].update(donor=bool(watch), compute_start_s=start)
         return result
     if chain:
         step.chain = chain
@@ -368,8 +371,9 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             # Commit-to-commit includes data, host and optimizer overhead. Synchronous
             # save following the previous commit is timed independently.
             wall = now - pending["previous_commit"]
-            if spec.get("mode") == "t0-14b" or chain:
-                state.update(interval_start_s=pending["previous_commit"], interval_end_s=now)
+            if cyclic:
+                state.update(interval_start_s=pending["previous_commit"], interval_end_s=now,
+                             learning_rate=bound.arguments.get("learning_rate"))
             recorder.emit("commit", **dict(state, duration_s=wall - pending["saved_s"]), commit_interval_s=wall,
                           train_step_s=state["duration_s"], consumed_samples=int(get_args().consumed_train_samples),
                           peak_allocated_bytes=torch.cuda.max_memory_allocated(),
@@ -377,7 +381,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                              if spec.get("mode") in P3_MODES or chain else {}))
             if chain:
                 chain.commit(state, pending.pop("chain_state"), pending["previous_commit"], now)
-            elif measure_dp:
+            elif cyclic:
                 torch.cuda.reset_peak_memory_stats()
             pending.update(previous_commit=now, saved_s=0.0, step=None)
             if spec.get("mode") == ATOMIC and rank == 0 and iteration == spec["train_iters"]:

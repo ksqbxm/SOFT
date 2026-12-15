@@ -9,9 +9,9 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
-from config import (ATOMIC, PAPER_CKPT_INTERVAL, atomic_window, digest,
-                    parallel_identity, parse_json, read_json, surviving_ranks,
-                    validate_spec, write_json)
+from config import (ATOMIC, NO_FAULT_14B, PAPER_CKPT_INTERVAL, atomic_window,
+                    digest, parallel_identity, parse_json, read_json,
+                    surviving_ranks, validate_spec, write_json)
 from evidence import (active_after, boolean, fields, formal_window, net_pause,
                       rank_list, seconds, string, uint, validate_event,
                       workload_evidence)
@@ -52,6 +52,10 @@ def committed_batches(events, gbs, issues, expected_batches=None, layout=None):
             try:
                 batch = committed_rows(group, layout)
                 verify_batch(batch, iteration, gbs, expected_batches or [])
+                # Keep the full-precision last-stage loss rather than the rounded training log.
+                loss = next((r["loss"] for r in group if r.get("loss") is not None), None)
+                if loss is not None:
+                    e = dict(e, loss=loss)
             except ValueError as exc:
                 issues.append(f"attempt {attempt}, step {iteration}: {exc}")
         else:
@@ -256,8 +260,8 @@ def measured_stages(spec, commits, events, primary):
         ]
         window = (formal_window(rows, spec["contract"]["steady_window"]) if spec["mode"] == "formal"
                   else rows[5:10] if len(rows) >= 10 else [])
-        if spec["mode"] == "t0-14b":
-            window = rows if [e["iteration"] for e in rows] == list(range(1, 21)) else []
+        if spec["mode"] in NO_FAULT_14B:
+            window = rows if [e["iteration"] for e in rows] == list(range(1, spec["train_iters"] + 1)) else []
         if spec["mode"] == ATOMIC:
             wanted = atomic_window(spec["case_id"], k)
             window = [e for e in rows if e["iteration"] in wanted]
@@ -273,7 +277,7 @@ def measured_stages(spec, commits, events, primary):
             dict(
                 stage=k,
                 t_s=(statistics.median(e["commit_interval_s"] for e in window)
-                     if spec["mode"] == "t0-14b" and window else
+                     if spec["mode"] in NO_FAULT_14B and window else
                      statistics.mean(e["duration_s"] for e in window) if window else None),
                 valid_steps=len(rows),
                 effective_tokens_per_sample=tokens,
@@ -402,6 +406,8 @@ def add_step_metrics(m, commits):
         if e["replay"]:
             idx = next((j + 1 for j, r in enumerate(m["recoveries"]) if r.get("restart_attempt") == e["attempt"]), idx)
         loss = losses.get((e["attempt"], e["iteration"]))
+        if m.get("mode") in NO_FAULT_14B and e.get("loss") is not None:
+            loss = dict(loss=e["loss"], source="last_stage_commit")
         if e["recovery"] and loss and loss["loss"] == 0:
             loss = None
         alive_count = m["stages"][idx]["alive_gpus"] if idx < len(m["stages"]) else None
@@ -480,7 +486,7 @@ def parse_attempts(run: Path, spec: dict):
     primary = [e for e in events if e["rank"] == 0]
     receipt = run / "shared_samples.json"
     expected = read_json(receipt)["batch_sha256"] if receipt.is_file() else None
-    layout = spec["contract"].get("initial_layout") if spec.get("mode") == "t0-14b" else None
+    layout = spec["contract"].get("initial_layout") if spec.get("mode") in NO_FAULT_14B else None
     by_step, commits, anchors = committed_batches(events, spec["gbs"], issues, expected, layout)
     highwater = 0
     for commit in commits:
@@ -998,8 +1004,8 @@ def parse_run(run: Path) -> dict:
             "batch_verified", "gbs_consistent", "stage", "loss", "loss_source", "loss_missing_reason", "effective_tokens",
             "tokens_per_s", "effective_tokens_per_s", "effective_tokens_per_s_alive_gpu",
         ]
-        if spec["mode"] == "t0-14b":
-            columns += ["interval_start_s", "interval_end_s"]
+        if spec["mode"] in NO_FAULT_14B:
+            columns += ["interval_start_s", "interval_end_s", "learning_rate"]
         writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(commits)

@@ -9,7 +9,7 @@ python3 -B scripts/batch4_cluster.py /public/home/qianyj1/harry/lxh/e2e_runs/sof
 python3 -B scripts/batch4_cluster.py /public/home/qianyj1/harry/lxh/e2e_runs/soft_b5_prod_store_20261213 --only baseline32,prod32,prod64,pin-resihp,pin-top1 --calibration-root /public/home/qianyj1/harry/lxh/e2e_runs/soft_b5_e1_20261213/calibration/library --overlap ask --build-missing-index --checked-run
 ```
 
-- [控制器](../scripts/batch4_cluster.py)在共享目录检查可用空间至少 200 GB。实际输出目录及带 _preview 的预演目录都必须全新。提示时输入本人可用的原分配作业号。check_idle.py 在分配内实测节点，预演成功后才启动采集。所有 srun 子进程以 DEVNULL 作为 stdin，等效于 < /dev/null，只起 step。停止时在前台按 Ctrl+C，或从另一终端给本次打印的 controller PID 发 SIGTERM。不要执行 scancel 或按共享用户名批量杀进程。
+- [控制器](../scripts/batch4_cluster.py)在共享目录检查可用空间至少 30 GB。实际输出目录及带 _preview 的预演目录都必须全新。提示时输入本人可用的原分配作业号。check_idle.py 在分配内实测节点，预演成功后才启动采集。所有 srun 子进程以 DEVNULL 作为 stdin，等效于 < /dev/null，只起 step。停止时在前台按 Ctrl+C，或从另一终端给本次打印的 controller PID 发 SIGTERM。不要执行 scancel 或按共享用户名批量杀进程。
 - 单跑时仅改 --only 的列表，保留同一库、相同重叠设置，另选全新输出目录。pinresihp 是 pin-resihp 的别名。尚未校准时也可用一次 --only calibration,baseline32,prod32,prod64,pin-resihp,pin-top1，省略 --calibration-root。没带 baseline32 时退化倍数留空，不借用其他运行。正式和固定布局默认 `--overlap off`，交互模式 `--overlap ask` 也只接受 `off`。训练实参和报告均检查关闭证据。依据见 [S15](soft_eval_v2_s15.md)。
 - 训练镜像先核验 helpers_cpp 和本工作树来源。共享索引位于 /public/home/qianyj1/harry/lxh/e2e_runs/data_cache。显式 --build-missing-index 允许先记录路径、键和策略再构建。每项单独输出同名 .tar.gz 与 .tar.gz.sha256，运行失败也保留日志。校准失败时不能用旧库继续。
 

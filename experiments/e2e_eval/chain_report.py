@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import shutil
@@ -13,10 +14,12 @@ from pathlib import Path
 if __package__:
     from .config import digest, parse_json, rank_mapping, read_json, write_json
     from .dp_exposure import exposure
+    from .faults.gen_sequences import V2, read_sequence, resolve_event
     from .shared_samples import COUNT, GBS, VOCAB, committed_rows, verify_batch
 else:
     from config import digest, parse_json, rank_mapping, read_json, write_json
     from dp_exposure import exposure
+    from faults.gen_sequences import V2, read_sequence, resolve_event
     from shared_samples import COUNT, GBS, VOCAB, committed_rows, verify_batch
 
 
@@ -164,6 +167,8 @@ def _step(i, rows, active, gbs, expected, clock, layout):
     return dict(iteration=i, start_s=primary["interval_start_s"], end_s=primary["interval_end_s"],
                 duration_s=primary["commit_interval_s"], samples=len(samples), sample_start=start,
                 **({"cache_start": start % COUNT} if gbs != GBS else {}),
+                **({"learning_rate": primary["learning_rate"], "commit_wall_ns": primary["wall_ns"]}
+                   if "learning_rate" in primary else {}),
                 batch_sha256=checksum, batch_verified=True, loss=losses[str(loss_rank)], loss_rank=loss_rank,
                 loss_by_rank=losses, loss_agrees=len(set(losses.values())) == 1)
 
@@ -177,10 +182,12 @@ def _measure(summary, run, table, errors):
     summary.update(clock_rank=clock, clock_id=clocks.get(clock), capacity_bytes=capacity,
                    cache_sha256=receipt["cache_sha256"], table_sha256=digest(table))
 
-    def collect(begin, end, ranks, layout):
+    def collect(begin, end, ranks, layout, lost=0):
         window = []
         for i in range(begin, end):
             step = _step(i, commits[i], ranks, gbs, receipt["batch_sha256"], clock, layout)
+            if table.get("fault_stream_version") == 2:
+                step.update(active_count=len(ranks), idle_count=summary["world_size"]-lost-len(ranks))
             summary["steps"].append(step)
             window.append(step)
         return window
@@ -212,7 +219,7 @@ def _measure(summary, run, table, errors):
         end = marks[k + 1]["iteration"] if k + 1 in marks else max(commits) + 1
         _check(begin == len(summary["steps"]) + 1, f"unexpected boundary at fault {k}")
         active = set(plan["active_ranks"])
-        steps = collect(begin, end, active, plan["layout"])
+        steps = collect(begin, end, active, plan["layout"], plan["cumulative_lost"])
         _check(steps, f"no committed step at fault {k}")
         idle = plan["status"] == "idle_only"
         _check(mark["requested_offset"] == plan["offset"] and (k in phases) != idle,
@@ -293,7 +300,19 @@ def validate(report: dict) -> None:
            and (faults[0]["iteration"] > T0 if timed else faults[0]["iteration"] == T0+1), "invalid t0")
     check_peak(report["t0"]["peak"])
     alive = active.copy()
+    stream = None
+    if report.get("fault_stream_version") == 2:
+        path = V2 / (report["sequence_id"] + ".json")
+        stream = read_sequence(path)["events"]
+        _check(len(stream) == len(faults) and hashlib.sha256(path.read_bytes()).hexdigest() == report["sequence_sha256"],
+               "wrong frozen stream")
     for k, event in enumerate(faults, 1):
+        if stream:
+            resolved = resolve_event(stream[k-1], active, alive, report["world_size"])
+            _check(all(event[key] == value for key, value in resolved.items())
+                   and event["dp"] == len(event["layout"]["replicas"])
+                   and not event["zero_copies"] and event["min_copies"] >= 1,
+                   f"bad stream mapping or state coverage at fault {k}")
         failed = set(event["failed_ranks"])
         victims = failed & active
         idle = not victims
@@ -368,6 +387,8 @@ def _build(run, table, failure=None):
                   mtti_s=table["mtti_s"], calibration_digest=table.get("calibration_digest"),
                   sequence_sha256=table.get("sequence_sha256"), planned_faults=len(table["events"]),
                   status="ok", failed_fault_index=None, errors=[], steps=[], faults=[])
+    if table.get("fault_stream_version") == 2:
+        report["fault_stream_version"] = 2
     if table["gbs"] != GBS:
         report.update(padded_vocab_size=table.get("padded_vocab_size"), rank_mapping=table.get("rank_mapping"),
                       sample_cycle=COUNT)

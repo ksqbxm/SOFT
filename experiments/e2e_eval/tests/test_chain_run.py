@@ -8,6 +8,7 @@ import pytest
 
 from experiments.e2e_eval.config import (MODELS, digest, layout, read_json,
                                          write_json)
+from experiments.e2e_eval.faults.gen_sequences import FROZEN, resolve_event
 from scripts import chain_run, t3_fast
 
 
@@ -72,7 +73,7 @@ def test_t3_parallel_and_import(tmp_path, monkeypatch):
     chain_run.fast_paths(suite, tmp_path / "lib", False, dp_sync=tmp_path / "dp_sync.json")
     check, work = (x["argv"] for x in suite.plan)
     assert check[-2:] == ["scripts/cpu_import_smoke.py", "chain"]
-    assert "--cpus-per-task=8" in work
+    assert "--cpus-per-task=4" in work
     for cmd in (check, work):
         assert "--gres=none" in cmd and "--privileged" not in cmd
         assert "/opt/hyhal:/opt/hyhal:ro" in cmd and all(x+"=" in cmd for x in batch.CPU_ENV)
@@ -80,6 +81,10 @@ def test_t3_parallel_and_import(tmp_path, monkeypatch):
 
 def test_t5_checks_the_frozen_prefix_and_train_limit(tmp_path, monkeypatch):
     trace, _ = t3_fast._trace("A-11")
+    alive = set(range(256))
+    for i, raw in enumerate(trace["events"]):
+        trace["events"][i] = resolve_event(raw, alive, alive, 256)
+        alive.difference_update(trace["events"][i]["failed_ranks"])
     table = dict(trace, tp=4, pp=8, model="14b", gbs=1024, padded_vocab_size=152576, budget_gib=30.6, mtti_s=600,
                  calibration_digest=digest("library"),
                  initial_layout=layout(dict(MODELS["14b"], tp=4, pp=8), 256, gbs=1024))
@@ -87,7 +92,7 @@ def test_t5_checks_the_frozen_prefix_and_train_limit(tmp_path, monkeypatch):
     library = tmp_path / "library"
     cut = chain_run.timed_path(tmp_path, library)
     assert cut["interval_s"] == 600 and cut["source_table_sha256"] == digest(table)
-    assert [r["failed_ranks"] for r in cut["events"]] == [[34], [32], [204], [128]]
+    assert cut["events"] == table["events"][:4] and cut["events"][0]["failed_ranks"] == [33]
     assert len(table["events"]) == 32
     job = NS(root=tmp_path, job="1234", nodes=[f"n{i}" for i in range(32)], dry=True)
     chain_run.measure(job, "T5", cut, library)
@@ -181,7 +186,7 @@ def test_prefix_and_commit_hooks(tmp_path, monkeypatch, timed, interrupt):
     if timed:
         table["interval_s"] = 600
         events[:] = [dict(row, active_victims=row["failed_ranks"], predicted_recovery_peak_bytes=200)
-                     for row in chain_run.read_sequence(chain_run.FROZEN / "A-11-short.json")["events"]]
+                     for row in chain_run.read_sequence(FROZEN / "A-11-short.json")["events"]]
     events[-1]["active_ranks"] = [1, 3]
     write_json(tmp_path / "table.json", table)
     gbs = 1024 if timed else 256
@@ -305,17 +310,15 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(): pass
     assert observer.next_window([1., 2.] * 3, True) < 0
 
 
-def test_deduplicate_paths_by_placements_and_microbatches(monkeypatch):
-    def load(_, name, mtti, library):
-        mb = 129 if (name, mtti) == ("A-22", 1200) else 128
-        return dict(events=[dict(layout=dict(mb=mb), J=mtti * 10)])
-
-    monkeypatch.setattr(chain_run, "load_path", load)
+def test_scale_paths_and_256_groups(monkeypatch):
+    monkeypatch.setattr(chain_run, "load_path", lambda _, name, mtti, library: mtti)
     jobs = chain_run.chain_jobs(None, None)
-    assert set(jobs) == set(t3_fast.FORMAL) | {"A-22-1200"}
-    assert list(chain_run.chain_jobs(None, None, "A-22")) == ["A-22"]
-    assert list(chain_run.chain_jobs(None, None, "A-22-1200")) == ["A-22-1200"]
-    with pytest.raises(ValueError, match="duplicates"):
+    assert jobs == {name: 600 for name in t3_fast.FORMAL}
+    assert list(chain_run.chain_jobs(None, None, group=1)) == ["A-11", "B-11"]
+    assert list(chain_run.chain_jobs(None, None, group=2)) == ["A-22", "A-33"]
+    assert chain_run.chain_jobs(None, None, "A-11-w64", 64) == {"A-11-w64": 2400}
+    assert chain_run.chain_jobs(None, None, "B-11-w128", 128) == {"B-11-w128": 1200}
+    with pytest.raises(ValueError, match="wrong stream"):
         chain_run.chain_jobs(None, None, "A-11-1200")
 
 

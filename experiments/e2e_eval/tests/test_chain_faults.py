@@ -1,4 +1,4 @@
-"""CPU checks for shared, physical fault traces."""
+"""CPU checks for shared fault streams and historical physical traces."""
 
 import hashlib
 import subprocess
@@ -6,8 +6,12 @@ import sys
 
 import pytest
 
-from experiments.e2e_eval.faults.gen_sequences import (FROZEN, NAMES, generate,
+from experiments.e2e_eval.faults.gen_sequences import (FROZEN, NAMES, STREAMS,
+                                                       V2, generate,
+                                                       generate_stream,
+                                                       map_fault,
                                                        read_sequence,
+                                                       resolve_event,
                                                        write_sequences)
 
 
@@ -67,3 +71,44 @@ def test_regeneration_and_tampering(tmp_path):
     with pytest.raises(ValueError, match="altered"):
         read_sequence(path)
     assert subprocess.run(command, capture_output=True).returncode != 0
+
+
+@pytest.mark.parametrize("name", STREAMS)
+def test_frozen_stream(name):
+    trace = read_sequence(V2 / f"{name}.json")
+    assert trace == generate_stream(name)
+    world, seed, singles, nodes = STREAMS[name]
+    assert trace["schema_version"] == 2 and trace["world_size"] == world
+    assert trace["seed"] == seed and not trace["repair"]
+    events = trace["events"]
+    assert [e["fault_index"] for e in events] == list(range(1, singles + nodes + 1))
+    assert sum(e["kind"] == "node_failure" for e in events) == nodes
+    assert sum(e["kind"] == "single_gpu" for e in events) == singles
+    assert all(0 <= e["u"] < 1 and 0 <= e["offset"] < 1 and "failed_ranks" not in e for e in events)
+
+
+def test_stream_prefix_and_smoke():
+    assert generate_stream("A-11-short")["events"] == generate_stream("A-11")["events"][:4]
+    first, second = generate_stream("smoke")["events"]
+    assert map_fault(range(16), first["kind"], first["u"]) == [7]
+    assert map_fault([1, 2, 3, 4, *range(8, 16)], second["kind"], second["u"]) == [10]
+
+
+@pytest.mark.parametrize("active,kind,u,targets", [
+    (range(64), "single_gpu", 0.12857020276919962, [9]),
+    ([14, 1, 3, 9], "single_gpu", 0.5, [9]),
+    ([0, 7, 9, 13, 16, 23], "node_failure", 0.5, list(range(16, 24))),
+])
+def test_handoff_vectors(active, kind, u, targets):
+    assert map_fault(active, kind, u) == targets
+
+
+def test_node_masks_already_failed_cards():
+    active = [0, 7, 9, 13, 16, 23]
+    row = resolve_event({"kind": "node_failure", "u": 0.5}, active, set(range(24)) - {19}, 24)
+    assert row["active_count_before"] == 6
+    assert row["target_ranks"] == list(range(16, 24))
+    assert row["previously_failed_ranks"] == [19]
+    assert row["failed_ranks"] == [16, 17, 18, 20, 21, 22, 23]
+    assert row["active_victims"] == [16, 23] and row["idle_victims"] == [17, 18, 20, 21, 22]
+    assert row["cumulative_lost"] == 8 and row["lost_fraction"] == 8 / 24

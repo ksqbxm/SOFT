@@ -17,9 +17,9 @@ sys.path[:0] = [str(ROOT / "experiments/e2e_eval"), str(ROOT)]
 
 import launcher
 import preflight
-from config import (ATOMIC, ENV, IMAGE, MODELS, RECOVERY_PROBE_ENV,
-                    external_dir, generate, layout, read_json, source_identity,
-                    write_json)
+from config import (ATOMIC, ENV, IMAGE, MODELS, NO_FAULT_14B,
+                    RECOVERY_PROBE_ENV, external_dir, generate, layout,
+                    read_json, source_identity, write_json)
 
 from scripts.chain_stages import CPU_ENV
 
@@ -40,10 +40,8 @@ def new_output(path, dry, *, only=()):
     if not dry:
         free = shutil.disk_usage(RUNS).free
         print(f"{RUNS} free: {free / 1e9:.1f} GB", flush=True)
-        # Only the no-checkpoint SOFT chain and its standalone t0 use the smaller floor.
-        minimum = SOFT_CHAIN_MIN_GB if only in (("chain",), ("t0-14b",)) else 200
-        if free < minimum * 1_000_000_000:
-            raise ValueError(f"less than {minimum} GB available")
+        if free < SOFT_CHAIN_MIN_GB * 1_000_000_000:
+            raise ValueError(f"less than {SOFT_CHAIN_MIN_GB} GB available")
     return root
 
 
@@ -51,7 +49,8 @@ CONSTRUCTION = ("serial-all", "parallel-all", "serial-used", "parallel-used", "t
 ABORT = ("control", "parallel-abort", "defer-abort", "parallel-defer-abort")
 PHASE_A = ("groups", "c5", "s15", "b7")
 COMPARISONS = {"baseline32": 4, "prod32": 4, "prod64": 8, "pin-resihp": 4, "pin-top1": 4}
-CHAIN_PARTS = {"cal14": 2, "sync14": 4, "node0-check": 2, "t3-14b": 1, "p3-cpu": 1, "p3-pp4": 32, "p3-pp8": 32, "t0-14b": 32}
+CHAIN_PARTS = {"cal14": 2, "sync14": 4, "node0-check": 2, "t3-14b": 1, "p3-cpu": 1, "p3-pp4": 32, "p3-pp8": 32,
+               "t0-14b": 32, "reference-14b": 16}
 NODE_COUNTS = dict(groups=8, c5=8, s15=4, b7=4, calibration=2, **COMPARISONS, **CHAIN_PARTS)
 
 
@@ -144,7 +143,7 @@ class Collection:
         self.dry = args.dry_run
         self.resume_sync14 = getattr(args, "resume_sync14", None)
         self.overlap_control = getattr(args, "overlap_control", None)
-        self.soft_only = getattr(args, "soft_only", False)
+        self.world_size = getattr(args, "world_size", 256)
         self.donor_report = getattr(args, "donor_report", False)
         self.index_cache_policy = "build" if getattr(args, "build_missing_index", False) else "require"
         self.root = new_output(args.output, self.dry, only=args.only)
@@ -155,7 +154,8 @@ class Collection:
         name = "cal14" if self.chain else "calibration"
         self.library = (getattr(args, "calibration_root", None) or self.root / name / "library").resolve()
         self.node0 = (getattr(args, "node0_verified", None) or self.root / "node0-check/verified.json").resolve()
-        count = max(NODE_COUNTS[part] for part in args.only)
+        count = max(self.world_size // 8 if part in NO_FAULT_14B else NODE_COUNTS[part]
+                    for part in args.only)
         if not self.dry:
             for path in (ROOT, self.root):
                 if not path.is_relative_to(Path("/public/home/qianyj1")):
@@ -318,7 +318,7 @@ class Collection:
         self.step(1, base / "checks.log", "scripts/batch4_cluster.py", "check-groups", base, world,
                   env=dict(PROBE_ABORT_LAYOUT="1", PROBE_TOPO_DIR=str(base / "topology")))
 
-    def train(self, name, world, switch=None, method="soft"):
+    def train(self, name, world, switch=None):
         from scripts.batch4_measurements import from_run
 
         case = "no_fault" if name.startswith("s15") else "single_gpu"
@@ -328,7 +328,7 @@ class Collection:
             if switch:
                 os.environ[switch] = "1"
             manifest = generate(directory, world, 1, "smoke", models=("8b",), cases=(case,),
-                                methods=(method,), diagnostic=True, calibration_mode="build",
+                                methods=("soft",), diagnostic=True, calibration_mode="build",
                                 index_cache_policy=self.index_cache_policy,
                                 s15_overlap=name.split("/")[-1] if case == "no_fault" else None)
         finally:
@@ -357,8 +357,6 @@ class Collection:
                             raise ValueError(f"incomplete B7 memory evidence on rank {rank}")
         if case == "no_fault":
             verify_rank_timers(run, world)
-        if method == "ckpt_restart":
-            return
         missing = [i for i in range(world) if not (run / f"measurements/nu_profile_rank{i}.jsonl").is_file()]
         if missing:
             raise ValueError(f"missing rank profiles: {missing}")
@@ -423,7 +421,9 @@ def main():
     parser.add_argument("--nodelist")
     parser.add_argument("--only", type=parse_parts, default=PHASE_A,
                         help="ordered comma-separated stages, default groups,c5,s15,b7")
-    parser.add_argument("--soft-only", action="store_true", help="skip the two native S15 checkpoint controls")
+    parser.add_argument("--soft-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--world-size", type=int, choices=(64, 128, 256), default=256,
+                        help="card count for t0-14b or reference-14b")
     parser.add_argument("--donor-report", action="store_true", help="measure donor gradient waits for prod32")
     parser.add_argument("--calibration-root", type=Path, help="existing successful calibration/library for standalone runs")
     sync = parser.add_mutually_exclusive_group()
@@ -439,6 +439,10 @@ def main():
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--checked-run", action="store_true")
     args = parser.parse_args()
+    if args.world_size != 256 and args.only not in (("t0-14b",), ("reference-14b",)):
+        parser.error("--world-size selects one t0-14b or reference-14b run")
+    if "reference-14b" in args.only and args.world_size == 256:
+        parser.error("reference-14b requires --world-size 64 or 128")
     for key, source in (("--resume-sync14", args.resume_sync14), ("--overlap-control", args.overlap_control)):
         if source and (args.only != ("sync14",) or not source.is_absolute()):
             parser.error(f"{key} requires --only sync14 and an absolute source directory")
@@ -449,8 +453,8 @@ def main():
             parser.error("use the new stage outputs or explicit prior inputs, not both")
         if not args.dry_run and source_identity()["dirty"]:
             parser.error("a clean checkout is required")
-        if "t0-14b" in args.only and (args.only != ("t0-14b",) or args.calibration_root):
-            parser.error("run t0-14b alone without a calibration library")
+        if set(NO_FAULT_14B).intersection(args.only) and (len(args.only) != 1 or args.calibration_root):
+            parser.error("run t0-14b or reference-14b alone without a calibration library")
         if "sync14" in args.only and (args.only != ("sync14",) or not args.calibration_root):
             parser.error("run sync14 alone with --calibration-root pointing to the 14B E1 library")
         if "t3-14b" in args.only:
@@ -512,7 +516,8 @@ def dataset_preflight(suite, parts):
             log = suite.root / "preflight" / f"import-{entry}.log"
             print("Checking CPU imports", entry, log, flush=True)
             suite.step(1, log, "scripts/cpu_import_smoke.py", entry, env=CPU_ENV, timeout=300)
-    if {"c5", "b7", "s15", "calibration", "cal14", "sync14", "p3-pp4", "p3-pp8", "t0-14b", *COMPARISONS}.intersection(parts):
+    if {"c5", "b7", "s15", "calibration", "cal14", "sync14", "p3-pp4", "p3-pp8",
+        *NO_FAULT_14B, *COMPARISONS}.intersection(parts):
         log = suite.root / "preflight" / "helpers.log"
         print("Checking dataset helpers in the training image", log, flush=True)
         suite.step(1, log, "experiments/e2e_eval/dataset_helpers.py")
@@ -570,11 +575,6 @@ def run_part(suite, part):
     elif part == "s15":
         suite.collect("s15/on", suite.train, "s15/on", 32)
         suite.collect("s15/off", suite.train, "s15/off", 32, "NU_DISABLE_GRAD_OVERLAP")
-        if suite.soft_only:
-            return
-        for overlap in ("off", "on"):
-            name = f"s15/ckpt/{overlap}"
-            suite.collect(name, suite.train, name, 32, None, "ckpt_restart")
 
 
 if __name__ == "__main__":

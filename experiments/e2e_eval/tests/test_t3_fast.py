@@ -40,7 +40,7 @@ def test_smoke_two_rebuilds_and_payload_bounds(tmp_path, monkeypatch):
     monkeypatch.setattr(fast, "checked_probe", lambda _: True)
     root = tmp_path / "smoke"
     summary = fast.run(root, None, None, True)
-    assert fast.MTTIS == (600, 1200)
+    assert fast.WORLD_MTTI == {64: 2400, 128: 1200, 256: 600}
     assert summary["gate_ok"] and summary["event_count"] == 2
     table = fast.load_path(root, "smoke", 600, None)
     row, = summary["paths"]
@@ -83,7 +83,7 @@ def test_smoke_two_rebuilds_and_payload_bounds(tmp_path, monkeypatch):
 
 
 def test_fast_formal_grid_requires_sync14_and_frozen_events(tmp_path, monkeypatch):
-    assert sum(len(fast._trace(name)[0]["events"]) for name in fast.FORMAL) * len(fast.MTTIS) == 228
+    assert sum(len(fast._trace(name)[0]["events"]) for name in fast.FORMAL) == 114
     probe = tmp_path / "verified.json"
     write_json(probe, dict(test="agent-survives-nonzero-worker-exit-v1", image=IMAGE, status="ok", agents=2,
                            workers_per_agent=8, excluded_rank=7, survivors=[i for i in range(16) if i != 7],
@@ -110,7 +110,7 @@ def test_scale_replays_one_frozen_fault_at_each_world_size(tmp_path, monkeypatch
     write_json(library, data)
     monkeypatch.setattr(fast, "checked_probe", lambda _: True)
     root = tmp_path / "scale"
-    with pytest.raises(ValueError, match="DP8"):
+    with pytest.raises(ValueError, match="DP sync"):
         fast.run(root, library, None, False, scale=True)
     path = tmp_path / "dp_sync.json"
     commits = {i: {r: dict(dp_sync=dict(ready_s=1., done_s=1.25, grad_bytes=2432926720))
@@ -121,7 +121,7 @@ def test_scale_replays_one_frozen_fault_at_each_world_size(tmp_path, monkeypatch
     write_json(path, evidence)
     summary = fast.run(root, library, None, False, scale=True, dp_sync=path)
     assert summary["gate_ok"] and summary["event_count"] == summary["path_count"] == 3
-    trace, sha = fast._trace("A-11")
+    trace, sha = fast._trace("T4-256")
     for world in (64, 128, 256):
         name = f"T4-{world}"
         table = fast.load_path(root, name, 600, library)

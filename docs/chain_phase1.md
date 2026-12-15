@@ -12,7 +12,7 @@ set -eu
 df -h /public/home/qianyj1
 cd /public/home/qianyj1/harry/lxh/SOFT-chain-256-p1-20261214
 python3 -B -c 'import shutil,sys,subprocess as sp
-if shutil.disk_usage("/public/home/qianyj1/harry/lxh/e2e_runs").free < 200000000000 or sp.check_output(["git","status","--porcelain"]):
+if shutil.disk_usage("/public/home/qianyj1/harry/lxh/e2e_runs").free < 30000000000 or sp.check_output(["git","status","--porcelain"]):
     sys.exit("Insufficient disk space or dirty checkout")'
 python3 -B experiments/e2e_eval/faults/gen_sequences.py --check experiments/e2e_eval/faults
 python3 -B scripts/batch4_cluster.py /public/home/qianyj1/harry/lxh/e2e_runs/soft_chain_20261214_p1 --only node0-check,cal14,t3-14b,p3-cpu --build-missing-index --checked-run
@@ -75,7 +75,7 @@ cd /public/home/qianyj1/harry/lxh/SOFT-chain-256-p1-20261214
 python3 -B -c 'import json,shutil,subprocess as sp,sys
 from pathlib import Path
 base=Path("/public/home/qianyj1/harry/lxh/e2e_runs/soft_chain_20261214_p1")
-if shutil.disk_usage(base).free < 200000000000 or sp.check_output(["git","status","--porcelain"]) or sp.check_output(["git","rev-parse","HEAD"],text=True).strip()!=json.loads((base/"source.json").read_text())["source"]["commit"]:
+if shutil.disk_usage(base).free < 30000000000 or sp.check_output(["git","status","--porcelain"]) or sp.check_output(["git","rev-parse","HEAD"],text=True).strip()!=json.loads((base/"source.json").read_text())["source"]["commit"]:
     sys.exit("Insufficient disk space, dirty checkout or wrong HEAD")'
 python3 -B scripts/batch4_cluster.py /public/home/qianyj1/harry/lxh/e2e_runs/soft_chain_20261214_p3 --only p3-pp4,p3-pp8 --build-missing-index --checked-run
 cd /public/home/qianyj1/harry/lxh/e2e_runs/soft_chain_20261214_p3
@@ -87,7 +87,7 @@ sha256sum -c p3-pp4.tar.gz.sha256 p3-pp8.tar.gz.sha256
 
 ## 失败与中止
 
-每个输出目录及预演目录首次运行时必须不存在。空间不足 200 GB 时停止。中止时优先在启动控制器的终端按 Ctrl+C。也可在另一终端用 `ps -p PID -o pid,ppid,etime,args` 核实本次命令和独有目录后，向该控制器 PID 发送 `kill -TERM PID`。控制器回收自己的子进程，不取消共享作业。不要按用户名或进程名批量清理。
+每个输出目录及预演目录首次运行时必须不存在。空间不足 30 GB 时停止。中止时优先在启动控制器的终端按 Ctrl+C。也可在另一终端用 `ps -p PID -o pid,ppid,etime,args` 核实本次命令和独有目录后，向该控制器 PID 发送 `kill -TERM PID`。控制器回收自己的子进程，不取消共享作业。不要按用户名或进程名批量清理。
 
 失败时回传失败阶段的压缩包和校验文件，附对应 rank 的异常片段。只保留有限行数的 failure_excerpt.json，服务器原始日志、检查点和 measurements 目录不删除。发生 OOM 或清退异常后停止。复跑时把输入和输出分开，只针对失败项指定全新目录。若控制器在归档前退出，保留 collection.json、preflight、控制器终端末尾以及相关 rank 日志片段。
 

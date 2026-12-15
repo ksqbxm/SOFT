@@ -12,7 +12,10 @@ from pathlib import Path
 SCHEMA_VERSION = 3
 ATOMIC = "atomic256"
 ATOMIC_VERSION = 4
-P3_MODES = {"p3-pp4": 4, "p3-pp8": 8, "t0-14b": 8}
+NO_FAULT_14B = ("t0-14b", "reference-14b")
+P3_MODES = {"p3-pp4": 4, "p3-pp8": 8, "t0-14b": 8, "reference-14b": 8}
+# Same horizon for t0, reference and both fault families at a given scale.
+LR_DECAY_ITERS = {64: 92, 128: 164, 256: 308}
 PAPER_CKPT_INTERVAL = 20
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146"
@@ -43,6 +46,11 @@ INTERVALS = (600, 1800, 3600, 7200, 30960, 78480)
 
 RECOVERY_PROBE_ENV = ("NU_DISABLE_GRAD_OVERLAP", "NU_B7_REPLAY_RANK13", "NU_RECOVERY_KINETO", "NU_RECOVERY_REUSE_GROUPS",
                       "NU_RECOVERY_DEFER_ABORT", "NU_RECOVERY_SERIAL_ABORT", "NU_RECOVERY_SERIAL_WARMUP")
+
+
+def cyclic_samples(spec: dict) -> bool:
+    """Use the shared 14B cache in blocks of 128 rows per initial replica."""
+    return spec.get("mode") in ("chain", *NO_FAULT_14B) and spec.get("gbs") in (256, 512, 1024)
 
 
 def actual_intervals(world):
@@ -110,7 +118,9 @@ def external_dir(value: str | Path) -> Path:
     return path
 
 
-def run_window(mode, case):
+def run_window(mode, case, world=None):
+    if mode == "reference-14b" and case == "no_fault":
+        return [], LR_DECAY_ITERS[world], 0
     if mode in P3_MODES and case == "no_fault":
         return [], 20, 0
     if mode == ATOMIC and case in CASES:
@@ -193,9 +203,13 @@ def snapshot_dir(spec):
 def model_preset(name: str, world: int, mode="formal") -> dict:
     model = MODELS[name]
     if mode in P3_MODES:
-        if name != ("14b" if mode == "t0-14b" else "32b") or world != 256:
+        if mode in NO_FAULT_14B:
+            if name != "14b" or world not in LR_DECAY_ITERS or (mode == "reference-14b" and world == 256):
+                raise ValueError("wrong no-fault model or device count")
+            return dict(model, tp=4, pp=8)
+        if name != "32b" or world != 256:
             raise ValueError("wrong no-fault model or device count")
-        return dict(model, tp=4 if mode == "t0-14b" else 8, pp=P3_MODES[mode])
+        return dict(model, tp=8, pp=P3_MODES[mode])
     if world == 256:
         tp, pp = (4, 4) if mode == ATOMIC and name == "8b" else TOPOLOGY_256[name]
         return dict(model, tp=tp, pp=pp)
@@ -236,17 +250,20 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
     """Derive an elastic schedule. Iterations here are lower bounds before CV extensions."""
     smoke = table["sequence_id"] == "smoke"
     dims = dict(MODELS["14b"], **(dict(layers=8, tp=4, pp=2) if smoke else dict(tp=4, pp=8)))
-    gbs = 256 if smoke else 1024
-    scale = {f"T4-{n}": n for n in (64, 128, 256)}
-    world = 16 if smoke else scale.get(table["sequence_id"], 256)
-    timed = table["sequence_id"] == "A-11-short"
+    name = table["sequence_id"]
+    scale = {f"T4-{n}": n for n in LR_DECAY_ITERS}
+    multi = {f"{family}-11-w{n}": n for n in (64, 128) for family in ("A", "B")}
+    world = 16 if smoke else scale.get(name, multi.get(name, 256))
+    gbs = 256 if smoke else 1024 if name in scale else 4 * world
+    mtti = 600 * (256 // world) if name in multi else 600
+    timed = name == "A-11-short"
     if (table.get("interval_s") != (600 if timed else None)
             or (timed and len(table["events"]) != 4)
-            or (table["sequence_id"] in scale and [e["failed_ranks"] for e in table["events"]] != [[34]])
-            or ((timed or table["sequence_id"] in scale) and table["mtti_s"] != 600)):
+            or (name in scale and [e["failed_ranks"] for e in table["events"]] != [[34]])):
         raise ValueError("invalid T4/T5 schedule")
     if (table["initial_layout"] != layout(dims, world, gbs=gbs) or table["budget_gib"] != 30.6
-            or table["gbs"] != gbs or table.get("padded_vocab_size") != 152576 or table["mtti_s"] not in (600, 1200)
+            or table["gbs"] != gbs or table.get("padded_vocab_size") != 152576
+            or table.get("world_size", world) != world or table["mtti_s"] != mtti
             or bool(table["calibration_digest"]) == smoke):
         raise ValueError("invalid chain topology or calibration")
     events = table["events"]
@@ -351,9 +368,10 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
     tp, pp = m["tp"], m["pp"]
     if any(x % tp for x in (m["heads"], m["groups"], m["hidden"], m["ffn"])):
         raise ValueError("model dimensions must divide TP")
-    if m["layers"] % pp or world % (tp * pp) or spec["gbs"] != (1024 if spec["mode"] == "t0-14b" else 128 if feasibility else 16 * world // (tp * pp)):
+    gbs = 4 * world if spec["mode"] in NO_FAULT_14B else 128 if feasibility else 16 * world // (tp * pp)
+    if m["layers"] % pp or world % (tp * pp) or spec["gbs"] != gbs:
         raise ValueError("invalid initial layout / batch")
-    _, end, interval = run_window(spec["mode"], spec["case_id"])
+    _, end, interval = run_window(spec["mode"], spec["case_id"], world)
     if spec["train_iters"] != end or spec["checkpoint_interval"] != interval:
         raise ValueError("configuration differs from experiment window")
     if spec["recompute"] is not (spec["model_name"] in ("14b", "32b")):
@@ -361,8 +379,8 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
     if atomic and (spec.get("workload_id") != digest(spec.get("contract")) or spec["fault_seed"] != 1234):
         raise ValueError("atomic workload fingerprint or shared fault seed differs")
     expected = contract(spec)
-    if spec["mode"] == "t0-14b" and any(spec.get(k) != v for k, v in _fingerprints(expected).items()):
-        raise ValueError("invalid t0 execution contract")
+    if spec["mode"] in NO_FAULT_14B and any(spec.get(k) != v for k, v in _fingerprints(expected).items()):
+        raise ValueError("invalid no-fault execution contract")
     if atomic and spec["contract"].get("mtbf_s") == list(INTERVALS):
         # Small-scale manifests from 3033b3a signed the six reference intervals.
         expected["mtbf_s"] = list(INTERVALS)
@@ -394,7 +412,9 @@ def contract(spec: dict) -> dict:
                         continuous_trace=fault_trace(spec["model"], spec["world_size"], "continuous4", ATOMIC, spec["fault_seed"]),
                         projection_checkpoint_interval=PAPER_CKPT_INTERVAL, mtbf_s=list(actual_intervals(spec["world_size"])),
                         steady_window=[atomic_window(spec["case_id"], i) for i in range(len(spec["faults"]) + 1)])
-    if spec["mode"] in ("t0-14b", "chain"):
+    if spec["mode"] in ("chain", *NO_FAULT_14B):
+        special = spec["case_id"] in ("smoke", "A-11-short") or spec["case_id"].startswith("T4-")
+        workload["lr_decay_iters"] = spec["train_iters"] if special else LR_DECAY_ITERS[spec["world_size"]]
         raw = layout(spec["model"], spec["world_size"], ranges=spec["initial_layer_ranges"], gbs=spec["gbs"])
         workload.update(padded_vocab_size=152576, rank_mapping=rank_mapping(raw, spec["world_size"]),
                         initial_layout=raw, sample_cycle=192000, measurement_semantics="soft-chain-v2")
@@ -453,13 +473,13 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                     continue
                 if mode == ATOMIC and not atomic_case(world, name, case):
                     continue
-                _, end, interval = run_window(mode, case)
+                _, end, interval = run_window(mode, case, world)
                 for repeat in range(repeats):
                     run_id = f"{method}-{name}-{case}-r{repeat}"
                     faults = fault_trace(m, world, case, mode, fault_seed)
                     spec = dict(schema_version=version, run_id=run_id, method=method, model_name=name,
                                 model=m, world_size=world,
-                                gbs=1024 if mode == "t0-14b" else 128 if mode in P3_MODES else 16 * world // (m["tp"] * m["pp"]),
+                                gbs=4 * world if mode in NO_FAULT_14B else 128 if mode in P3_MODES else 16 * world // (m["tp"] * m["pp"]),
                                 repeat_id=repeat, mode=mode, case_id=case, seed=seed, faults=faults,
                                 fault_seed=fault_seed, checkpoint_interval=interval, train_iters=end,
                                 recompute=name in ("14b", "32b"),
@@ -480,7 +500,7 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                         spec["s15_overlap"] = s15_overlap
                     spec["initial_layer_ranges"] = spec_ranges(spec)
                     spec["contract"] = contract(spec)
-                    if mode == "t0-14b":
+                    if mode in NO_FAULT_14B:
                         spec.update(_fingerprints(spec["contract"]))
                     if mode == ATOMIC:
                         spec["workload_id"] = digest(spec["contract"])
@@ -525,8 +545,8 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
         args += [f"--{key}", str(value)]
     if spec["recompute"]:
         args += ["--recompute-granularity", "full", "--recompute-method", "uniform", "--recompute-num-layers", "1"]
-    if spec["mode"] in ("chain", "t0-14b"):
-        args += ["--make-vocab-size-divisible-by", "256"]
+    if spec["mode"] in ("chain", *NO_FAULT_14B):
+        args += ["--make-vocab-size-divisible-by", "256", "--lr-decay-iters", str(spec["contract"]["lr_decay_iters"])]
     if spec["mode"] == ATOMIC:
         args += ["--lr-decay-iters", "18"]
     if spec["method"] == "soft":
@@ -573,7 +593,13 @@ def validate_train_argv(spec: dict, args: list[str]) -> None:
         if len(cache) != 1 or args[cache[0]:cache[0]+2] != ["--data-cache-path", INDEX_CACHE]:
             raise ValueError("evaluation requires the shared GPTDataset index cache")
     options = [token.partition("=")[0] for token in args]
-    if spec["mode"] in ("chain", "t0-14b"):
+    if spec["mode"] in ("chain", *NO_FAULT_14B):
+        if spec["checkpoint_interval"] or "--save" in options or "--load" in options:
+            raise ValueError("SOFT chains and no-fault measurements must not use checkpoints")
+        decay = "--lr-decay-iters"
+        if (options.count(decay) != 1 or args[options.index(decay):options.index(decay)+2]
+                != [decay, str(spec["contract"]["lr_decay_iters"])]):
+            raise ValueError("learning rate schedule differs from the scale contract")
         flag = "--make-vocab-size-divisible-by"
         if (options.count(flag) != 1 or args[options.index(flag):options.index(flag)+2] != [flag, "256"]
                 or "--padded-vocab-size" in options or spec["contract"]["padded_vocab_size"] != 152576):

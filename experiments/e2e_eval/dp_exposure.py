@@ -6,7 +6,13 @@ import statistics
 
 _STEPS = range(1, 21)
 _WINDOW = range(4, 21)
-_DP8 = dict(schema="soft-dp8-v1", tp=4, pp=8, dp=8, gbs=1024, padded_vocab_size=152576)
+
+
+def _contract(world):
+    if world not in (64, 128, 256):
+        raise ValueError("invalid t0 world size")
+    dp = world // 32
+    return dict(schema=f"soft-dp{dp}-v1", tp=4, pp=8, dp=dp, gbs=4 * world, padded_vocab_size=152576)
 
 
 def _reduce(samples, sizes, bandwidth):
@@ -29,8 +35,6 @@ def _reduce(samples, sizes, bandwidth):
                   max_grad_ranks=[r for r, n in enumerate(sizes) if n == size], grad_bytes_by_rank=sizes,
                   window=list(_WINDOW), samples=samples, exposed_s=observed)
     if bandwidth is None:
-        if dp != 8:
-            raise ValueError("only t0 DP8 can calibrate DP bandwidth")
         bandwidth = traffic / observed
     else:
         if not math.isfinite(bandwidth) or bandwidth <= 0:
@@ -65,25 +69,33 @@ def exposure(commits, world, bandwidth=None):
     return _reduce(samples, sizes, bandwidth)
 
 
-def validate_dp_sync(record):
+def validate_dp_sync(record, world=None):
     """Recompute bandwidth from all 20 step observations and the physical per-rank sizes."""
     for field, length in (("commit", 40), ("cache_sha256", 64), ("execution_contract_digest", 64)):
         if not re.fullmatch("[0-9a-f]{%d}" % length, str(record.get(field, ""))):
-            raise ValueError(f"invalid DP8 {field}")
-    if (any(record.get(k) != v for k, v in _DP8.items())
-            or record.get("rank_mapping") != [[r // 32, r // 4 % 8, r % 4] for r in range(256)]):
-        raise ValueError("wrong DP8 execution contract")
+            raise ValueError(f"invalid DP {field}")
+    if world is None:
+        world = len(record.get("rank_mapping") or ())
+    if (any(record.get(k) != v for k, v in _contract(world).items())
+            or record.get("rank_mapping") != [[r // 32, r // 4 % 8, r % 4] for r in range(world)]):
+        raise ValueError("wrong DP execution contract")
     try:
         expected = _reduce(record["samples"], record["grad_bytes_by_rank"], bandwidth=None)
     except (TypeError, KeyError) as exc:
-        raise ValueError("malformed DP8 evidence") from exc
+        raise ValueError("malformed DP evidence") from exc
     if any(record.get(k) != v for k, v in expected.items()):
-        raise ValueError("inconsistent DP8 calibration")
+        raise ValueError("inconsistent DP calibration")
     return record
 
 
-def calibrate_dp8(commits, *, commit, cache_sha256, rank_mapping, execution_contract_digest):
-    record = dict(_DP8, commit=commit, cache_sha256=cache_sha256, rank_mapping=rank_mapping,
+def calibrate_dp(commits, world, *, commit, cache_sha256, rank_mapping, execution_contract_digest):
+    """Fit the ring bandwidth on the heaviest card at the measured world size."""
+    record = dict(_contract(world), commit=commit, cache_sha256=cache_sha256, rank_mapping=rank_mapping,
                   execution_contract_digest=execution_contract_digest)
-    record.update(exposure(commits, 256))
-    return validate_dp_sync(record)
+    record.update(exposure(commits, world))
+    return validate_dp_sync(record, world)
+
+
+def calibrate_dp8(commits, **kwargs):
+    """Preserve the original 256-card entry point."""
+    return calibrate_dp(commits, 256, **kwargs)

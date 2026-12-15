@@ -3,9 +3,9 @@ import hashlib
 from pathlib import Path
 
 if __package__:
-    from .config import DATA, TOKENIZER, digest, read_json
+    from .config import DATA, TOKENIZER, cyclic_samples, digest, read_json
 else:
-    from config import DATA, TOKENIZER, digest, read_json
+    from config import DATA, TOKENIZER, cyclic_samples, digest, read_json
 
 RUNS = Path("/public/home/qianyj1/harry/lxh/e2e_runs")
 CACHE = RUNS / "soft_samples_14b_s1234_n192000_v1"
@@ -21,7 +21,7 @@ def applies(spec):
     mode = spec.get("mode")
     if spec["gbs"] == GBS:
         return mode == "chain" or (spec["model"]["tp"], spec["model"]["pp"]) == (8, 4)
-    return mode in ("chain", "t0-14b") and spec["gbs"] in (256, 1024)
+    return cyclic_samples(spec)
 
 
 def verify_batch(batch, step, gbs, hashes):

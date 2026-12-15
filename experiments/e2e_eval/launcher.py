@@ -12,9 +12,9 @@ import uuid
 from pathlib import Path
 
 import preflight
-from config import (ATOMIC, DATA, ROOT, TOKENIZER, digest, external_dir,
-                    layout, read_json, source_identity, surviving_ranks,
-                    train_argv, validate_spec, write_json)
+from config import (ATOMIC, DATA, ROOT, TOKENIZER, cyclic_samples, digest,
+                    external_dir, layout, read_json, source_identity,
+                    surviving_ranks, train_argv, validate_spec, write_json)
 from nfs import publish_marker, refresh_directory, wait_file, wait_files
 from store_launch import agent_command
 
@@ -125,7 +125,7 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
             run.mkdir(parents=True, exist_ok=False)
         from shared_samples import CACHE, applies, verify
 
-        cyclic = spec["mode"] in ("chain", "t0-14b") and spec["gbs"] in (256, 1024)
+        cyclic = cyclic_samples(spec)
         if cyclic:
             if not applies(spec):
                 raise ValueError("missing shared sample contract")

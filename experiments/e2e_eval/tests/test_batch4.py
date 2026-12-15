@@ -108,25 +108,22 @@ def test_collection_matrix_and_artifacts(monkeypatch, tmp_path):
                for step in plan["steps"] if "argv" in step)
     runs = [s["result"] for s in plan["steps"] if "spec" in s]
     assert not (output / "calibration").exists()
-    assert len(runs) == 7
+    assert len(runs) == 5
     for run in runs:
         argv = run["training_argv"]
         assert "NU_RECOVERY_DEFER_ABORT" not in run["environment"]
         assert argv[argv.index("--timing-log-option") + 1] == "all"
-        if run in runs[4:6]:
-            assert "--save" not in argv and "--nonuniform-parallel-layout" not in argv
-            assert ("--overlap-grad-reduce" in argv) == (run is runs[5])
-            continue
+        assert "--save" not in argv and "--nonuniform-parallel-layout" in argv
         dest = argv[argv.index("--nonuniform-parallel-profile-timers-output") + 1]
         assert Path(dest) == Path(run["output_dir"]) / "measurements/nu_profile.jsonl"
         assert ("--nonuniform-overlap-grad-reduce" in argv) == (run is runs[3])
     assert runs[-1]["environment"]["NU_B7_REPLAY_RANK13"] == "1"
     assert runs[3]["training_argv"][-2:] == ["--nonuniform-overlap-grad-reduce", "off"]
-    assert len({run["output_dir"] for run in runs}) == 7
-    assert [len(run["nodes"]) for run in runs] == [4, 8, 4, 4, 4, 4, 4]
+    assert len({run["output_dir"] for run in runs}) == 5
+    assert [len(run["nodes"]) for run in runs] == [4, 8, 4, 4, 4]
     assert {r for s in cluster.target(64)["replicas"] for t in s["stages"]
             for r in t["ranks"]} == set(range(64)) - {13}
-    for step in [s for s in plan["steps"] if "spec" in s][2:6]:
+    for step in [s for s in plan["steps"] if "spec" in s][2:4]:
         spec = json.loads(Path(step["spec"]).read_text())
         assert spec["initial_layer_ranges"] == [[0, 9], [9, 18], [18, 27], [27, 36]]
     profile = Path(runs[3]["output_dir"]) / "measurements/nu_profile_rank7.jsonl"
@@ -278,7 +275,7 @@ def test_abort_collection_on_missing_exit_receipts(monkeypatch, tmp_path):
 
 def test_fresh_and_space(monkeypatch, tmp_path):
     monkeypatch.setattr(cluster, "RUNS", tmp_path)
-    monkeypatch.setattr(cluster.shutil, "disk_usage", lambda _: SimpleNamespace(free=200_000_000_000))
+    monkeypatch.setattr(cluster.shutil, "disk_usage", lambda _: SimpleNamespace(free=30_000_000_000))
     root = tmp_path / "b4"
     assert cluster.new_output(root, False) == root.resolve()
     with pytest.raises(ValueError):
@@ -289,13 +286,13 @@ def test_fresh_and_space(monkeypatch, tmp_path):
         with pytest.raises(FileExistsError):
             cluster.new_output(root, False)
         item.unlink()
-    monkeypatch.setattr(cluster.shutil, "disk_usage", lambda _: SimpleNamespace(free=199_999_999_999))
-    with pytest.raises(ValueError, match="200 GB"):
+    monkeypatch.setattr(cluster.shutil, "disk_usage", lambda _: SimpleNamespace(free=29_999_999_999))
+    with pytest.raises(ValueError, match="30 GB"):
         cluster.new_output(root, False)
 
 
-@pytest.mark.parametrize("only", [("t0-14b",), ("chain",)])
-def test_soft_chain_space_excludes_checkpoint_stages(monkeypatch, tmp_path, only):
+@pytest.mark.parametrize("only", [("t0-14b",), ("reference-14b",), ("chain",), ("s15",)])
+def test_all_soft_stages_share_space_floor(monkeypatch, tmp_path, only):
     monkeypatch.setattr(cluster, "RUNS", tmp_path)
     disk = SimpleNamespace(free=30_000_000_000)
     monkeypatch.setattr(cluster.shutil, "disk_usage", lambda _: disk)
@@ -304,9 +301,6 @@ def test_soft_chain_space_excludes_checkpoint_stages(monkeypatch, tmp_path, only
     disk.free -= 1
     with pytest.raises(ValueError, match="30 GB"):
         cluster.new_output(out, False, only=only)
-    disk.free = 100_000_000_000
-    with pytest.raises(ValueError, match="200 GB"):
-        cluster.new_output(out, False, only=("s15",))
 
 
 def test_rank_timers(tmp_path):

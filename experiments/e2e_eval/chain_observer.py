@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from config import digest, read_json
+from faults.gen_sequences import map_fault
 from shared_samples import GBS, verify_batch
 
 
@@ -169,6 +170,15 @@ class ChainObserver:
         if iteration != self.next_iteration:
             return None
         self.current = self.events[self.number]
+        if self.table.get("fault_stream_version") == 2:
+            runtime = self.space["get_active_nonuniform_parallel_runtime"]()
+            active = set(runtime.topology.layout.active_ranks)
+            expected = (self.events[self.number - 1]["active_ranks"] if self.number
+                        else range(self.table["world_size"]))
+            targets = map_fault(active, self.current["kind"], self.current["u"])
+            if (active != set(expected) or targets != self.current["target_ranks"]
+                    or sorted(active.intersection(targets)) != self.current["active_victims"]):
+                raise RuntimeError(f"training membership or fault mapping changed at event {self.number + 1}")
         self.number += 1
         self.last_injected = iteration + 1
         self.next_iteration = None
