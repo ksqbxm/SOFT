@@ -34,10 +34,12 @@ def phases(rec, native, trace):
         ("detect", start, stamp("recovery_setup_start", i)),
         ("decision", timing["decision_start_ns"], timing["decision_end_ns"]),
         ("world", timing["world_start_ns"], timing["world_end_ns"]),
-        ("groups", group_start, abort["start_ns"]),
         ("abort_join", abort["start_ns"], abort["end_ns"]),
-        ("groups", abort["end_ns"], group_end),
     ]
+    if abort["end_ns"] <= timing["world_start_ns"]:
+        spans.append(("groups", group_start, group_end))
+    else:  # Historical runs retired groups inside the group construction span.
+        spans.extend([("groups", group_start, abort["start_ns"]), ("groups", abort["end_ns"], group_end)])
     for r in rows:
         if r["event"] == "transfer_end" and r["iteration"] == i and r.get("local_work", True):
             right = r["monotonic_ns"]
@@ -47,7 +49,7 @@ def phases(rec, native, trace):
     spans.extend([("step", step_start, step_end), ("step_to_commit", step_end, end)])
     totals = dict(transfer=0, other=0)
     cursor = start
-    for key, left, right in sorted(spans, key=lambda item: item[1]):
+    for key, left, right in sorted(spans, key=lambda item: item[1:]):
         if not start <= left <= right <= end:
             raise ValueError(f"invalid {key} clock")
         # Transfer handles can overlap one another. Only count time outside earlier work.

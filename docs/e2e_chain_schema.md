@@ -97,3 +97,7 @@ R_eq_s          = R_eq_base_s + sum(aftershock_excess_s)
 - `first_excess_s` 为恢复计算开始至提交的 `recovery_step_wall_s` 减实测稳态中位数。保留正负号。首个提交间隔还含故障前工作和恢复准备，不能代替恢复计算时间。`unattributed_s` 为 wall 减八段之和。建组已经扣除 abort，donor 等待属于首步内部。实测 `R_eq_s` 仍按上式计算。
 - `discarded_timer_s` 从故障计时器启动到信号，`discarded_since_commit_s` 从上次提交到信号，后者还包含启动计时器前的开销。两者是同一段工作的不同起点，均不计入 R。信号到安全点已进入检测时间。`prefix_plus_R_eq_s` 另列从上次提交计的作废时间加等效损失，便于核对完整间隔。只命中闲置卡时作废和计费均为零。
 - R 和 tₖ 的秒数误差为预测减实测，百分比以实测为分母，分母为零时留空。
+
+### 64 卡连续恢复修复后的分段
+
+退役在 WORLD 替换之前完成。按同一幸存者的单调时钟，`abort_s` 包含摘除旧组、abort、join、显式后端 shutdown 和本地清理，`world_rebuild_s` 包含旧 WORLD 销毁、Store 等待及新 WORLD 建连，`group_build_s` 从 WORLD 完成计至训练组就绪，包含串行预热。三个区间不重叠，建组时间不再减去 abort。历史包按当时已记录的独立分量读取。预测 init_s 使用串行建组模型，跳过未预热的单卡组。实际初次使用若触发延迟初始化，耗时归入其发生的阶段。恢复损失公式和提交边界保持不变。

@@ -7,12 +7,21 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch.distributed as dist
-from test_recovery_semantics import CORE, ROOT, load_source
+from megatron.core import nonuniform_parallel as nu
+from test_recovery_semantics import ROOT, load_source
+
+
+@pytest.fixture(autouse=True)
+def isolate_groups(monkeypatch):
+    monkeypatch.setattr(nu, "_NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE", {})
+    monkeypatch.setattr(nu, "_NONUNIFORM_PARALLEL_RANK_MAPPING", None)
+    monkeypatch.setattr(nu, "_NONUNIFORM_PARALLEL_RENDEZVOUS_STORE", None)
 
 
 @pytest.mark.parametrize("disable", [False, True])
 def test_nccl_world_bindings(monkeypatch, disable):
-    nu = load_source(CORE / "nonuniform_parallel.py", {"parallel_state": Mock()})
+
+    monkeypatch.setattr(nu, "parallel_state", Mock())
     monkeypatch.setenv("NU_DISABLE_SPLIT_GROUP", str(int(disable)))
     monkeypatch.setenv("WORLD_SIZE", "4")
     monkeypatch.setenv("RANK", "2")
@@ -21,7 +30,8 @@ def test_nccl_world_bindings(monkeypatch, disable):
     monkeypatch.setattr(dist, "is_initialized", lambda: init.called)
     monkeypatch.setattr(dist, "destroy_process_group", Mock())
     monkeypatch.setattr(torch.cuda, "set_device", select)
-    monkeypatch.setattr(dist, "PrefixStore", lambda prefix, store: (prefix, store))
+    monkeypatch.setattr(dist, "PrefixStore", lambda prefix, store: SimpleNamespace(
+        identity=(prefix, store), set=lambda *args: None, wait=lambda keys: None))
     monkeypatch.setattr(dist, "ProcessGroupNCCL", SimpleNamespace(Options=SimpleNamespace), raising=False)
 
     def initialize(**kwargs):
@@ -35,7 +45,7 @@ def test_nccl_world_bindings(monkeypatch, disable):
         nu.reinitialize_nonuniform_distributed_world(ranks, rendezvous_id=str(epoch), local_rank=3, logical_rank=2)
         kwargs = init.call_args.kwargs
         assert kwargs["pg_options"].global_ranks_in_group == list(range(len(ranks)))
-        assert (kwargs["store"], kwargs["world_size"], kwargs["rank"]) == (
+        assert (kwargs["store"].identity, kwargs["world_size"], kwargs["rank"]) == (
             (f"nonuniform-parallel-recovery/{epoch}", "store"), len(ranks), 1,
         )
     assert len(init.call_args_list) == select.call_count == 3
@@ -51,7 +61,6 @@ def test_hcu_unbound_bootstrap_preserves_cuda_warmup(monkeypatch):
                            distributed_timeout_minutes=1, cuda_graph_impl="none", flight_recorder_dump_path=None,
                            fake_process_group=False, overlap_moe_expert_parallel_comm=False)
     restart = Mock()
-    nu = load_source(CORE / "nonuniform_parallel.py")
     hcu = load_source(ROOT / "hcu_megatron/training/initialize.py", {
         "nonuniform_split_disabled": lambda: nu.nonuniform_split_disabled(),
         "get_args": lambda: args, "inprocess_restart": restart, "print_rank_0": Mock(), "mpu": Mock(),
@@ -78,7 +87,6 @@ def test_hcu_unbound_bootstrap_preserves_cuda_warmup(monkeypatch):
 
 @pytest.mark.parametrize("bound,torchcomms", [(False, False), (True, False), (False, True)])
 def test_disabled_nccl_group_creation(monkeypatch, bound, torchcomms):
-    nu = load_source(CORE / "nonuniform_parallel.py")
     monkeypatch.setenv("NU_DISABLE_SPLIT_GROUP", "1")
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_backend", lambda: "nccl")
@@ -106,7 +114,6 @@ def test_disabled_nccl_group_creation(monkeypatch, bound, torchcomms):
 
 
 def test_enabled_batched_path_keeps_explicit_split(monkeypatch):
-    nu = load_source(CORE / "nonuniform_parallel.py")
     monkeypatch.delenv("NU_DISABLE_SPLIT_GROUP", raising=False)
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_rank", lambda: 0)
@@ -122,7 +129,6 @@ def test_enabled_batched_path_keeps_explicit_split(monkeypatch):
 
 
 def _gloo_worker(rank, store_path):
-    nu = load_source(CORE / "nonuniform_parallel.py")
     dist.init_process_group("gloo", store=dist.FileStore(store_path, 3), rank=rank, world_size=3,
                             timeout=timedelta(seconds=30))
     try:

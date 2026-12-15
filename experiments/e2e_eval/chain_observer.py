@@ -233,7 +233,7 @@ class ChainObserver:
         return scheduled
 
     def recovery(self, state, start, end):
-        """Separate nested abort from training group wall. All timestamps are local."""
+        """Retirement, WORLD, and training group construction are sequential. All timestamps are local."""
         t = state.timings_ns
         if t["donor"]:
             if not self.grad or len(self.grad) != 4:
@@ -247,7 +247,7 @@ class ChainObserver:
         self.rec.emit("chain_recovery", fault_index=self.number, detect_s=t["decision_start_ns"]/1e9-self.injection,
                       abort_s=abort, decide_s=(t["decision_end_ns"]-t["decision_start_ns"])/1e9,
                       world_rebuild_s=(t["world_end_ns"]-t["world_start_ns"])/1e9,
-                      group_build_s=(t["groups_end_ns"]-t["world_end_ns"])/1e9-abort,
+                      group_build_s=(t["groups_end_ns"]-t["world_end_ns"])/1e9,
                       state_transfer_s=t["transfer_ns"]/1e9, barrier_s=t["barrier_ns"]/1e9,
                       recovery_step_wall_s=end-start, recovery_start_s=start, recovery_end_s=end,
                       timings_ns=t)

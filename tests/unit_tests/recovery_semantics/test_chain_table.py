@@ -173,7 +173,8 @@ def test_repeated_world_compaction_preserves_physical_rank(monkeypatch):
     monkeypatch.setattr(nu, "_NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE", {})
     monkeypatch.setattr(nu.torch.cuda, "set_device", lambda _: None)
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(dist, "PrefixStore", lambda prefix, store: (prefix, store))
+    monkeypatch.setattr(dist, "PrefixStore", lambda prefix, store: SimpleNamespace(
+        identity=(prefix, store), set=lambda *args: None, wait=lambda keys: None))
     monkeypatch.setattr(dist, "ProcessGroupNCCL", SimpleNamespace(Options=SimpleNamespace), raising=False)
     monkeypatch.setattr(dist, "init_process_group", lambda **kwargs: launches.append(kwargs))
     monkeypatch.setattr(dist, "destroy_process_group", lambda: None)
@@ -181,4 +182,4 @@ def test_repeated_world_compaction_preserves_physical_rank(monkeypatch):
         nu.reinitialize_nonuniform_distributed_world(ranks, rendezvous_id=f"epoch-{i}", local_rank=1, logical_rank=9)
         assert launches[-1]["rank"] == len(ranks) - 1
         assert nu.get_nonuniform_parallel_logical_rank(launches[-1]["rank"]) == 9
-        assert launches[-1]["store"] == (f"nonuniform-parallel-recovery/epoch-{i}", "agent")
+        assert launches[-1]["store"].identity == (f"nonuniform-parallel-recovery/epoch-{i}", "agent")

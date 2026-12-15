@@ -187,6 +187,8 @@ def native_evidence(run: Path, issues: list[str]) -> dict:
                             if row["rank"] != int(path.stem.split("-")[-1]):
                                 raise ValueError("memory diagnostic rank differs from log path")
                         if row["event"] == "recovery_decision_timing":
+                            if "abort_ms" in row:
+                                fields(row, dict(abort_ms=seconds))
                             if "world_rebuild_ms" in row:
                                 fields(row, dict(world_rebuild_ms=seconds))
                             if "decision_transport" in row:
@@ -764,7 +766,7 @@ def parse_attempts(run: Path, spec: dict):
         rec.update(
             detection_s=None,
             decision_s=planner["decide_ms"] / 1000 if planner else None,
-            comm_rebuild_s=planner["world_rebuild_ms"] / 1000 + groups[0]
+            comm_rebuild_s=(planner["world_rebuild_ms"] + planner.get("abort_ms", 0)) / 1000 + groups[0]
             if "world_rebuild_ms" in planner and len(groups) == 1 else None,
             state_transfer_s=load if load is not None else sum(transfers) if transfers else None,
             restart_init_s=launch_ready - load
@@ -777,7 +779,7 @@ def parse_attempts(run: Path, spec: dict):
         rec["phase_sources"] = dict(
             detection_s="injected fault to recovery setup on the same survivor clock",
             decision_s="native decide_ms",
-            comm_rebuild_s="timing rank world rebuild plus training and active group installation",
+            comm_rebuild_s="timing rank retirement, world rebuild, training and active group installation",
             state_transfer_s="checkpoint load"
             if spec["method"] == "ckpt_restart"
             else "timing rank launch through wait",

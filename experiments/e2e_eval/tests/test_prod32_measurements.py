@@ -55,6 +55,23 @@ def production(tmp_path):
     return tmp_path
 
 
+def test_abort_precedes_world_and_is_not_subtracted_from_groups(production):
+    from scripts.pinresihp_report import phases
+
+    path = production / "measurements"
+    data = read_json(path / "measurements.json")
+    events = [json.loads(line) for line in (path / "events.jsonl").read_text().splitlines()]
+    native = data["native"]["events"]
+    for item in native:
+        if item["event"] == "recovery_abort_join" and item["observer_rank"] == 0:
+            item.update(start_ns=2*10**9, end_ns=3*10**9)
+        if item["event"] == "recovery_decision_timing" and item["observer_rank"] == 0:
+            item["world_start_ns"] = 3*10**9
+    result = phases(data["recoveries"][0], native, events)
+    assert result["groups"] == 6 and result["world"] == result["abort_join"] == 1
+    assert sum(result.values()) == 19
+
+
 def test_one_global_credit_and_local_donor_clocks(production):
     data = report(production)
     assert data["G_rec_samples"] == 32 and data["Q_post_samples_per_s"] == 32 / 3

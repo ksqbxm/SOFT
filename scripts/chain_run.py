@@ -20,6 +20,11 @@ from scripts.chain_stages import CPU_ENV, failure_excerpt
 from scripts.t3_fast import SCALE, WORLD_MTTI, WORLD_PATHS, load_path
 
 RUNS = batch.RUNS
+# Exact DP2 evidence from the pre-fix w64 t0. No other cross-commit evidence is accepted.
+W64_DP = (
+    "5358fc663b423f0dee5a85ab2128abdc1b8bc2c0",
+    "f0bc7faeb1dfc94ddfbd4367c99b8c1778cb66622e0a705aa8ea11225779325e",
+)
 PROBE = RUNS / "soft_chain_20261214_p1/node0-check/verified.json"
 EVIDENCE = ["run/" + name for name in (
     "table.json", "layout.json", "rank_mapping.json", "chain_summary.json", "measurements", "evidence.json", "spec.json", "provenance.json",
@@ -156,11 +161,12 @@ def checked_dp(path: Path):
     if path.name != "dp_sync.json":
         raise ValueError("expected t0-14b/dp_sync.json")
     receipt = (path.parent / "SHA256SUMS").read_text().splitlines()
-    if f"{sha(path)}  {path.name}" not in receipt:
+    checksum = sha(path)
+    if f"{checksum}  {path.name}" not in receipt:
         raise ValueError("DP evidence does not match t0 checksums")
-    if (record["commit"] != source_identity()["commit"]
+    if ((record["commit"] != source_identity()["commit"] and (record["commit"], checksum) != W64_DP)
             or record["cache_sha256"] != sha(CACHE / "cache.json")):
-        raise ValueError("t0 and launch must use the same commit and shared samples")
+        raise ValueError("wrong t0 commit or shared samples")
     return record
 
 

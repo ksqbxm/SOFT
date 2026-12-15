@@ -48,6 +48,11 @@ def test_production_groups_include_contended_parallel_warmup(world, abort, init)
     row = model.group_components(source, target)
     assert row["stage_a_init_prior"] and row["stage_a_abort_prior"]
     assert row["init_s"] == init > row["parallel_init_floor_s"]
+    serial = replace(model, parallel_init=False, warm_singletons=False)
+    row_serial = serial.group_components(source, target)
+    assert row_serial["init_s"] == row_serial["serial_init_s"]
+    assert not row_serial["stage_a_init_prior"]
+    assert row_serial["init_s"] < row["serial_init_s"]
     assert row["abort_s"] == abort
     assert model.group_cost(source, target) == pytest.approx(abort + init)
     assert replace(model, defer_abort=True).group_components(source, target)["deferred_abort_s"] == abort

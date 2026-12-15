@@ -71,7 +71,7 @@ from megatron.core.nonuniform_parallel import (
     _ACTIVE_PROCESS_GROUP_NAMESPACE, MembershipEpoch,
     NonuniformParallelRuntime, RecoveryStepRole, RecoveryStepState,
     ReplicaMicrobatchPlan, apply_nonuniform_parallel_topology_to_args,
-    finish_deferred_recovery_aborts, get_active_nonuniform_parallel_runtime,
+    get_active_nonuniform_parallel_runtime,
     get_nonuniform_parallel_logical_rank,
     get_or_create_nonuniform_parallel_group,
     nonuniform_parallel_boundary_logical_shape,
@@ -2266,8 +2266,12 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
     )
     world_start = time.perf_counter_ns()
     reinitialize_nonuniform_distributed_world(
-        tuple(sorted(repaired_layout.active_ranks)), rendezvous_id=rendezvous_id, logical_rank=args.rank
+        tuple(sorted(repaired_layout.active_ranks)), rendezvous_id=rendezvous_id, logical_rank=args.rank,
+        target_topology=target_topology, sequence_parallel=getattr(args, "sequence_parallel", None),
+        timings_ns=recovery_timings_ns,
     )
+    # Retirement precedes WORLD replacement. Keep the two spans disjoint.
+    world_start = recovery_timings_ns.get("abort_end_ns", world_start)
     if args.rank in repaired_layout.active_ranks and torch.distributed.is_initialized():
         # The unbound survivor WORLD connects lazily; finish it in the setup phase.
         torch.distributed.barrier(device_ids=[torch.cuda.current_device()])
@@ -2275,6 +2279,7 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
     print(json.dumps(dict(event="recovery_decision_timing", iteration=iteration,
                           decision_transport="store" if engine_is_planner else "stub",
                           decide_ms=(decision_end - decision_start) / 1e6,
+                          abort_ms=(world_start - recovery_timings_ns.get("abort_start_ns", world_start)) / 1e6,
                           world_rebuild_ms=(world_end - world_start) / 1e6,
                           decision_start_ns=decision_start, decision_end_ns=decision_end,
                           world_start_ns=world_start, world_end_ns=world_end)), flush=True)
@@ -2302,7 +2307,6 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
     reconfigure_nonuniform_parallel_process_groups(
         old_runtime.topology, target_topology, force_recreate=True,
         sequence_parallel=getattr(args, "sequence_parallel", None),
-        **({"timings_ns": recovery_timings_ns} if chain else {}),
     )
     recovery_group = get_or_create_nonuniform_parallel_group(
         tuple(repaired_layout.active_ranks),
@@ -3463,7 +3467,6 @@ def train(
             # recovery-step loss suppression is not supported here.
         )
         if committed_state is not None:
-            finish_deferred_recovery_aborts(committed_state.membership_epoch)
             if recovery_result.retired_storages is not None:
                 report_release(iteration, args.rank, model, optimizer,
                                recovery_result.retired_storages, release_allocator)
