@@ -296,7 +296,7 @@ def main():
     t0_source = args.dp_sync.parent.parent / "source.json" if args.phase in ("main", "t5") else None
     suite = batch.Collection(SimpleNamespace(
         output=RUNS / args.output, dry_run=args.dry_run, jobid=jobs[0], nodelist=None, only=("chain",),
-        jobs=jobs, estimate_minutes=args.estimate_minutes or minutes[args.phase],
+        jobs=jobs, exclude_nodes=args.exclude_nodes, estimate_minutes=args.estimate_minutes or minutes[args.phase],
         margin_minutes=args.margin_minutes, split_smoke=args.split_smoke, t0_source=t0_source))
     if args.phase != "smoke":
         inputs = dict(library=str(args.library), node0_verified=str(PROBE), dp_sync=str(args.dp_sync))

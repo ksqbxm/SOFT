@@ -494,17 +494,21 @@ def test_jobids_forwarded_to_reference_main_and_smoke(tmp_path, monkeypatch):
     root.mkdir()
     for label in ("A", "B"):
         (root / f"{label}-11-w128.tar.gz.sha256").touch()
-    argv = ["chain_suite", "3", "--commit", head, "--jobids", "22,11", "--margin-minutes", "45"]
+    argv = ["chain_suite", "3", "--commit", head, "--jobids", "22,11", "--margin-minutes", "45",
+            "--exclude-nodes", "a14r4n15,a14r4n16"]
     monkeypatch.setattr(sys, "argv", argv)
     chain_suite.main()
-    assert len(calls) == 4 and all(cmd[-4:] == argv[-4:] for cmd in calls)
+    assert len(calls) == 4 and all(cmd[-6:] == argv[-6:] for cmd in calls)
     assert calls[1][calls[1].index("--t0-source")+1] == tmp_path / "soft_chain_w128_aaaaaaa_t0/source.json"
     argv.append("--split-smoke")
     with pytest.raises(SystemExit):
         chain_suite.main()
     argv[1] = "1"
     chain_suite.main()
-    assert calls[-1][3] == "smoke" and calls[-1][-1] == "--split-smoke"
+    assert calls[-1][3] == "smoke" and calls[-1][-3:] == argv[-3:]
+    argv[-2] = "a14r4n[15-16]"
+    with pytest.raises(SystemExit):
+        chain_suite.main()
 
 
 def test_changed_nodes_rebuild_with_report(tmp_path):

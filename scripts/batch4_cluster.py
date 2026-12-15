@@ -180,6 +180,7 @@ class Collection:
                 else:
                     print("No t0 host list available", args.t0_source, flush=True)
             self.nodelist = args.nodelist
+            self.exclude_nodes = args.exclude_nodes
             self.select(self.root, count, split_smoke=getattr(args, "split_smoke", False))
         else:
             self.job, self.nodes, _ = preflight.select_idle(
@@ -193,7 +194,7 @@ class Collection:
         previous = getattr(self, "nodes", [])
         self.pool = allocation_pool.select_pool(directory, self.jobs, count, self.minutes, self.margin,
                                                 preferred=previous or self.t0_nodes, split_smoke=split_smoke,
-                                                nodelist=self.nodelist, fresh=True)
+                                                nodelist=self.nodelist, exclude_nodes=self.exclude_nodes, fresh=True)
         self.nodes = self.pool["nodes"]
         self.job = self.pool["by_node"][self.nodes[0]]
         change = allocation_pool.placement(self.nodes, self.t0_nodes, previous)
@@ -489,8 +490,8 @@ def main():
         args.jobid = args.jobs[0]
         if args.estimate_minutes is None:
             args.estimate_minutes = 12 if args.only == ("t0-14b",) else {64: 30, 128: 45}.get(args.world_size, 45)
-    elif args.jobids is not None or args.t0_source:
-        parser.error("--jobids and --t0-source require t0-14b or reference-14b")
+    elif args.jobids is not None or args.t0_source or args.exclude_nodes:
+        parser.error("--jobids, --exclude-nodes and --t0-source require t0-14b or reference-14b")
     else:
         args.jobid = args.jobid or os.getenv("SLURM_JOB_ID")
     if args.world_size != 256 and args.only not in (("t0-14b",), ("reference-14b",)):

@@ -15,7 +15,7 @@ tmux new-session -s soft-pool
 ```bash
 df -h /public/home/qianyj1
 export LAUNCH_BACKEND=torchrun
-python3 -B scripts/chain_suite.py 1 --commit HEAD_FULL --jobids J1,J2 --split-smoke
+python3 -B scripts/chain_suite.py 1 --commit HEAD_FULL --jobids J1,J2 --exclude-nodes a14r4n15 --split-smoke
 ```
 
 ① 选择跨作业冒烟或普通冒烟之一。两者共用本提交的冒烟输出名。跨作业冒烟要求两个不同作业各提供一个空闲节点，即使一个作业可以取满也强制拆分。选定节点后，先在正式镜像和相同的 NU 环境中启动两个作业各 1 个 step，每节点 8 卡。16 个 rank 分别以 `rank + 1` 填满 1 MiB FP32 张量，用 NCCL 做一次 WORLD 求和，再由两台机器各自的本地 0 号卡（全局 rank 0 和 8）做一次子组求和。每个参与者逐元素校验，预期值分别为 136 和 10。终端的 `max_ms` 为参与卡中最慢的耗时，计时前后同步设备，包含首次集合通信可能触发的懒初始化，不含验值。逐卡结果和耗时见包内 `smoke/gpu/summary.json`。
@@ -23,6 +23,10 @@ python3 -B scripts/chain_suite.py 1 --commit HEAD_FULL --jobids J1,J2 --split-sm
 确认 GPU 探针、容器清理和端口释放成功后，才在同一对节点上运行原有的训练及两次恢复。两次启动各自要求 10 秒内两台主机确认同一 TCP 端点。核对 `ENDPOINT OK`、`Verified cross-job smoke` 和归档校验后的 `SMOKE OK`，以及 `smoke/gpu/nccl.log.provenance.json` 与 `smoke/run/provenance.json` 中相同的节点和对应作业。若失败，保留失败包及现场的 `smoke/gpu/nccl.log`。普通单作业冒烟不增加这项探针。
 
 ② 至 ⑧ 仍用下表的 N。按优先级填写任意个普通数字作业号，如 `--jobids J1,J2,J3`。单作业沿用 `--jobid J1`，两项互斥。控制器只查询这些作业，在每个合格作业内运行 check_idle.py，先选首个单独够用的作业，否则按优先级拼够不同的 TRUE_IDLE 节点。全局按主机名升序编号，物理 rank 等于节点序号乘 8 加本机卡号。每个作业内各起一个训练 step，传入同一个完整的节点表、attempt 和 TCP 会合端点。预检和 CPU 辅助命令各有独立 step，T3 只用一个节点。
+
+当前 `1432465` 中的 `a14r4n15` 会返回 `TRUE_IDLE`，但宿主机 Docker 的 libnetwork 故障导致容器启动退出码 125。使用这批节点时，① 至 ⑧ 每次调用都加 `--exclude-nodes a14r4n15`，直接调用 `chain_run.py` 续跑也要加。可用英文逗号分隔多个确切主机名，不接受范围或通配符。该参数只在本次调用内有效，节点修复并验证后可省略。
+
+控制器保留所有节点的 `check_idle.py` 实测结果，在优先复用上次节点和分配 rank 之前剔除指定主机，每条链重新选节点时沿用同一名单。终端的 `excluded_idle` 和 `preflight/pool.json` 内的 `probes` 记录各作业实际剔除的空闲节点，`exclude_nodes` 记录请求名单。剩余节点不足时在创建本次运行目录前停止。此选项不会启动额外容器探测未知故障。
 
 时间门槛逐次检查。单次预估分钟数为单作业冒烟 15、跨作业冒烟 17、t0 12、64/128 卡参考链 30/45、T3 15、64/128/256 卡每条链 30/45/75、T5 55。各参与作业必须 RUNNING 且剩余时间至少为本次预估加 30 分钟。可用 `--estimate-minutes 80 --margin-minutes 40` 覆盖，按单条运行生效。组合阶段请另外预留连续运行总时长。主链第二条启动前重新选节点和核验时间，不锁定作业。初选节点不足时不占用新的阶段目录。训练前分作业再查 hy-smi、RUNNING、剩余时间和节点归属。
 

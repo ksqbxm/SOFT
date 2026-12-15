@@ -52,6 +52,8 @@ def main() -> None:
     if args.split_smoke and (args.stage != 1 or len(jobs) != 2):
         parser.error("--split-smoke needs stage 1 and exactly two job IDs")
     options = ["--jobids", ",".join(jobs), "--margin-minutes", str(args.margin_minutes)]
+    if args.exclude_nodes:
+        options.extend(["--exclude-nodes", ",".join(args.exclude_nodes)])
     if args.estimate_minutes:
         options.extend(["--estimate-minutes", str(args.estimate_minutes)])
     if args.split_smoke:

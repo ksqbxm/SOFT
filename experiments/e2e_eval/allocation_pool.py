@@ -89,7 +89,7 @@ def _choose(idle: dict, count: int, preferred: set, split_smoke: bool) -> dict:
 
 
 def select_pool(run: Path, jobs: list[str], count: int, minutes: int, margin: int, *,
-                preferred=(), split_smoke=False, nodelist=None, fresh=False) -> dict:
+                preferred=(), split_smoke=False, nodelist=None, exclude_nodes=(), fresh=False) -> dict:
     """Probe only named allocations, choosing one job if possible before combining them."""
     from config import write_json
 
@@ -99,6 +99,7 @@ def select_pool(run: Path, jobs: list[str], count: int, minutes: int, margin: in
         raise ValueError("cross-job smoke needs exactly two jobs and two nodes")
     required = (minutes + margin) * 60
     records, idle, starts, remaining = {}, {}, {}, {}
+    excluded = set(exclude_nodes)
     allowed = None
     if nodelist:
         requested = subprocess.check_output(["scontrol", "show", "hostnames", nodelist],
@@ -111,7 +112,10 @@ def select_pool(run: Path, jobs: list[str], count: int, minutes: int, margin: in
         record = records[job] = {}
         try:
             nodes = _probe(job, required, record)
-            idle[job] = [host for host in nodes if allowed is None or host in allowed]
+            # Keep the complete check_idle evidence. Exclusions precede reuse and rank assignment.
+            eligible = [host for host in nodes if allowed is None or host in allowed]
+            record["excluded_idle"] = sorted(excluded.intersection(eligible))
+            idle[job] = [host for host in eligible if host not in excluded]
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             record["error"] = str(exc)
             idle[job] = []
@@ -129,9 +133,11 @@ def select_pool(run: Path, jobs: list[str], count: int, minutes: int, margin: in
     owners = _choose(idle, count, set(preferred), split_smoke)
     nodes = sorted(owners)
     plan = dict(nodes=nodes, by_node={h: owners[h] for h in nodes}, remaining_s=remaining,
-                minutes=minutes, margin=margin, jobids=jobs)
+                minutes=minutes, margin=margin, jobids=jobs, exclude_nodes=sorted(excluded))
     print(f"Need {count} nodes for {minutes} + {margin} minutes", flush=True)
     for job, record in records.items():
+        if record.get("excluded_idle"):
+            print(f"Job {job} excluded_idle={','.join(record['excluded_idle'])}", flush=True)
         print(f"Job {job} remaining={record.get('time_left', '?')} idle={len(idle[job])} "
               f"selected={list(owners.values()).count(job)}", record.get("error", ""), flush=True)
     if len(nodes) != count:
@@ -145,11 +151,21 @@ def select_pool(run: Path, jobs: list[str], count: int, minutes: int, margin: in
     return plan
 
 
+def _hostnames(value: str) -> list[str]:
+    """Parse exact hostnames without expanding Slurm ranges or querying other allocations."""
+    names = [part.strip() for part in value.split(",")]
+    if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) for name in names):
+        raise ValueError("expected comma-separated hostnames")
+    return names
+
+
 def add_options(parser) -> None:
     """Expose the same allocation allowlist on suite and standalone controllers."""
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--jobid", help="one existing allocation")
     group.add_argument("--jobids", help="ordered comma-separated allocation IDs")
+    parser.add_argument("--exclude-nodes", type=_hostnames, action="extend", default=[],
+                        help="comma-separated exact hostnames to skip even when TRUE_IDLE")
     parser.add_argument("--margin-minutes", type=int, default=30)
     parser.add_argument("--estimate-minutes", type=int, help="override estimate per run, excluding margin")
 
