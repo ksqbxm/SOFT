@@ -1,12 +1,13 @@
 """Regression checks of scaled multievent planning, admission and worker isolation."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from experiments.e2e_eval import chain_planner as cp
 from experiments.e2e_eval.config import IMAGE, read_json, write_json
-from experiments.e2e_eval.dp_exposure import calibrate_dp8
+from experiments.e2e_eval.dp_exposure import calibrate_dp, calibrate_dp8
 from experiments.e2e_eval.planner_cpu.nonuniform_parallel_migration import \
     build_migration_plan
 from experiments.e2e_eval.planner_cpu.recovery_decision.rmodel import \
@@ -130,7 +131,7 @@ def test_fast_formal_grid_requires_sync14_and_frozen_events(tmp_path, monkeypatc
         fast.run(tmp_path / "scale", library, probe, False, scale=True)
 
 
-def test_scale_replays_one_frozen_fault_at_each_world_size(tmp_path, monkeypatch):
+def _sync14_library(tmp_path, monkeypatch):
     library = _library(tmp_path, monkeypatch)
     data = cp.load_library(library)
     data["sync_probe"] = dict(model="14b", nodes=4, dp=2, global_batch_size=32,
@@ -141,6 +142,11 @@ def test_scale_replays_one_frozen_fault_at_each_world_size(tmp_path, monkeypatch
     data["comm"]["gradient_bytes_per_s"] = 20e9
     write_json(library, data)
     monkeypatch.setattr(fast, "checked_probe", lambda _: True)
+    return library
+
+
+def test_scale_replays_one_frozen_fault_at_each_world_size(tmp_path, monkeypatch):
+    library = _sync14_library(tmp_path, monkeypatch)
     root = tmp_path / "scale"
     with pytest.raises(ValueError, match="DP sync"):
         fast.run(root, library, None, False, scale=True)
@@ -185,3 +191,64 @@ def test_scale_replays_one_frozen_fault_at_each_world_size(tmp_path, monkeypatch
         assert set(row["active_ranks"] + row["idle_ranks"]) == set(range(world)) - {34}
         with pytest.raises(ValueError, match="unknown T3"):
             fast.path_file(root, name, 1200)
+
+
+def test_ablation_t3_and_64_card_preview(tmp_path, monkeypatch):
+    import chain_report
+
+    library = _sync14_library(tmp_path, monkeypatch)
+    name, level = "A-11-w64", "drop_group_heuristic"
+    path = tmp_path / "dp_sync.json"
+    write_json(tmp_path / "cache.json", {})
+    monkeypatch.setattr(chain_run, "CACHE", tmp_path)
+    monkeypatch.setattr(chain_run, "source_identity", lambda: dict(commit="a"*40, dirty=False))
+    commits = {i: {r: dict(dp_sync=dict(ready_s=1., done_s=1.25, grad_bytes=2432926720))
+                   for r in range(64)} for i in range(1, 21)}
+    evidence = calibrate_dp(commits, 64, commit=fast.ABLATION_BASE,
+                            cache_sha256=chain_run.sha(tmp_path / "cache.json"),
+                            rank_mapping=[[r//32, r//4%8, r%4] for r in range(64)],
+                            execution_contract_digest="c"*64)
+    write_json(path, evidence)
+    (tmp_path / "SHA256SUMS").write_text(f"{chain_run.sha(path)}  dp_sync.json\n")
+    assert chain_run.checked_dp(path, ablation=level) == evidence
+    with pytest.raises(ValueError, match="commit"):
+        chain_run.checked_dp(path)
+
+    root = tmp_path / "report"
+    summary = fast.run(root, library, None, False, dp_sync=path, world_size=64, ablation=level)
+    assert summary["gate_ok"] and summary["path_count"] == 1 and summary["event_count"] == 8
+    table = chain_run.chain_jobs(root, library, world_size=64, ablation=level)[name]
+    assert table["ablation"] == level and table["dp_sync"] == evidence
+    assert table["events"][0]["dropped_group_ranks"] == [8, 9, 10, 11]
+    for other in (None, "drop_group_planner", "flex_heuristic"):
+        with pytest.raises(ValueError, match="wrong T3 ablation"):
+            fast.load_path(root, name, 2400, library, ablation=other)
+    with pytest.raises(ValueError, match="only supports"):
+        chain_run.chain_jobs(root, library, "B-11-w64", 64, ablation=level)
+    with pytest.raises(ValueError, match="only supports"):
+        fast.run(root, library, None, False, dp_sync=path, world_size=128, ablation=level)
+
+    write_json(tmp_path / "inputs.json", dict(library=str(tmp_path), dp_sync=str(path), ablation=level))
+    write_json(tmp_path / "source.json", dict(source=dict(commit="a"*40)))
+    proof = tmp_path / "smoke/run"
+    write_json(proof / "shared_samples.json", dict(cache_sha256=evidence["cache_sha256"]))
+    monkeypatch.setattr(chain_run, "RUNS", tmp_path)
+    monkeypatch.setattr(chain_run, "verify_smoke_exchange", lambda _: None)
+    monkeypatch.setattr(chain_report, "verify", lambda _: dict(status="ok", faults=[1, 2]))
+    monkeypatch.setitem(chain_run.batch.NODE_COUNTS, "chain", 8)
+    monkeypatch.setitem(chain_run.batch.CHAIN_PARTS, "chain", 8)
+    monkeypatch.setattr(sys, "argv", ["chain_run", "main", "--paths", str(root), "--world-size", "64",
+                                     "--smoke", str(tmp_path), "--ablation", level, "--output", "soft_chain_a",
+                                     "--dry-run"])
+    write_json(proof / "provenance.json", dict(source=dict(commit="b"*40)))
+    with pytest.raises(ValueError, match="two-node smoke"):
+        chain_run.main()
+    write_json(proof / "provenance.json", dict(source=dict(commit=fast.ABLATION_BASE)))
+    chain_run.main()
+    output = tmp_path / "soft_chain_a" / name
+    preview = read_json(output / "preview.json")
+    assert len(preview["attempt"]["physical_ranks"]) == 64
+    assert preview["environment"]["NU_DISABLE_SPLIT_GROUP"] == "1"
+    assert preview["environment"]["LAUNCH_BACKEND"] == "torchrun"
+    faults = read_json(output / "config/faults.json")["faults"]
+    assert len(faults) == 8 and faults[0]["kill_ranks"] == [9]

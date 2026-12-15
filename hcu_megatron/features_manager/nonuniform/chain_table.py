@@ -14,6 +14,7 @@ from megatron.core.nonuniform_parallel_recovery_policy import (
     RecoveryAction, RecoveryDecision)
 from megatron.core.recovery_decision.stack import _model_fingerprint
 
+from experiments.e2e_eval.chain_ablation import validate_ablation_event
 from experiments.e2e_eval.config import (chain_hbm_profile, digest, read_json,
                                          write_json)
 
@@ -52,6 +53,8 @@ def validate_table(table, initial, args, faults, capacity):
                 or sorted(victims) != row["active_victims"] or 0 in failed
                 or not row["headroom_gib"] >= 1 or not 0 < row["predicted_recovery_peak_bytes"] <= limit):
             raise ValueError(f"invalid or unsafe T3 event {i}")
+        if "ablation" in table:
+            validate_ablation_event(table["ablation"], source.to_dict(), row)
         target = NonuniformParallelLayout.from_dict(row["layout"])
         active = frozenset(target.active_ranks)
         if (target.to_dict() != row["layout"] or target.num_layers != source.num_layers

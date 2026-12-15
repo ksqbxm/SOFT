@@ -12,6 +12,28 @@ from experiments.e2e_eval.faults.gen_sequences import FROZEN, resolve_event
 from scripts import chain_run, chain_suite, t3_fast
 
 
+@pytest.mark.parametrize("level", t3_fast.ABLATIONS)
+def test_ablation_suite_uses_only_existing_baselines(monkeypatch, level):
+    calls = []
+    head = "b" * 40
+    monkeypatch.setattr(chain_suite.subprocess, "check_output", lambda cmd, **kw: head if "HEAD" in cmd else "")
+    monkeypatch.setattr(chain_suite.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    argv = ["chain_suite", "2", "--jobid", "1234", "--commit", head, "--ablation", level]
+    monkeypatch.setattr(sys, "argv", argv)
+    chain_suite.main()
+    t3, main = [cmd for cmd in calls if cmd[0] == sys.executable]
+    assert [cmd[2:4] for cmd in (t3, main)] == [["scripts/chain_run.py", "t3"], ["scripts/chain_run.py", "main"]]
+    for cmd in (t3, main):
+        assert cmd[cmd.index("--world-size")+1] == "64" and cmd[cmd.index("--ablation")+1] == level
+        assert level in cmd[cmd.index("--output")+1]
+    assert t3[t3.index("--dp-sync")+1] == chain_suite.RUNS / "soft_chain_w64_5358fc6_t0/t0-14b/dp_sync.json"
+    assert main[main.index("--smoke")+1] == chain_suite.RUNS / "soft_chain_smoke_5358fc6"
+    assert calls[-1] == ["sha256sum", "-c", "A-11-w64.tar.gz.sha256"]
+    argv[1] = "3"
+    with pytest.raises(SystemExit):
+        chain_suite.main()
+
+
 def test_two_node_launch_preview(tmp_path, monkeypatch):
     monkeypatch.setattr(t3_fast, "checked_probe", lambda _: True)
     out = tmp_path / "paths"
@@ -115,7 +137,7 @@ def test_one_package_per_validation_run(tmp_path, monkeypatch, phase, labels):
     write_json(paths / "summary.json", {"gate_ok": True, "dp_sync_digest": digest({"a": 1})})
     write_json(paths.parent / "inputs.json", {"library": str(tmp_path), "dp_sync": "x"})
     write_json(paths.parent / "source.json", {"source": {"commit": "same"}})
-    monkeypatch.setattr(chain_run, "checked_dp", lambda _: {"a": 1})
+    monkeypatch.setattr(chain_run, "checked_dp", lambda _, *, ablation: {"a": 1})
     root = tmp_path / ("soft_chain_" + phase)
     monkeypatch.setattr(chain_run, "RUNS", tmp_path)
     monkeypatch.setattr(chain_run, "source_identity", lambda: dict(dirty=False, commit="same"))
