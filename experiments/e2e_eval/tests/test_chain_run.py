@@ -27,7 +27,7 @@ def test_ablation_suite_uses_only_existing_baselines(monkeypatch, level):
         assert cmd[cmd.index("--world-size")+1] == "64" and cmd[cmd.index("--ablation")+1] == level
         assert level in cmd[cmd.index("--output")+1]
     assert t3[t3.index("--dp-sync")+1] == chain_suite.RUNS / "soft_chain_w64_5358fc6_t0/t0-14b/dp_sync.json"
-    assert main[main.index("--smoke")+1] == chain_suite.RUNS / "soft_chain_smoke_5358fc6"
+    assert main[main.index("--smoke")+1] == chain_suite.RUNS / "soft_chain_smoke_670779a"
     assert calls[-1] == ["sha256sum", "-c", "A-11-w64.tar.gz.sha256"]
     argv[1] = "3"
     with pytest.raises(SystemExit):
@@ -307,7 +307,9 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(): pass
                 return
             state = NS(timings_ns=dict.fromkeys(("abort_start_ns", "abort_end_ns", "decision_start_ns",
                 "decision_end_ns", "world_start_ns", "world_end_ns", "groups_end_ns"), clock.perf_counter_ns()))
-            state.timings_ns.update(donor=0, transfer_ns=0, barrier_ns=0)
+            t = state.timings_ns["world_start_ns"]
+            state.timings_ns.update(donor=0, transfer_ns=0, barrier_ns=0, abort_start_ns=t-10**9,
+                                    world_end_ns=t+2*10**9, groups_end_ns=t+5*10**9)
         space["train_step"](None, i, state, cfg)
         cfg.consumed_train_samples += gbs
         space["training_log"](i+1)
@@ -324,7 +326,9 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(): pass
         assert all(m["scheduled_injection_s"] == m["injection_s"] for m in marks)
     else:
         assert len(commits) == 32 and [e["iteration"] for e in marks] == [21, 27]
-    assert [e["fault_index"] for e in emitted if e["event"] == "chain_recovery"] == list(range(1, len(events)+1))
+    recoveries = [e for e in emitted if e["event"] == "chain_recovery"]
+    assert [e["fault_index"] for e in recoveries] == list(range(1, len(events)+1))
+    assert all((e["abort_s"], e["world_rebuild_s"], e["group_build_s"]) == (1, 2, 3) for e in recoveries)
     assert [e["samples"] for e in commits] == batches[:len(commits)]
     assert observer.next_window([1., 1.], False) is None
     assert observer.next_window([1., 1., 1.], False) == 1.
@@ -342,6 +346,77 @@ def test_scale_paths_and_256_groups(monkeypatch):
     assert chain_run.chain_jobs(None, None, "B-11-w128", 128) == {"B-11-w128": 1200}
     with pytest.raises(ValueError, match="wrong stream"):
         chain_run.chain_jobs(None, None, "A-11-1200")
+
+
+def test_w64_pinned_dp_still_checks_commit_hash_and_shared_samples(tmp_path, monkeypatch):
+    path = tmp_path / "dp_sync.json"
+    commit, _ = chain_run.W64_DP
+    monkeypatch.setattr(chain_run, "source_identity", lambda: dict(commit="a" * 40))
+    monkeypatch.setattr(chain_run, "CACHE", tmp_path)
+    monkeypatch.setattr(chain_run, "validate_dp_sync", lambda data, world=None: data)
+    write_json(tmp_path / "cache.json", {"id": 1234})
+    record = dict(commit=commit, cache_sha256=chain_run.sha(tmp_path / "cache.json"))
+
+    def seal():
+        write_json(path, record)
+        (tmp_path / "SHA256SUMS").write_text(f"{chain_run.sha(path)}  dp_sync.json\n")
+
+    seal()
+    monkeypatch.setattr(chain_run, "W64_DP", (commit, chain_run.sha(path)))
+    assert chain_run.checked_dp(path) == record
+    write_json(tmp_path / "cache.json", {"id": 5678})
+    with pytest.raises(ValueError, match="shared samples"):
+        chain_run.checked_dp(path)
+    write_json(tmp_path / "cache.json", {"id": 1234})
+    record["other"] = True
+    seal()
+    with pytest.raises(ValueError, match="commit"):
+        chain_run.checked_dp(path)
+    record["commit"] = "b" * 40
+    seal()
+    monkeypatch.setattr(chain_run, "W64_DP", (commit, chain_run.sha(path)))
+    with pytest.raises(ValueError, match="commit"):
+        chain_run.checked_dp(path)
+
+
+def test_reuse_w64_checks_both_archives_and_runs_only_new_t3_main(tmp_path, monkeypatch):
+    calls = []
+    head = "a" * 40
+    monkeypatch.setattr(chain_suite, "RUNS", tmp_path)
+    monkeypatch.setattr(chain_suite.subprocess, "check_output", lambda cmd, **kw: head if "HEAD" in cmd else "")
+    monkeypatch.setattr(chain_suite.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    argv = ["chain_suite", "2", "--jobid", "1234", "--commit", head, "--reuse-w64"]
+    monkeypatch.setattr(sys, "argv", argv)
+    root = tmp_path / "soft_chain_w64_aaaaaaa_main"
+    root.mkdir()
+    for label in ("A", "B"):
+        (root / f"{label}-11-w64.tar.gz.sha256").touch()
+    for suffix, part, checksum in chain_suite.W64_PACKAGES:
+        old = tmp_path / f"soft_chain_w64_5358fc6_{suffix}"
+        (old / part).mkdir(parents=True)
+        receipt = old / part / "SHA256SUMS"
+        receipt.write_text("original")
+        with tarfile.open(old / (part + ".tar.gz"), "w:gz") as archive:
+            archive.add(receipt, arcname=part + "/SHA256SUMS")
+        sidecar = old / (part + ".tar.gz.sha256")
+        sidecar.write_text(f"{checksum}  {part}.tar.gz\n")
+    chain_suite.main()
+    t3, main = [cmd for cmd in calls if cmd[0] == sys.executable]
+    assert [t3[3], main[3]] == ["t3", "main"]
+    assert t3[t3.index("--dp-sync")+1] == tmp_path / "soft_chain_w64_5358fc6_t0/t0-14b/dp_sync.json"
+    assert main[main.index("--smoke")+1] == tmp_path / "soft_chain_smoke_aaaaaaa"
+    assert main[main.index("--paths")+1] == tmp_path / "soft_chain_w64_aaaaaaa_t3/report"
+    assert [cmd[-1] for cmd in calls if cmd[0] == "sha256sum"][:4] == [
+        "t0-14b.tar.gz.sha256", "SHA256SUMS", "reference-14b.tar.gz.sha256", "SHA256SUMS"]
+    receipt.write_text("other")
+    with pytest.raises(ValueError, match="manifest"):
+        chain_suite.main()
+    sidecar.write_text("other")
+    with pytest.raises(ValueError, match="checksum"):
+        chain_suite.main()
+    argv[1] = "3"
+    with pytest.raises(SystemExit):
+        chain_suite.main()
 
 
 def test_resume_needs_matching_table_samples_and_verified_archive(tmp_path, monkeypatch):

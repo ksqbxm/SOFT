@@ -429,54 +429,62 @@ def test_strict_monotonicity(rates, status):
     assert check["status"] == status
 
 
-@pytest.mark.parametrize("timed_out", [False, True])
-def test_pg_rebuild_drains_retired_groups_before_allocation(timed_out):
+@pytest.mark.parametrize("failure", ["timeout", "abort", "shutdown", None])
+def test_pg_rebuild_drains_retired_groups_before_allocation(failure):
     import ast
-    from threading import Lock
     from types import SimpleNamespace
 
     from config import ROOT
 
-    # Load only the production recovery function so this test needs neither HIP nor torch.
+    # Execute the production teardown and WORLD replacement with fake workers.
     filename = ROOT / "Megatron-LM/megatron/core/nonuniform_parallel.py"
     tree = ast.parse(filename.read_bytes(), filename=str(filename))
-    fn = next(
-        n for n in tree.body if getattr(n, "name", None) == "reconfigure_nonuniform_parallel_process_groups"
-    )
+    names = {"_retire_process_groups", "reinitialize_nonuniform_distributed_world"}
+    tree.body = [n for n in tree.body if getattr(n, "name", None) in names
+                 or isinstance(n, ast.ImportFrom) and n.module == "__future__"]
     calls = []
 
-    def create(ranks, **kwargs):
-        calls.append("create")
-        return dict.fromkeys(ranks)
+    class Worker:
+        def __init__(self, target, args, daemon):
+            self.start = lambda: target(*args)
 
-    thread = SimpleNamespace(join=lambda timeout: calls.append(("join", timeout)), is_alive=lambda: timed_out)
+        def join(self, timeout):
+            calls.append(("join", timeout))
+
+        def is_alive(self):
+            return failure == "timeout"
+
+    def run(stage):
+        calls.append(stage)
+        if failure == stage:
+            raise RuntimeError(stage)
+
+    pg = SimpleNamespace(abort=lambda: run("abort"), shutdown=lambda: run("shutdown"))
+    store = SimpleNamespace(set=lambda *a: run("ack"), wait=lambda keys: calls.append(keys))
     scope = dict(
-        NonuniformParallelRuntime=SimpleNamespace(_process_group_specs_by_namespace=lambda x, sp: x),
-        _destroy_cached_process_groups=lambda keys: None,
-        _ACTIVE_PROCESS_GROUP_NAMESPACE="active",
-        dist=SimpleNamespace(is_initialized=lambda: False),
-        _create_ordered_groups=create,
-        _REUSABLE_GROUPS={},
-        _env_flag=lambda name: False,
-        _abort_retired_process_groups_async=lambda: calls.append("abort"),
-        _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK=Lock(),
-        _NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS=[thread],
+        NonuniformParallelRankMapping=lambda ranks: SimpleNamespace(
+            logical_ranks=ranks, world_size=len(ranks), distributed_rank=ranks.index),
+        _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE={}, _REUSABLE_GROUPS={},
+        _detach_all_process_groups_from_registry=lambda: [pg], _env_flag=lambda name: False,
+        _default_world_device_kwargs=lambda rank: {}, json=json,
+        threading=SimpleNamespace(Thread=Worker, current_thread=lambda: 0, main_thread=lambda: 0),
         time=SimpleNamespace(monotonic=lambda: 0, perf_counter_ns=lambda: 0),
-        json=json,
-        torch=SimpleNamespace(
-            cuda=SimpleNamespace(is_available=lambda: True, empty_cache=lambda: calls.append("empty"))
-        ),
+        torch=SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False, set_device=lambda i: None)),
+        dist=SimpleNamespace(is_initialized=lambda: True, destroy_process_group=lambda: run("destroy"),
+                             PrefixStore=lambda prefix, parent: store,
+                             ProcessGroupNCCL=SimpleNamespace(Options=SimpleNamespace),
+                             init_process_group=lambda **kw: run("new")),
     )
-    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(filename), "exec"), scope)
-    run = scope[fn.name]
-    topology = {"active": [(0, 1)], "train": [(0,)]}
-    if timed_out:
-        with pytest.raises(RuntimeError, match="25s"):
-            run(topology, topology, force_recreate=True)
-        assert calls == ["abort", ("join", 25.0)]
+    exec(compile(tree, str(filename), "exec"), scope)
+    rebuild = scope["reinitialize_nonuniform_distributed_world"]
+    kwargs = dict(rendezvous_id="f3", logical_rank=0, local_rank=0, store=store)
+    if failure:
+        with pytest.raises(RuntimeError, match="25s" if failure == "timeout" else failure):
+            rebuild((0, 2), **kwargs)
+        assert "ack" not in calls and "new" not in calls
     else:
-        run(topology, topology, force_recreate=True)
-        assert calls == ["abort", ("join", 25.0), "empty", "create", "create"]
+        rebuild((0, 2), **kwargs)
+        assert calls == ["abort", ("join", 25.0), "shutdown", "destroy", "ack", ["retired/0", "retired/2"], "new"]
 
 
 def test_atomic_restart_restores_scheduler_progress_with_consumer_horizon(tmp_path, monkeypatch):

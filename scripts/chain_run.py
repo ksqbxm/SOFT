@@ -18,10 +18,15 @@ from experiments.e2e_eval.shared_samples import CACHE, sha
 from experiments.e2e_eval.store_launch import check_exchange
 from scripts import batch4_cluster as batch
 from scripts.chain_stages import CPU_ENV, failure_excerpt
-from scripts.t3_fast import (ABLATION_BASE, ABLATION_PATH, SCALE, WORLD_MTTI,
+from scripts.t3_fast import (ABLATION_PATH, ABLATION_SMOKE, SCALE, WORLD_MTTI,
                              WORLD_PATHS, load_path)
 
 RUNS = batch.RUNS
+# Exact DP2 evidence from the pre-fix w64 t0. No other cross-commit evidence is accepted.
+W64_DP = (
+    "5358fc663b423f0dee5a85ab2128abdc1b8bc2c0",
+    "f0bc7faeb1dfc94ddfbd4367c99b8c1778cb66622e0a705aa8ea11225779325e",
+)
 PROBE = RUNS / "soft_chain_20261214_p1/node0-check/verified.json"
 EVIDENCE = ["run/" + name for name in (
     "table.json", "layout.json", "rank_mapping.json", "chain_summary.json", "measurements", "evidence.json", "spec.json", "provenance.json",
@@ -160,15 +165,18 @@ def chain_jobs(paths, library, only=None, world_size=256, group=None, *, ablatio
 
 
 def checked_dp(path: Path, *, ablation: str | None = None) -> dict:
-    """Bind ablation calibration to the original 64-card t0, all other runs to HEAD."""
+    """Use the sealed w64 DP2 record for ablations, or current-commit evidence for regular runs."""
     record = validate_dp_sync(read_json(path), 64 if ablation else None)
     if path.name != "dp_sync.json":
         raise ValueError("expected t0-14b/dp_sync.json")
     receipt = (path.parent / "SHA256SUMS").read_text().splitlines()
-    if f"{sha(path)}  {path.name}" not in receipt:
+    checksum = sha(path)
+    if f"{checksum}  {path.name}" not in receipt:
         raise ValueError("DP evidence does not match t0 checksums")
-    if (record["commit"] != (ABLATION_BASE if ablation else source_identity()["commit"])
-            or record["cache_sha256"] != sha(CACHE / "cache.json")):
+    sealed = (record["commit"], checksum) == W64_DP
+    if not sealed and (ablation or record["commit"] != source_identity()["commit"]):
+        raise ValueError("wrong t0 commit or unsealed calibration")
+    if record["cache_sha256"] != sha(CACHE / "cache.json"):
         raise ValueError("wrong t0 commit or shared samples")
     return record
 
@@ -269,7 +277,7 @@ def main():
         proof = args.smoke / "smoke/run"
         verify_smoke_exchange(proof)
         summary = verify(proof)
-        smoke_commit = ABLATION_BASE if args.ablation else source_identity()["commit"]
+        smoke_commit = ABLATION_SMOKE if args.ablation else source_identity()["commit"]
         if (summary["status"] != "ok" or len(summary["faults"]) != 2
                 or read_json(proof / "shared_samples.json")["cache_sha256"] != sha(CACHE / "cache.json")
                 or read_json(proof / "provenance.json")["source"]["commit"] != smoke_commit):

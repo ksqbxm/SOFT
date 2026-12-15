@@ -1027,6 +1027,12 @@ def _install_reinitialize_mocks(monkeypatch, *, active, logical_rank):
     )
 
     class _FakePrefixStore:
+        def set(self, key, value):
+            assert key == f"retired/{logical_rank}" and value == "1"
+
+        def wait(self, keys):
+            assert keys == [f"retired/{rank}" for rank in active]
+
         def __init__(self, prefix, store):
             prefix_stores.append((prefix, store))
             self.prefix = prefix
@@ -1041,8 +1047,6 @@ def _install_reinitialize_mocks(monkeypatch, *, active, logical_rank):
 
     monkeypatch.setattr(nonuniform_parallel.dist, "init_process_group", fake_init_process_group)
 
-    # E3 contract: cached groups are DETACHED (registered for background
-    # abort), never destroyed inline.
     detached = []
 
     def fake_detach():
@@ -1055,12 +1059,8 @@ def _install_reinitialize_mocks(monkeypatch, *, active, logical_rank):
     )
     abort_calls = []
 
-    def fake_abort_async():
-        abort_calls.append(tuple(detached))
-
-    monkeypatch.setattr(
-        nonuniform_parallel, "_abort_retired_process_groups_async", fake_abort_async
-    )
+    monkeypatch.setattr(nonuniform_parallel, "_retire_process_groups", lambda groups: abort_calls.append(tuple(groups)))
+    monkeypatch.setattr(nonuniform_parallel.dist, "ProcessGroupNCCL", SimpleNamespace(Options=SimpleNamespace), raising=False)
     return destroyed_groups, destroyed_default, inits, prefix_stores, cache, detached, abort_calls
 
 
@@ -1082,9 +1082,6 @@ def test_reinitialize_excluded_rank_is_teardown_only(monkeypatch):
     )
 
     assert mapping.logical_ranks == (0, 1, 2, 3)
-    # E3: cached groups are detached (never destroyed inline); a leaving rank
-    # schedules their background abort, destroys the default group, and never
-    # joins a replacement world.
     assert not destroyed_groups
     assert len(detached) == 2
     assert len(abort_calls) == 1
@@ -1110,12 +1107,9 @@ def test_reinitialize_survivor_rebuilds_on_prefix_store_of_captured_store(monkey
         (0, 1, 2, 3), rendezvous_id="epoch-1", logical_rank=2, local_rank=5
     )
 
-    # E3: old cached groups are detached (aborted later, after the new world's
-    # subgroups exist) — reinitialize itself only destroys the default group
-    # and never fires the abort pass.
     assert not destroyed_groups
     assert len(detached) == 2
-    assert abort_calls == []
+    assert abort_calls == [tuple(detached)]
     assert destroyed_default == [None]
     assert not cache
     # The rebuild rendezvous is a PrefixStore over the previously captured
@@ -1173,52 +1167,26 @@ def test_reinitialize_unchanged_world_still_rebuilds(monkeypatch):
     assert len(inits) == 1
 
 
-def test_reinitialize_detaches_cached_groups_and_destroys_only_default(monkeypatch):
-    order = []
-    cached_group = object()
-    cache = {("nonuniform-parallel-runtime", (0, 1)): cached_group}
-    monkeypatch.setattr(nonuniform_parallel, "_NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE", cache)
-    monkeypatch.setattr(nonuniform_parallel, "_NONUNIFORM_PARALLEL_RENDEZVOUS_STORE", _FakeStore())
-    monkeypatch.setattr(nonuniform_parallel.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(nonuniform_parallel, "get_nonuniform_parallel_logical_rank", lambda: 0)
-    monkeypatch.setattr(
-        nonuniform_parallel,
-        "_detach_all_process_groups_from_registry",
-        lambda: [cached_group],
-    )
-    abort_calls = []
-    monkeypatch.setattr(
-        nonuniform_parallel,
-        "_abort_retired_process_groups_async",
-        lambda: abort_calls.append(1),
-    )
-
-    def fake_destroy(group=None):
-        order.append("default" if group is None else "cached")
-
-    monkeypatch.setattr(nonuniform_parallel.dist, "destroy_process_group", fake_destroy)
+def test_retirement_fences_replacement_world(monkeypatch):
+    calls = []
+    group = SimpleNamespace(abort=lambda: calls.append("abort"), shutdown=lambda: calls.append("shutdown"))
+    monkeypatch.setattr(nonuniform_parallel, "_NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE", {})
+    monkeypatch.setattr(nonuniform_parallel, "_detach_all_process_groups_from_registry", lambda: [group])
+    store = SimpleNamespace(set=lambda *args: calls.append("ack"), wait=lambda keys: calls.append(keys))
+    dist = nonuniform_parallel.dist
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "destroy_process_group", lambda: calls.append("destroy"))
+    monkeypatch.setattr(dist, "PrefixStore", lambda prefix, parent: store)
+    monkeypatch.setattr(dist, "ProcessGroupNCCL", SimpleNamespace(Options=SimpleNamespace), raising=False)
+    monkeypatch.setattr(dist, "init_process_group", lambda **kwargs: calls.append("new"))
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
-    monkeypatch.setattr(nonuniform_parallel.dist, "PrefixStore", lambda prefix, store: None)
-    monkeypatch.setattr(nonuniform_parallel.dist, "init_process_group", lambda **kwargs: None)
-    # isolate the module-level retirement list from other tests in this file
-    monkeypatch.setattr(
-        nonuniform_parallel, "_NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS", []
-    )
-
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    t = {}
     reinitialize_nonuniform_distributed_world(
-        (0,), rendezvous_id="epoch-3", logical_rank=0, local_rank=0
+        (0, 2), rendezvous_id="epoch-3", logical_rank=0, local_rank=0, store=store, timings_ns=t
     )
-
-    # E3 ordering: old-generation subgroups are detached WITHOUT abort, the
-    # default world is destroyed synchronously, and the retired abort pass is
-    # NOT fired here (the post-rebuild reconfigure fires it once every new
-    # subgroup exists).
-    assert order == ["default"]
-    assert nonuniform_parallel._NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS == [
-        cached_group
-    ]
-    assert abort_calls == []
-    assert not cache
+    assert calls == ["abort", "shutdown", "destroy", "ack", ["retired/0", "retired/2"], "new"]
+    assert t["abort_end_ns"] >= t["abort_start_ns"]
 
 
 def test_recovery_dataset_materialization_sees_source_dataloader():

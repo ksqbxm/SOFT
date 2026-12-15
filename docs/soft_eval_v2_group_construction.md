@@ -29,7 +29,7 @@
 - C2 将去重的有向迁移边确定性地贪心着色。一个颜色内每张卡最多参加一条边，各端按颜色顺序完成一字节预连接。同色无相交端点且无需全局 barrier。实际传输仍在本卡预连接完成后开始。
 - C1 无本地 P2P 或 SELF 拷贝的卡跳过该阶段的设备围栏。涉及本地复制、发送或接收的卡仍在下一次使用设备或通信器前等待后端真正完成，包括后端提交后返回空 Work 列表的情况。只将正常步 microbatch 计划的 CPU 计算移入 donor 传输窗口。
 - 报告构建按 semantic ID 索引远端段，覆盖检查按本卡的 semantic ID 索引目标段。C5 的对应耗时须与逐卡迁移、预连接和计时残差分别核对。
-- C3 的 `NU_RECOVERY_REUSE_GROUPS=1` 对前后两代 namespace 和逻辑成员相同的缓存组保留句柄、更新后端 rank 映射并重新登记。其余组照常新建。`NU_RECOVERY_DEFER_ABORT=1` 将淘汰子组的 abort 延后至恢复步的提交记录之后；下一次 world 重建会等待其完成。两个开关默认关闭。复用和延后 abort 的四模式独立故障探针见 [C5 与通信器探针](soft_eval_v2_recovery_probes.md)。
+- C3 的 `NU_RECOVERY_REUSE_GROUPS=1` 对前后两代 namespace 和逻辑成员相同的缓存组保留句柄、更新后端 rank 映射并重新登记。其余组照常新建。当前生产恢复禁止 `NU_RECOVERY_DEFER_ABORT=1`，默认关闭复用。退役组允许并发 abort，全部 join 成功后主线程逐组 shutdown。幸存者通过独立代次的 Store 确认旧 WORLD 销毁，随后串行重建和预热，单卡组不预热。详见[四仓交接](handoff_gbs1024.md)。复用和延后 abort 的四模式独立故障探针见 [C5 与通信器探针](soft_eval_v2_recovery_probes.md)。
 
 诊断运行在 `recovery_group_identity` 记录同一代 WORLD 和每个本地子组的 namespace、逻辑/后端成员、组内 rank、c10d 组名、创建/复用来源及 host/PID 时钟。用组名匹配 ProcessGroupNCCL 的 PG GUID，再结合相同进程上的原生初始化区间及成员核对 RCCL commId。Python 没有直接暴露的 commId 不填；同一进程并发初始化而原生记录无法区分时，直接归因待测。
 

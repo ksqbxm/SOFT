@@ -6,7 +6,6 @@ import json
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
@@ -209,20 +208,14 @@ def _destroy_cached_process_groups(
         _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE.pop(key, None)
 
 
-# Keep detached handles until the recovery thread can abort them. The subgroup
-# rebuild joins the workers before it allocates replacement communicators.
-_NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS: list = []
-_NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS: set = set()
-_NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK = threading.Lock()
 _REUSABLE_GROUPS: dict = {}
-_RETIRED_ABORT_JOIN_TIMEOUT_SECONDS = 30.0
 
 
 def _detach_all_process_groups_from_registry() -> list:
     """Pop every registered PG except WORLD from torch's registry, no shutdown.
 
     Mirrors ``destroy_process_group``'s registry cleanup minus the backend
-    shutdown: the comms stay alive (leaked) until the retired-abort pass runs.
+    shutdown. The caller must retain or explicitly retire every detached PG.
     """
 
     from torch.distributed import distributed_c10d as c10d
@@ -240,101 +233,46 @@ def _detach_all_process_groups_from_registry() -> list:
         world.pg_backend_config.pop(pg, None)
         world.pg_to_tag.pop(pg, None)
         world.pg_coalesce_state.pop(pg, None)
-    for tag in [tag for tag, pg in world.tags_to_pg.items() if pg in detached]:
-        world.tags_to_pg.pop(tag, None)
+    for tag, groups in list(world.tags_to_pg.items()):
+        groups[:] = [pg for pg in groups if pg in world.pg_names]
+        if not groups:
+            del world.tags_to_pg[tag]
     return detached
 
 
-def _abort_retired_process_groups_async() -> None:
-    """Start aborting detached old-generation communicators."""
-
-    with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
-        if not _NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS:
-            return
-        retired = tuple(_NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS)
-        _NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS.clear()
-
+def _retire_process_groups(retired: list, *, timeout_seconds: float = 25.0) -> None:
+    """Join every abort, then synchronously shut down the old backends on the caller."""
+    if not retired:
+        return
     device = torch.cuda.current_device() if torch.cuda.is_available() else None
-    parallel = not _env_flag("NU_RECOVERY_SERIAL_ABORT")
+    errors = []
 
-    def _abort_one(group: Any) -> None:
+    def abort(groups):
         try:
             if device is not None:
                 torch.cuda.set_device(device)
-            group.abort()
-        except Exception as exc:
-            # A dead peer can make the abort itself report an error.
-            print(f"nonuniform parallel retired group abort failed: {exc}", flush=True)
+            for group in groups:
+                group.abort()
+        except BaseException as exc:
+            errors.append(exc)
 
-    def _abort_groups() -> None:
-        abort_started = time.perf_counter()
-        try:
-            # Daemon children preserve the bounded join even if a dead peer
-            # hangs in abort. A ThreadPoolExecutor would block interpreter exit.
-            if parallel and len(retired) > 1:
-                workers = [threading.Thread(target=_abort_one, args=(group,), daemon=True) for group in retired]
-                for worker in workers:
-                    worker.start()
-                for worker in workers:
-                    worker.join()
-            else:
-                for group in retired:
-                    _abort_one(group)
-        finally:
-            print(
-                "nonuniform parallel retired process-group aborts finished in "
-                f"{(time.perf_counter() - abort_started) * 1e3:.1f} ms "
-                f"({len(retired)} group(s), parallel={parallel})",
-                flush=True,
-            )
-            with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
-                _NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS.discard(threading.current_thread())
-
-    thread = threading.Thread(
-        target=_abort_groups, name="nonuniform-parallel-retired-pg-abort", daemon=True
-    )
-    with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
-        _NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS.add(thread)
-    thread.start()
-
-
-def wait_for_retired_process_group_aborts(
-    *, timeout_seconds: float = _RETIRED_ABORT_JOIN_TIMEOUT_SECONDS
-) -> None:
-    """Bounded wait for a previous recovery generation's in-flight aborts.
-
-    ``group.abort()`` can block indefinitely on a dead NCCL communicator, so
-    on expiry this logs and returns instead of hanging teardown; the abort
-    thread keeps running in the background.
-    """
-
+    # Keep strong references on the main thread throughout. A worker never
+    # unregisters itself, even when abort fails or finishes before the join.
+    batches = [retired] if _env_flag("NU_RECOVERY_SERIAL_ABORT") else [(pg,) for pg in retired]
+    workers = [threading.Thread(target=abort, args=(batch,), daemon=True) for batch in batches]
     deadline = time.monotonic() + timeout_seconds
-    while True:
-        with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
-            alive = tuple(
-                thread for thread in _NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS if thread.is_alive()
-            )
-        if not alive:
-            return
-        if time.monotonic() >= deadline:
-            print(
-                "nonuniform parallel retired process-group abort join timed out after "
-                f"{timeout_seconds:.1f}s ({len(alive)} abort thread(s) still running); "
-                "leaking them in the background",
-                flush=True,
-            )
-            return
-        time.sleep(0.05)
-
-
-def finish_deferred_recovery_aborts(epoch: "MembershipEpoch") -> None:
-    """All new-world members must have committed before the first old-group abort."""
-    if _env_flag("NU_RECOVERY_DEFER_ABORT"):
-        store = dist.distributed_c10d._get_default_store()
-        prefix = f"nu-recovery-committed/{epoch.epoch_id}/{epoch.step}"
-        store.set(f"{prefix}/{get_nonuniform_parallel_logical_rank()}", "1")
-        store.wait([f"{prefix}/{r}" for r in epoch.active_ranks])
-        _abort_retired_process_groups_async()
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        if worker.is_alive():
+            raise RuntimeError(f"retired process group abort exceeded {timeout_seconds:g}s before rebuild")
+    if errors:
+        raise RuntimeError("retired process group abort failed before rebuild") from errors[0]
+    # abort() waits for the communicator abort but does not join the watchdog.
+    # The old model may still own Python wrappers, so never rely on their GC.
+    for group in reversed(retired):
+        group.shutdown()
 
 
 def register_retained_recovery_group(group, snapshot, mapped):
@@ -362,24 +300,16 @@ def register_retained_recovery_group(group, snapshot, mapped):
 
 
 def _warm_recovery_groups(groups: list[tuple[tuple[int, ...], Any]]) -> None:
-    """Initialize local communicators concurrently after globally ordered registration."""
-    device = torch.cuda.current_device()
+    """Run blocking reductions in the local projection of the global creation order."""
     rank = get_nonuniform_parallel_logical_rank()
-
-    def warm(item: tuple[tuple[int, ...], Any]) -> None:
-        ranks, group = item
-        torch.cuda.set_device(device)
-        stream = torch.cuda.Stream()
-        with torch.cuda.stream(stream):
-            payload = torch.tensor([rank + 1], device="cuda", dtype=torch.int64)
-            dist.all_reduce(payload, group=group)
-            stream.synchronize()
-            if payload.item() != sum(r + 1 for r in ranks):
-                raise RuntimeError(f"incorrect recovery group warmup for {ranks}")
-
-    if groups:
-        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
-            list(pool.map(warm, groups))
+    for ranks, group in groups:
+        if len(ranks) == 1:
+            continue
+        payload = torch.tensor([rank + 1], device="cuda", dtype=torch.int64)
+        dist.all_reduce(payload, group=group)
+        # Reading the device result also fences this group before the next lazy init.
+        if payload.item() != sum(r + 1 for r in ranks):
+            raise RuntimeError(f"incorrect recovery group warmup for {ranks}")
 
 
 def reconfigure_nonuniform_parallel_process_groups(
@@ -388,7 +318,6 @@ def reconfigure_nonuniform_parallel_process_groups(
     *,
     force_recreate: bool = False,
     sequence_parallel: bool | None = None,
-    timings_ns: dict[str, int] | None = None,
 ) -> None:
     """Replace cached process groups whose topology membership changed.
 
@@ -397,6 +326,8 @@ def reconfigure_nonuniform_parallel_process_groups(
     survivor participating in the same global creation rounds.
     """
 
+    if force_recreate and threading.current_thread() is not threading.main_thread():
+        raise RuntimeError("recovery group creation requires the main thread")
     old_specs = NonuniformParallelRuntime._process_group_specs_by_namespace(old_topology, sequence_parallel)
     new_specs = NonuniformParallelRuntime._process_group_specs_by_namespace(new_topology, sequence_parallel)
     obsolete = tuple(
@@ -422,36 +353,10 @@ def reconfigure_nonuniform_parallel_process_groups(
                 handle, snapshot = _REUSABLE_GROUPS[key]
                 register_retained_recovery_group(handle, snapshot, nonuniform_parallel_distributed_ranks(ranks))
                 _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE[key] = handle
-                if snapshot is not None:
-                    with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
-                        _NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS.remove(handle)
         _REUSABLE_GROUPS.clear()
-    if force_recreate and not _env_flag("NU_RECOVERY_DEFER_ABORT"):
-        abort_start = time.perf_counter_ns()
-        _abort_retired_process_groups_async()
-        with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
-            threads = tuple(_NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS)
-        deadline = time.monotonic() + 25.0
-        for thread in threads:
-            thread.join(timeout=max(0.0, deadline - time.monotonic()))
-            if thread.is_alive():
-                raise RuntimeError("retired process group abort exceeded 25s before rebuild")
-        abort_end = time.perf_counter_ns()
-        if timings_ns is not None:
-            timings_ns.update(abort_start_ns=abort_start, abort_end_ns=abort_end)
-        print(json.dumps(dict(event="recovery_abort_join", start_ns=abort_start,
-                              end_ns=abort_end)), flush=True)
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    # Match the parallel-used probe on an unbound RCCL WORLD. A bound
-    # parent may split eagerly and must keep the original collective order.
-    if (
-        force_recreate
-        and sequence_parallel is False
-        and nonuniform_split_disabled()
-        and dist.get_backend() == "nccl"
-        and not _env_flag("NU_RECOVERY_SERIAL_WARMUP")
-    ):
+    # On an unbound RCCL WORLD register every handle in global order, but
+    # initialize only non-singleton communicators, serially on the main thread.
+    if force_recreate and nonuniform_split_disabled() and dist.get_backend() == "nccl":
         rank = get_nonuniform_parallel_logical_rank()
         pending = []
         for namespace, specs in new_specs.items():
@@ -1014,6 +919,9 @@ def reinitialize_nonuniform_distributed_world(
     logical_rank: int | None = None,
     local_rank: int | None = None,
     store: Any | None = None,
+    target_topology: "NonuniformParallelTopology | None" = None,
+    sequence_parallel: bool | None = None,
+    timings_ns: dict[str, int] | None = None,
 ) -> NonuniformParallelRankMapping:
     """Replace a failed default world with a contiguous survivor-only world.
 
@@ -1051,45 +959,48 @@ def reinitialize_nonuniform_distributed_world(
         )
     _NONUNIFORM_PARALLEL_RENDEZVOUS_STORE = rendezvous_store
 
-    # E3: a previous recovery generation's aborts may still be in flight; they
-    # must not overlap this generation's world replacement (SIGSEGV class).
-    wait_for_retired_process_group_aborts()
-    with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
-        if any(t.is_alive() for t in _NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS):
-            raise RuntimeError("previous recovery abort still running at world replacement")
+    if threading.current_thread() is not threading.main_thread():
+        raise RuntimeError("recovery WORLD creation requires the main thread")
+    if _env_flag("NU_RECOVERY_DEFER_ABORT"):
+        raise RuntimeError("deferred abort is unsafe during recovery; use the isolated probe")
 
-    # Detach failed-generation subgroups while replacing WORLD. The subgroup
-    # rebuild drains the retired list before allocating any replacement group.
+    abort_start = time.perf_counter_ns()
     _REUSABLE_GROUPS.clear()
     if _env_flag("NU_RECOVERY_REUSE_GROUPS") and logical_rank in mapping.logical_ranks:
+        if target_topology is None:
+            raise ValueError("group reuse requires the target topology before retirement")
         world = dist.distributed_c10d._world
+        specs = NonuniformParallelRuntime._process_group_specs_by_namespace(target_topology, sequence_parallel)
         for key, handle in _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE.items():
-            if set(key[1]).issubset(mapping.logical_ranks):
+            if key[1] in specs.get(key[0], ()):
                 snapshot = (world.pg_map[handle], world.pg_backend_config[handle]) if logical_rank in key[1] else None
                 _REUSABLE_GROUPS[key] = handle, snapshot
-    retired = _detach_all_process_groups_from_registry()
-    with _NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
-        _NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS.extend(retired)
+    retained = tuple(pg for pg, snapshot in _REUSABLE_GROUPS.values() if snapshot is not None)
+    retired = [pg for pg in _detach_all_process_groups_from_registry() if pg not in retained]
     _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE.clear()
+    _retire_process_groups(retired)
+    retired.clear()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    abort_end = time.perf_counter_ns()
+    if timings_ns is not None:
+        timings_ns.update(abort_start_ns=abort_start, abort_end_ns=abort_end)
+    print(json.dumps(dict(event="recovery_abort_join", start_ns=abort_start, end_ns=abort_end)), flush=True)
 
     _NONUNIFORM_PARALLEL_RANK_MAPPING = mapping
-    if logical_rank not in mapping.logical_ranks:
-        # Teardown-only exit: nothing new is built on this rank, so abort the
-        # retired set right away (bounded, background) and destroy the default.
-        _abort_retired_process_groups_async()
-        if dist.is_initialized():
-            dist.destroy_process_group()
-        return mapping
-
     if dist.is_initialized():
-        # Aborts the default world's comm only; every other old comm is now
-        # unregistered and handled by the retired-abort pass.
         dist.destroy_process_group()
+    if logical_rank not in mapping.logical_ranks:
+        return mapping
 
     torch.cuda.set_device(local_rank)
     recovery_store = dist.PrefixStore(
         f"nonuniform-parallel-recovery/{rendezvous_id}", rendezvous_store
     )
+    # Use only the persistent store until every replacement member has
+    # finished old subgroup shutdown and WORLD teardown. Never wait on victims.
+    recovery_store.set(f"retired/{logical_rank}", "1")
+    recovery_store.wait([f"retired/{r}" for r in mapping.logical_ranks])
     options = dist.ProcessGroupNCCL.Options(is_high_priority_stream=False)
     dist.init_process_group(
         backend="nccl",

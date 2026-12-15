@@ -26,6 +26,7 @@ WORLD_PATHS = {64: ("A-11-w64", "B-11-w64"), 128: ("A-11-w128", "B-11-w128"), 25
 WORLD_MTTI = {64: 2400, 128: 1200, 256: 600}
 SCALE = {f"T4-{world}": world for world in (64, 128, 256)}
 ABLATION_BASE = "5358fc663b423f0dee5a85ab2128abdc1b8bc2c0"
+ABLATION_SMOKE = "670779a18d543e61bf4cbeeaf3a3bbd9d156f38c"
 ABLATION_PATH = "A-11-w64"
 
 

@@ -409,10 +409,8 @@ def _cold_start_stack(args, *, survivors: int) -> _ColdStartStack:
             defer_abort=_env_flag("NU_RECOVERY_DEFER_ABORT"),
             sequence_parallel=getattr(args, "sequence_parallel", None),
             parallel_abort=not _env_flag("NU_RECOVERY_SERIAL_ABORT"),
-            parallel_init=(
-                getattr(args, "sequence_parallel", None) is False
-                and _env_flag("NU_DISABLE_SPLIT_GROUP") and not _env_flag("NU_RECOVERY_SERIAL_WARMUP")
-            ),
+            warm_singletons=not _env_flag("NU_DISABLE_SPLIT_GROUP"),
+            parallel_init=False,  # Blocking warmup in global creation order.
         ),
         hazard=ExponentialHazard(rate=1.0 / mtti),
         bw_lb=BwTrack(

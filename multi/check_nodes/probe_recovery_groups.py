@@ -207,16 +207,14 @@ def run(output, mode):
     store.wait(["probe/victim-exited"])
     emit("replace_world")
     world_start = time.perf_counter()
+    # Only this isolated probe takes ownership of detached PGs to test
+    # non-production retirement schedules, including post-commit abort.
+    detached = nu._detach_all_process_groups_from_registry()
     mapping = nu.reinitialize_nonuniform_distributed_world(survivors, rendezvous_id="probe", logical_rank=me)
     report = dict(host=socket.gethostname(), pid=os.getpid(), clock="perf_counter_ns",
                   world_replacement_s=time.perf_counter() - world_start, eager_child_device_id=True, mode=mode, logical_rank=me, mapped_rank=mapping.distributed_rank(me), victim=victim,
                   survivor_count=len(survivors), torch=str(torch.__version__), hip=torch.version.hip,
                   retained_logical=retained, retained_mapped=mapping.distributed_ranks(retained))
-    # Inspect the real detached handles. Drive abort explicitly so that an
-    # exception or timeout cannot be swallowed by the production cleanup worker.
-    with nu._NONUNIFORM_PARALLEL_RETIRED_ABORT_LOCK:
-        detached = list(nu._NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS)
-        nu._NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS.clear()
     if set(detached) != set(metadata) or len(detached) != len(metadata):
         raise RuntimeError("detached handles differ from old communicator inventory")
     report["full_layout"] = full_layout

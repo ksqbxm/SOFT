@@ -175,9 +175,10 @@ def test_ablation_t3_and_64_card_preview(tmp_path, monkeypatch):
                             execution_contract_digest="c"*64)
     write_json(path, evidence)
     (tmp_path / "SHA256SUMS").write_text(f"{chain_run.sha(path)}  dp_sync.json\n")
-    assert chain_run.checked_dp(path, ablation=level) == evidence
     with pytest.raises(ValueError, match="commit"):
-        chain_run.checked_dp(path)
+        chain_run.checked_dp(path, ablation=level)
+    monkeypatch.setattr(chain_run, "W64_DP", (fast.ABLATION_BASE, chain_run.sha(path)))
+    assert chain_run.checked_dp(path, ablation=level) == evidence
 
     root = tmp_path / "report"
     summary = fast.run(root, library, None, False, dp_sync=path, world_size=64, ablation=level)
@@ -205,10 +206,10 @@ def test_ablation_t3_and_64_card_preview(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["chain_run", "main", "--paths", str(root), "--world-size", "64",
                                      "--smoke", str(tmp_path), "--ablation", level, "--output", "soft_chain_a",
                                      "--dry-run"])
-    write_json(proof / "provenance.json", dict(source=dict(commit="b"*40)))
+    write_json(proof / "provenance.json", dict(source=dict(commit=fast.ABLATION_BASE)))
     with pytest.raises(ValueError, match="two-node smoke"):
         chain_run.main()
-    write_json(proof / "provenance.json", dict(source=dict(commit=fast.ABLATION_BASE)))
+    write_json(proof / "provenance.json", dict(source=dict(commit=fast.ABLATION_SMOKE)))
     chain_run.main()
     output = tmp_path / "soft_chain_a" / name
     preview = read_json(output / "preview.json")

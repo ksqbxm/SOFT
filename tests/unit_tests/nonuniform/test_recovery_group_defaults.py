@@ -1,7 +1,6 @@
 """CPU checks for the production recovery group inventory and scheduling."""
 
 import threading
-from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -52,32 +51,33 @@ def test_abort_once_concurrent_by_default(monkeypatch, serial):
         called.append(i)
 
     retired = [SimpleNamespace(abort=lambda i=i: abort(i)) for i in range(3)]
-    monkeypatch.setattr(nu, "_NONUNIFORM_PARALLEL_RETIRED_PROCESS_GROUPS", retired)
-    monkeypatch.setattr(nu, "_NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS", set())
+    shutdown = []
+    def close(i):
+        assert sorted(called) == [0, 1, 2]
+        assert threading.current_thread() is threading.main_thread()
+        shutdown.append(i)
+
+    for i, group in enumerate(retired):
+        group.shutdown = lambda i=i: close(i)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    nu._abort_retired_process_groups_async()
-    nu.wait_for_retired_process_group_aborts(timeout_seconds=5)
-    assert not retired
-    assert sorted(called) == [0, 1, 2]
-    assert not nu._NONUNIFORM_PARALLEL_RETIRED_ABORT_THREADS
+    nu._retire_process_groups(retired, timeout_seconds=5)
+    assert shutdown == [2, 1, 0]
 
 
-def test_warmup_concurrent_validates_reduction(monkeypatch):
-    gate = threading.Barrier(2, timeout=3)
+def test_serial_warmup_skips_singletons_and_validates_reduction(monkeypatch):
+    calls = []
     monkeypatch.setattr(nu, "get_nonuniform_parallel_logical_rank", lambda: 3)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
-    monkeypatch.setattr(torch.cuda, "Stream", lambda: SimpleNamespace(synchronize=lambda: None))
-    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
     tensor = torch.tensor
     monkeypatch.setattr(torch, "tensor", lambda values, **kw: tensor(values))
 
     def reduce(payload, group):
-        gate.wait()
+        assert threading.current_thread() is threading.main_thread()
+        calls.append(group)
         payload.add_(group)
 
     monkeypatch.setattr(nu.dist, "all_reduce", reduce)
-    nu._warm_recovery_groups([((0, 3), 1), ((3, 4), 5)])
+    nu._warm_recovery_groups([((0, 3), 1), ((3,), 0), ((3, 4), 5)])
+    assert calls == [1, 5]
     with pytest.raises(RuntimeError, match="incorrect recovery group"):
         nu._warm_recovery_groups([((0, 3), 1), ((3, 4), 0)])
 
@@ -106,14 +106,10 @@ def test_ordered_registration_and_local_warmup_after_rank_loss(monkeypatch, seri
     else:
         monkeypatch.delenv("NU_RECOVERY_SERIAL_WARMUP", raising=False)
     nu.reconfigure_nonuniform_parallel_process_groups(topo, topo, force_recreate=True, sequence_parallel=sp)
-    serial = serial or sp is not False
     assert ("nonuniform-parallel-boundary", (0, 3)) in cache
     assert (("nonuniform-parallel-boundary", (0, 1, 3, 4)) in cache) == (sp is not False)
     assert all(call["use_local_synchronization"] is False for call in calls)
-    assert all(("device_id" in call) == serial for call in calls)
-    if serial:
-        assert not warmed and not ready
-    else:
-        assert ready == [f"nu-warm-ready/{r}" for r in mapping.logical_ranks]
-        assert warmed == [(ranks, handle) for (_, ranks), handle in cache.items() if 3 in ranks]
-        assert all(calls[handle - 1]["ranks"] == list(mapping.distributed_ranks(ranks)) for ranks, handle in warmed)
+    assert all("device_id" not in call for call in calls)
+    assert ready == [f"nu-warm-ready/{r}" for r in mapping.logical_ranks]
+    assert warmed == [(ranks, handle) for (_, ranks), handle in cache.items() if 3 in ranks]
+    assert all(calls[handle - 1]["ranks"] == list(mapping.distributed_ranks(ranks)) for ranks, handle in warmed)

@@ -172,6 +172,7 @@ class RModel:
     defer_abort: bool = False
     parallel_abort: bool = False
     parallel_init: bool = False
+    warm_singletons: bool = True
     sequence_parallel: bool | None = None
 
     def __post_init__(self):
@@ -231,7 +232,7 @@ class RModel:
         for namespace, rank_sets in after.items():
             ready = {}
             for ranks in rank_sets:
-                if (namespace, ranks) in retained:
+                if (namespace, ranks) in retained or (len(ranks) == 1 and not self.warm_singletons):
                     continue
                 delay = delay_for(len(ranks))
                 parallel_s = max(parallel_s, delay)

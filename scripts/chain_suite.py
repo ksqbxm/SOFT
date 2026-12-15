@@ -4,16 +4,21 @@ import argparse
 import os
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from experiments.e2e_eval.chain_ablation import ABLATIONS
-from scripts.t3_fast import ABLATION_BASE, ABLATION_PATH
+from scripts.t3_fast import ABLATION_BASE, ABLATION_PATH, ABLATION_SMOKE
 
 RUNS = Path("/public/home/qianyj1/harry/lxh/e2e_runs")
 LIBRARY = RUNS / "soft_chain_sync14_8cbd981/sync14/library"
+W64_PACKAGES = (
+    ("t0", "t0-14b", "3e2e3535d643a52a2d7d3f5adf1f51417f8d0c25b2fe0f2b377a252c14c8fca2"),
+    ("ref", "reference-14b", "67e24518912ceb488aaf78287f7c71c245878c67b8c19cbd8f422681327e0391"),
+)
 
 
 def main() -> None:
@@ -22,10 +27,12 @@ def main() -> None:
     parser.add_argument("stage", type=int, choices=range(1, 9))
     parser.add_argument("--commit", required=True, help="expected full Git HEAD")
     parser.add_argument("--jobid", default=os.getenv("SLURM_JOB_ID"))
-    parser.add_argument("--ablation", choices=ABLATIONS, help="stage 2 only, reuse 5358fc6 t0 and smoke")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--ablation", choices=ABLATIONS, help="stage 2 only, verified DP2 and repaired smoke")
+    mode.add_argument("--reuse-w64", action="store_true", help="verify and reuse 5358fc6 t0 and reference")
     args = parser.parse_args()
-    if args.ablation and args.stage != 2:
-        parser.error("--ablation only supports stage 2 (64 cards)")
+    if (args.reuse_w64 or args.ablation) and args.stage != 2:
+        parser.error("--ablation or --reuse-w64 only supports stage 2 (64 cards)")
     subprocess.run(["df", "-h", "/public/home/qianyj1"], check=True)
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     if head != args.commit or subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
@@ -37,7 +44,8 @@ def main() -> None:
     world = {2: 64, 3: 128}.get(stage, 256)
     prefix = f"soft_chain_w{world}_{head[:7]}"
     baseline = ABLATION_BASE if args.ablation else head
-    smoke = RUNS / f"soft_chain_smoke_{baseline[:7]}"
+    smoke_commit = ABLATION_SMOKE if args.ablation else head
+    smoke = RUNS / f"soft_chain_smoke_{smoke_commit[:7]}"
     dp_sync = RUNS / f"soft_chain_w{world}_{baseline[:7]}_t0/t0-14b/dp_sync.json"
     if args.ablation:
         prefix += "_" + args.ablation
@@ -63,9 +71,21 @@ def main() -> None:
         call("chain_run.py", "smoke", "--output", smoke.name)
         verify(smoke, "smoke.tar.gz.sha256")
         print("SMOKE OK", smoke, flush=True)
-    if stage in (2, 3, 4) and not args.ablation:
+    if args.reuse_w64:
+        for suffix, part, checksum in W64_PACKAGES:
+            root = RUNS / f"soft_chain_w64_5358fc6_{suffix}"
+            archive = part + ".tar.gz"
+            if (root / (archive + ".sha256")).read_text().split() != [checksum, archive]:
+                raise ValueError(f"wrong 5358fc6 archive checksum for {part}")
+            verify(root, archive + ".sha256")
+            with tarfile.open(root / archive) as bundle:
+                if bundle.extractfile(part + "/SHA256SUMS").read() != (root / part / "SHA256SUMS").read_bytes():
+                    raise ValueError(f"{part} manifest differs from the verified archive")
+            verify(root / part, "SHA256SUMS")
+        dp_sync = RUNS / "soft_chain_w64_5358fc6_t0/t0-14b/dp_sync.json"
+    elif stage in (2, 3, 4) and not args.ablation:
         no_fault("t0-14b", "_t0")
-    if stage in (2, 3) and not args.ablation:
+    if stage in (2, 3) and not args.reuse_w64 and not args.ablation:
         no_fault("reference-14b", "_ref")
     if stage in (2, 3, 5):
         call("chain_run.py", "t3", "--output", paths.parent.name, *size,
