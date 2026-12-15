@@ -214,30 +214,30 @@ class Collection:
         variables.update(env or {})
         docker = launcher.docker_command(dict(image=IMAGE, env=variables),
                                          dict(container_name=name), None, None, 0)
-        argv = ["srun", "--overlap", f"--jobid={self.job}", "-w", hosts, "-N", str(count),
-                "--ntasks-per-node=1", "--kill-on-bad-exit=1", f"--time={timeout // 60}",
-                "python3", str(Path(__file__).resolve()), "node", str(log),
-                self.nodes[0] if endpoint else "-", *docker[:docker.index(IMAGE)], "-e", "SLURMD_NODENAME", IMAGE, "python3",
-                "scripts/batch4_cluster.py", "worker", *map(str, command)]
+        payload = [f"--time={timeout // 60}", "python3", str(Path(__file__).resolve()), "node", str(log),
+                   self.nodes[0] if endpoint else "-", *docker[:docker.index(IMAGE)], "-e", "SLURMD_NODENAME",
+                   IMAGE, "python3", "scripts/batch4_cluster.py", "worker", *map(str, command)]
         if variables.get("ROCR_VISIBLE_DEVICES") == "":
-            argv.insert(1, "--gres=none")
+            payload.insert(0, "--gres=none")
         if cpus:
-            argv.insert(1, f"--cpus-per-task={cpus}")
+            payload.insert(0, f"--cpus-per-task={cpus}")
         if self.pool:
-            # Only one-node imports, T3 and helper builds use this path.
-            if count != 1:
-                raise ValueError("use run_spec for a distributed chain")
-            start = argv.index("-w")
-            argv[start:start+2] = ["--nodelist=" + hosts, "-n", "1"]
-            argv.insert(1, "--export=ALL")
-        self.plan.append(dict(log=str(log), argv=argv))
+            commands = launcher.slurm_steps.commands(self.pool, self.nodes[:count], payload)
+            argv = next(iter(commands.values()))
+        else:
+            argv = ["srun", "--overlap", f"--jobid={self.job}", "-w", hosts, "-N", str(count),
+                    "--ntasks-per-node=1", "--kill-on-bad-exit=1", *payload]
+        if self.pool and len(commands) > 1:
+            self.plan.append(dict(log=str(log), sruns=commands))
+        else:
+            self.plan.append(dict(log=str(log), argv=argv))
         if not self.dry:
             log.parent.mkdir(exist_ok=True, parents=True)
             with log.open("xb") as stream:
                 if self.pool:
-                    cids = {hosts: Path(f"{log}.{hosts}.cid")}
+                    cids = {host: Path(f"{log}.{host}.cid") for host in self.nodes[:count]}
                     record = Path(str(log) + ".provenance.json")
-                    code = launcher.launch_steps(self.pool, {self.job: argv}, cids, stream, timeout+60, record, endpoint)
+                    code = launcher.launch_steps(self.pool, commands, cids, stream, timeout+60, record, endpoint)
                     self.plan[-1].update(read_json(record))
                     if code:
                         raise subprocess.CalledProcessError(code, argv)

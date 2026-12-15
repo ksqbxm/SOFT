@@ -18,11 +18,13 @@ export LAUNCH_BACKEND=torchrun
 python3 -B scripts/chain_suite.py 1 --commit HEAD_FULL --jobids J1,J2 --split-smoke
 ```
 
-① 选择跨作业冒烟或普通冒烟之一。两者共用本提交的冒烟输出名。跨作业冒烟要求两个不同作业各提供一个空闲节点，即使一个作业可以取满也强制拆分。核对 `SMOKE OK`、两次恢复、10 秒内两台主机确认同一 TCP 端点，以及 `smoke/run/provenance.json` 的两条 allocation 分属两份作业。若跨作业节点间网络不通，停止并保留失败包。
+① 选择跨作业冒烟或普通冒烟之一。两者共用本提交的冒烟输出名。跨作业冒烟要求两个不同作业各提供一个空闲节点，即使一个作业可以取满也强制拆分。选定节点后，先在正式镜像和相同的 NU 环境中启动两个作业各 1 个 step，每节点 8 卡。16 个 rank 分别以 `rank + 1` 填满 1 MiB FP32 张量，用 NCCL 做一次 WORLD 求和，再由两台机器各自的本地 0 号卡（全局 rank 0 和 8）做一次子组求和。每个参与者逐元素校验，预期值分别为 136 和 10。终端的 `max_ms` 为参与卡中最慢的耗时，计时前后同步设备，包含首次集合通信可能触发的懒初始化，不含验值。逐卡结果和耗时见包内 `smoke/gpu/summary.json`。
+
+确认 GPU 探针、容器清理和端口释放成功后，才在同一对节点上运行原有的训练及两次恢复。两次启动各自要求 10 秒内两台主机确认同一 TCP 端点。核对 `ENDPOINT OK`、`Verified cross-job smoke` 和归档校验后的 `SMOKE OK`，以及 `smoke/gpu/nccl.log.provenance.json` 与 `smoke/run/provenance.json` 中相同的节点和对应作业。若失败，保留失败包及现场的 `smoke/gpu/nccl.log`。普通单作业冒烟不增加这项探针。
 
 ② 至 ⑧ 仍用下表的 N。按优先级填写任意个普通数字作业号，如 `--jobids J1,J2,J3`。单作业沿用 `--jobid J1`，两项互斥。控制器只查询这些作业，在每个合格作业内运行 check_idle.py，先选首个单独够用的作业，否则按优先级拼够不同的 TRUE_IDLE 节点。全局按主机名升序编号，物理 rank 等于节点序号乘 8 加本机卡号。每个作业内各起一个训练 step，传入同一个完整的节点表、attempt 和 TCP 会合端点。预检和 CPU 辅助命令各有独立 step，T3 只用一个节点。
 
-时间门槛逐次检查。单次预估分钟数为冒烟 15、t0 12、64/128 卡参考链 30/45、T3 15、64/128/256 卡每条链 30/45/75、T5 55。各参与作业必须 RUNNING 且剩余时间至少为本次预估加 30 分钟。可用 `--estimate-minutes 80 --margin-minutes 40` 覆盖，按单条运行生效。组合阶段请另外预留连续运行总时长。主链第二条启动前重新选节点和核验时间，不锁定作业。初选节点不足时不占用新的阶段目录。训练前分作业再查 hy-smi、RUNNING、剩余时间和节点归属。
+时间门槛逐次检查。单次预估分钟数为单作业冒烟 15、跨作业冒烟 17、t0 12、64/128 卡参考链 30/45、T3 15、64/128/256 卡每条链 30/45/75、T5 55。各参与作业必须 RUNNING 且剩余时间至少为本次预估加 30 分钟。可用 `--estimate-minutes 80 --margin-minutes 40` 覆盖，按单条运行生效。组合阶段请另外预留连续运行总时长。主链第二条启动前重新选节点和核验时间，不锁定作业。初选节点不足时不占用新的阶段目录。训练前分作业再查 hy-smi、RUNNING、剩余时间和节点归属。
 
 - 节点可用时优先沿用同规模 t0 和同批上一条链的主机。比较物理主机集合，不把单纯的作业号变化计为换机。报告的 `placement` 记录节点列表、`changed_from_t0` 与 `changed_from_previous`。缺少比较对象时为 null。每次的 `provenance.json` 包含每个节点的 jobid、step_id、node_rank、remaining_s 和退出码。Slurm 无时间上限时 remaining_s 为 null。T3 的辅助 step 明细保存在 `steps.json`。
 - 查看本次运行的 `preflight/pool.json` 获取作业筛选证据。第二条链的探测记录放在相应序列子目录。主机回执仅用于归属和退出校验，TCP 端点交换不依赖共享文件的可见性。
@@ -34,7 +36,7 @@ python3 -B scripts/chain_suite.py 1 --commit HEAD_FULL --jobids J1,J2 --split-sm
 
 | N | 分配 | 顺序 | 输出 | 预估 |
 |---|---|---|---|---|
-| 1 | 2 节点 | 8 层、GBS256 冒烟，两次恢复后确认控制面应答及汇总 | soft_chain_smoke_H | 10 分钟 |
+| 1 | 2 节点 | 8 层、GBS256 冒烟，两次恢复后确认控制面应答及汇总 | soft_chain_smoke_H | 跨作业 11–17 分钟，含新增的 1–2 分钟 |
 | 2 | 8 节点 | 64 卡 t0 → 92 步参考链 → CPU T3 → A-11-w64 → B-11-w64 | P_t0、P_ref、P_t3、P_main | 65–90 分钟 |
 | 3 | 16 节点 | 128 卡 t0 → 164 步参考链 → CPU T3 → A-11-w128 → B-11-w128 | P_t0、P_ref、P_t3、P_main | 100–145 分钟 |
 | 4 | 32 节点 | 256 卡 20 步 t0 | P_t0 | 7–12 分钟 |

@@ -16,6 +16,7 @@ from experiments.e2e_eval.faults.gen_sequences import V2, read_sequence
 from experiments.e2e_eval.shared_samples import CACHE, sha
 from experiments.e2e_eval.store_launch import check_exchange
 from scripts import batch4_cluster as batch
+from scripts import cross_job_gpu
 from scripts.chain_stages import CPU_ENV, failure_excerpt
 from scripts.t3_fast import SCALE, WORLD_MTTI, WORLD_PATHS, load_path
 
@@ -26,6 +27,7 @@ W64_DP = (
     "f0bc7faeb1dfc94ddfbd4367c99b8c1778cb66622e0a705aa8ea11225779325e",
 )
 PROBE = RUNS / "soft_chain_20261214_p1/node0-check/verified.json"
+GPU_EVIDENCE = ["gpu/summary.json", "gpu/nccl.log.provenance.json", "gpu/nccl.log.rdzv.json", "gpu/failure_excerpt.json"]
 EVIDENCE = ["run/" + name for name in (
     "table.json", "layout.json", "rank_mapping.json", "chain_summary.json", "measurements", "evidence.json", "spec.json", "provenance.json",
     "shared_samples.json", "execution.json", "failure_excerpt.json", "attempts/0/rendezvous.json")]
@@ -95,6 +97,14 @@ def measure(suite, label, table, library, *, defer_package=False):
     if suite.dry:
         print("PREVIEW", root / "preview.json")
         return
+    cross_job = label == "smoke" and pool and len(set(pool["by_node"].values())) == 2
+    if cross_job:
+        try:
+            cross_job_gpu.probe(suite, root / "gpu")
+        except Exception:
+            failure_excerpt(root / "gpu")
+            package(root, GPU_EVIDENCE)
+            raise
     error = None
     try:
         result = run_spec(path, suite.job, hosts, timeout=10800, pool=pool)
@@ -115,7 +125,9 @@ def measure(suite, label, table, library, *, defer_package=False):
         raise
     finally:
         if not defer_package:
-            package(root, EVIDENCE)
+            package(root, EVIDENCE + GPU_EVIDENCE if cross_job else EVIDENCE)
+    if cross_job:
+        print("Verified cross-job smoke", flush=True)
 
 
 def fast_paths(suite, library, smoke, *, scale=False, dp_sync=None, world_size=256):
@@ -280,7 +292,7 @@ def main():
         parser.error("--split-smoke requires smoke and exactly two job IDs")
     count = {"t3": 1, "smoke": 2}.get(args.phase, args.world_size // 8)
     batch.NODE_COUNTS["chain"] = batch.CHAIN_PARTS["chain"] = count
-    minutes = {"smoke": 15, "t3": 15, "t4": 45, "t5": 55, "main": {64: 30, 128: 45, 256: 75}[args.world_size]}
+    minutes = {"smoke": 17 if len(jobs) > 1 else 15, "t3": 15, "t4": 45, "t5": 55, "main": {64: 30, 128: 45, 256: 75}[args.world_size]}
     t0_source = args.dp_sync.parent.parent / "source.json" if args.phase in ("main", "t5") else None
     suite = batch.Collection(SimpleNamespace(
         output=RUNS / args.output, dry_run=args.dry_run, jobid=jobs[0], nodelist=None, only=("chain",),
