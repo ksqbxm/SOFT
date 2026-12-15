@@ -14,6 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from .chain_ablation import (ABLATIONS, DROP_GROUP, effective_victims,
+                             heuristic_spec)
 from .config import (CHAIN_SMOKE_MODEL, ENV, IMAGE, MODELS, RECOVERY_PROBE_ENV,
                      chain_hbm_profile, digest, layout, rank_mapping,
                      read_json, write_json)
@@ -27,7 +29,9 @@ from .planner_cpu.nonuniform_parallel_migration import (ParameterSpec,
                                                         param_schema_digest)
 from .planner_cpu.recovery_decision import stack as engine
 from .planner_cpu.recovery_decision.compiler import decide
-from .planner_cpu.recovery_decision.search import SearchConfig
+from .planner_cpu.recovery_decision.constraints import \
+    RecoveryConstraintChecker
+from .planner_cpu.recovery_decision.search import RecoverySearch, SearchConfig
 
 GIB = 2**30
 BUDGET = 30.6
@@ -37,6 +41,12 @@ P3_HARDWARE_BYTES = 64_000_000_000  # Keep the historical 32B prior-only report 
 MTTIS = (300, 600, 1200, 1800, 3600)
 SEQUENCES = ("A-11", "A-22", "A-33", "B-11")
 EXPECTED = {"14b": (40, 1140), "32b": (2, 64)}
+
+
+def chain_environment() -> dict:
+    """Match the formal T3 recovery cost model, including parallel group initialization."""
+    return dict({key: "0" for key in RECOVERY_PROBE_ENV}, LOCAL_WORLD_SIZE="8",
+                NU_DISABLE_SPLIT_GROUP=ENV["NU_DISABLE_SPLIT_GROUP"], TORCH_COMPILE_DISABLE="1")
 
 
 def model_args(model: str, mtti: int, *, smoke=False) -> SimpleNamespace:
@@ -140,6 +150,41 @@ def dp2_prior(library):
                 bandwidth_bytes_per_s=peak/exposed)
 
 
+def _heuristic(source, victims, schema, args, library, estimator, budget, recovery_limit_bytes):
+    """Price one fixed placement and batch split without generating or searching candidates."""
+    fixed = heuristic_spec(source, victims, library)
+    if fixed is None:
+        return None, dict(status="infeasible", stop_reason="insufficient_allocation")
+    spec, batches = fixed
+    count = len(source.active_ranks)
+    stack = engine._cold_start_stack(args, survivors=count - len(victims))
+    stack, _ = engine._apply_calibration_overrides(
+        stack, library, world_size=count, survivor_count=count - len(victims))
+    # Check the fixed layout's peaks below so a rejected event retains its actual peak and ranks.
+    checker = RecoveryConstraintChecker(
+        source=source, ranks_per_node=8, failed_ranks=victims, model_dims=stack.model_dims,
+        global_batch_size=args.global_batch_size, micro_batch_size=args.micro_batch_size,
+        stage_memory_bytes=estimator, hbm_bytes_per_gpu=None, allow_node0_idle=True)
+    scorer = RecoverySearch(source=source, failed_ranks=victims, param_schema=schema, checker=checker,
+                            qmodel=stack.qmodel, rmodel=stack.rmodel, hazard=stack.hazard,
+                            bw_lb=stack.bw_lb, mode="calibrated", legal_tps=stack.legal_tps)
+    candidate = scorer.evaluate(spec, microbatches=batches)
+    if candidate is None:
+        return None, dict(status="infeasible", stop_reason="layout_or_migration")
+    target = candidate.layout
+    peaks = _memory(target, estimator, budget)
+    old_state = {r: scorer._local_params(stage) * 18 for rep in source.replicas
+                 for stage in rep.stages for r in stage.tp_ranks}
+    recovery = scorer._streamed_peak(candidate, old_state, args.bounded_wave_bytes)
+    if peaks["headroom_gib"] < 0 or recovery["predicted_recovery_peak_bytes"] > recovery_limit_bytes:
+        reason = "steady_memory" if peaks["headroom_gib"] < 0 else "recovery_memory"
+        return None, dict(status="infeasible", stop_reason=reason, **peaks, **recovery)
+    return target, dict(status="selected", strategy="heuristic", evaluated=0, generated=0, truncated=False,
+                        proof_scope="no_search", Q=candidate.q, R=candidate.r, J=candidate.j,
+                        Q_components=candidate.q_components, R_components=candidate.r_components,
+                        predicted_step_s=args.global_batch_size / candidate.q, **recovery)
+
+
 def _select(source, victims, schema, args, library, memory, budget, recovery_limit_bytes):
     stack = engine._cold_start_stack(args, survivors=len(source.active_ranks) - len(victims))
     if library:
@@ -159,7 +204,8 @@ def _select(source, victims, schema, args, library, memory, budget, recovery_lim
         return decide(
             source=source, failed_ranks=victims, param_schema=schema, model_dims=stack.model_dims,
             gbs=args.global_batch_size, mbs=args.micro_batch_size, qmodel=stack.qmodel, rmodel=stack.rmodel,
-            hazard=stack.hazard, legal_tps=stack.legal_tps, bw_lb=stack.bw_lb, ranks_per_node=8,
+            hazard=stack.hazard, legal_tps=getattr(args, "legal_tps", stack.legal_tps),
+            bw_lb=stack.bw_lb, ranks_per_node=8,
             hbm_bytes_per_gpu=cap, stage_memory_bytes=memory, materialize_plan=False,
             config=SearchConfig(budget_ms=math.inf, max_evaluations=engine.DEFAULT_MAX_EVALUATIONS,
                                 global_uniform=getattr(args, "global_uniform", False),
@@ -231,15 +277,24 @@ def minimum_copies(source, victims) -> int:
 
 
 def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, library: dict, *,
-           smoke: bool = False, global_uniform: bool | None = None, dp_sync=None) -> dict:
+           smoke: bool = False, global_uniform: bool | None = None, dp_sync=None, ablation: str | None = None) -> dict:
     """Walk one sequence. A failure closes only this path. No later event is silently removed."""
     if smoke:
         if model != "14b" or pp != 2 or library:
             raise ValueError("expected scaled 14B smoke without library")
     elif (model == "14b") != bool(library):
         raise ValueError("14B requires a library, 32B uses only priors")
+    args = model_args(model, mtti, smoke=smoke)
+    select = _select
+    if ablation is not None:
+        if (ablation not in ABLATIONS or not global_uniform or smoke or sequence.get("schema_version") != 2
+                or sequence["sequence_id"] not in ("A-11-w64", "A-11-w128", "A-11")):
+            raise ValueError("expected a v2 A-11 chain ablation")
+        if ablation == "drop_group_planner":
+            args.legal_tps = (4,)
+        else:
+            select = _heuristic
     v2 = global_uniform is not None
-    args = model_args(model, mtti, smoke=smoke and v2)
     if v2:
         if model != "14b" or pp != (2 if smoke else 8):
             raise ValueError("TP4 chain topology mismatch")
@@ -249,7 +304,6 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
         args.dp_sync = None if smoke else (dp_sync or dp2_prior(library))
     gbs = args.global_batch_size
     if smoke:
-        args.num_layers = 8
         raw = layout(CHAIN_SMOKE_MODEL, 16, gbs=gbs)
         source = NonuniformParallelLayout.from_dict(raw)
     elif v2:
@@ -296,6 +350,8 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
     stream = sequence.get("schema_version") == 2
     if stream:
         path["fault_stream_version"] = 2
+    if ablation:
+        path["ablation"] = ablation
     for event in sequence["events"]:
         if stream:
             if source is None:
@@ -313,6 +369,9 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
             continue
         victims = frozenset(failed.intersection(source.active_ranks))
         row.update(active_victims=sorted(victims), idle_victims=sorted(failed - victims))
+        if ablation in DROP_GROUP:
+            victims = effective_victims(ablation, source, victims)
+            row["dropped_group_ranks"] = sorted(victims)
         if stream:
             copies = minimum_copies(source, victims)
             row.update(dp_before=len(source.replicas), min_copies=copies, zero_copies=copies == 0)
@@ -325,14 +384,14 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
         if v2 and smoke:
             args.force_uniform_pp = 1 if event["fault_index"] == 1 else None
             row["force_uniform_pp"] = args.force_uniform_pp
-        target, fields = _select(source, victims, schema, args, library, estimator, budget,
-                                 path.get("recovery_limit_bytes", math.inf))
+        target, fields = select(source, victims, schema, args, library, estimator, budget,
+                                path.get("recovery_limit_bytes", math.inf))
         row.update(fields, feasible=target is not None)
         if target is None:
-            row.update(proven_optimal=False, stop_reason=fields["status"])
+            row.update(proven_optimal=False, stop_reason=fields.get("stop_reason", fields["status"]))
         if target is not None:
             active = set(target.active_ranks)
-            if not active <= alive.intersection(source.active_ranks) or target.total_num_microbatches != gbs:
+            if not active <= alive.intersection(source.active_ranks) - victims or target.total_num_microbatches != gbs:
                 raise ValueError("planner resurrected an unavailable rank or changed GBS")
             peaks = _memory(target, estimator, budget)
             if (fields.get("predicted_peak_bytes", peaks["predicted_peak_bytes"]) != peaks["predicted_peak_bytes"]
@@ -417,7 +476,8 @@ def _summary(path, file, verified):
         file=file, sequence_id=path["sequence_id"], pp=path["pp"], mtti_s=path["mtti_s"],
         budget_gib=path["budget_gib"], events=len(events), lost_cards=sum(len(e.get("failed_ranks", [])) for e in events),
         idle_only=sum(e["status"] == "idle_only" for e in events),
-        first_failure=failure and failure["fault_index"], failure_reason=failure and failure["status"],
+        first_failure=failure and failure["fault_index"],
+        failure_reason=failure and failure.get("stop_reason", failure["status"]),
         predicted_peak_gib=worst and worst["predicted_peak_gib"], min_headroom_gib=worst and worst["headroom_gib"],
         worst_fault_index=worst and worst["fault_index"], low_headroom_events=low,
         runtime_blocked_events=blocked, runtime_launchable=not blocked,
@@ -477,8 +537,7 @@ def run(model: str, faults: Path, output: Path, library: Path | None = None,
                "headroom_gib", "peak_ranks", "predicted_step_s", "Q", "R", "J", "layout",
                "Q_star", "U", "remaining_upper_j", "optimality_gap", "proof_scope", "proven_optimal",
                "stop_reason", "evaluated", "generated", "truncated", "prediction_reliability")
-    env = {key: "0" for key in RECOVERY_PROBE_ENV}
-    env.update(LOCAL_WORLD_SIZE="8", NU_DISABLE_SPLIT_GROUP=ENV["NU_DISABLE_SPLIT_GROUP"], TORCH_COMPILE_DISABLE="1")
+    env = chain_environment()
     with patch.dict(os.environ, env), (output / "events.csv").open("x", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=columns)
         writer.writeheader()
