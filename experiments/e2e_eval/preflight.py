@@ -1,7 +1,6 @@
 """Read bare hy-smi tables on every allocated node before starting any container."""
 
 import argparse
-import getpass
 import json
 import re
 import subprocess
@@ -36,7 +35,7 @@ def idle_nodes(output, expected, count, *, excluded=BLACKLIST):
     if set(states) != set(expected):
         raise ValueError("check_idle did not report the selected allocation exactly once")
     idle = sorted(node for node in states if states[node] == "TRUE_IDLE" and node not in excluded)
-    if len(idle) < count:
+    if count is not None and len(idle) < count:
         raise ValueError(f"only {len(idle)} eligible idle nodes; need {count}")
     return idle[:count]
 
@@ -47,8 +46,10 @@ def idle_command(job, hosts, count):
 
 
 def select_idle(run, count, jobid, nodelist, *, excluded=BLACKLIST):
-    table = subprocess.check_output(["squeue", "-h", "-u", getpass.getuser(), "-t", "RUNNING",
-                                     "-o", "%i %D %N"], text=True)
+    if not jobid or not re.fullmatch("[0-9]+", jobid):
+        raise ValueError("explicit Slurm job ID required")
+    table = subprocess.check_output(["squeue", "-h", f"--jobs={jobid}", "-t", "RUNNING",
+                                     "-o", "%i %D %N"], text=True, stdin=subprocess.DEVNULL)
     job, size, hosts = allocation(table, count, jobid)
     nodes = nodes_for(hosts, size)
     if nodelist:

@@ -387,6 +387,11 @@ def _build(run, table, failure=None):
                   mtti_s=table["mtti_s"], calibration_digest=table.get("calibration_digest"),
                   sequence_sha256=table.get("sequence_sha256"), planned_faults=len(table["events"]),
                   status="ok", failed_fault_index=None, errors=[], steps=[], faults=[])
+    provenance = run / "provenance.json"
+    if provenance.is_file():
+        location = read_json(provenance).get("placement")
+        if location:
+            report["placement"] = location
     if table.get("fault_stream_version") == 2:
         report["fault_stream_version"] = 2
     if table["gbs"] != GBS:

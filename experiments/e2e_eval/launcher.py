@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 
 import preflight
+import slurm_steps
 from config import (ATOMIC, DATA, ROOT, TOKENIZER, cyclic_samples, digest,
                     external_dir, layout, read_json, source_identity,
                     surviving_ranks, train_argv, validate_spec, write_json)
@@ -92,7 +93,7 @@ def finish(run, attempt, history, exit_code, *, exhausted=False):
 
 
 def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
-             port: int = 0, timeout: float = 7200) -> dict:
+             port: int = 0, timeout: float = 7200, *, pool: dict | None = None) -> dict:
     """Run SOFT or a sequence of native checkpoint attempts in an existing job."""
     spec_path = spec_path.resolve()
     spec = read_json(spec_path)
@@ -153,7 +154,16 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
     count = spec["world_size"] // 8
     probe = []
     try:
-        if atomic and dry_run:
+        if pool:
+            if spec["mode"] not in ("chain", "t0-14b", "reference-14b") or spec["method"] != "soft":
+                raise ValueError("multi-job steps require a SOFT chain or its no-fault reference")
+            nodes = nodelist.split(",")
+            if len(nodes) != count or nodes != pool["nodes"][:count]:
+                raise ValueError("unexpected global host list")
+            placeholders = False
+            probe = [preflight.command(job, ",".join(hosts), len(hosts), run / "preflight" / job)
+                     for job, hosts in slurm_steps.partitions(pool, nodes).items()]
+        elif atomic and dry_run:
             jobid = jobid or "<selected-job>"
             nodes = [f"node{i:02}" for i in range(count)]
             probe = preflight.idle_command(jobid, nodelist or "<allocated-nodes>", "<candidate-node-count>")
@@ -174,11 +184,31 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
         return outcome(run)
     try:
         if not dry_run:
-            issues = preflight.probe_result(run, probe, []) if atomic else preflight.inspect_all(run, nodes, probe)
+            if pool:
+                issues = []
+                for hosts, argv in zip(slurm_steps.partitions(pool, nodes).values(), probe, strict=True):
+                    issues.extend(preflight.inspect_all(run, hosts, argv))
+                preflight.probe_result(run, probe, issues)
+            else:
+                issues = preflight.probe_result(run, probe, []) if atomic else preflight.inspect_all(run, nodes, probe)
             if issues:
                 return outcome(run)
-            write_json(run / "provenance.json", dict(source=source_identity(), nodes=nodes, jobid=jobid))
-        result = _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, timeout)
+            provenance = dict(source=source_identity(), nodes=nodes, jobid=jobid)
+            if pool:
+                from allocation_pool import read_job
+
+                jobs = slurm_steps.partitions(pool, nodes)
+                for job, hosts in jobs.items():
+                    seconds, current = read_job(job, required=60 * (pool["minutes"] + pool["margin"]))
+                    if not set(hosts) <= set(current):
+                        raise ValueError(f"allocation {job} changed before launch")
+                    pool["remaining_s"][job] = seconds
+                    print("Launching", job, "remaining_s", seconds, "nodes", hosts, flush=True)
+                jobs = list(jobs)
+                provenance.update(jobid=jobs[0] if len(jobs) == 1 else None, jobids=jobs,
+                                  placement=pool["placement"])
+            write_json(run / "provenance.json", provenance)
+        result = _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, timeout, pool)
         if dry_run:
             result["placeholder_hosts"] = placeholders
             result["preflight_argv"] = probe
@@ -199,7 +229,7 @@ def late_fault_request(directory, timeout=5.0):
     return read_json(request) if wait_for_marker_mtime(request, timeout) is not None else None
 
 
-def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, timeout):
+def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, timeout, pool=None):
     active, next_event, attempt_id = list(range(spec["world_size"])), 0, 0
     history = []
     restart_start = None
@@ -213,13 +243,19 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
                        endpoint=str(attempt_dir / "rendezvous.json"),
                        container_name=f"soft-e2e-{spec['config_id'][:24]}-{attempt_id}")
         attempt_path = attempt_dir / "attempt.json"
-        command = ["srun", f"--jobid={jobid}", "--overlap", "--kill-on-bad-exit=1",
-                   "-w", nodelist if attempt_id == 0 else ",".join(attempt["nodes"]), "-N", str(len(node_ids)), "--ntasks-per-node=1",
-                   "bash", str(Path(__file__).with_name("run_node.sh")), "node",
+        payload = ["bash", str(Path(__file__).with_name("run_node.sh")), "node",
                    "--spec", str(spec_path), "--attempt", str(attempt_path)]
+        if pool:
+            commands = slurm_steps.commands(pool, attempt["nodes"], payload)
+            launch = dict(sruns=commands, srun=next(iter(commands.values())) if len(commands) == 1 else None)
+        else:
+            command = ["srun", f"--jobid={jobid}", "--overlap", "--kill-on-bad-exit=1",
+                       "-w", nodelist if attempt_id == 0 else ",".join(attempt["nodes"]), "-N", str(len(node_ids)),
+                       "--ntasks-per-node=1", *payload]
+            launch = dict(srun=command)
         if dry_run:
             # Do not create any paths merely to render the launch.
-            return dict(srun=command, image=spec["image"], environment=spec["env"],
+            return dict(**launch, image=spec["image"], environment=spec["env"],
                         nodes=nodes, attempt=attempt,
                         training_argv=train_argv(spec, spec_path.parent, run),
                         torchrun_argv=torch_command(spec, attempt, spec_path, attempt_path, 0, "python3"),
@@ -227,9 +263,15 @@ def _run_attempts(spec, spec_path, run, nodes, jobid, nodelist, dry_run, port, t
                         output_dir=str(run), runtime="torch.distributed.run.main (static TCPStore)")
         endpoint = Path(attempt["endpoint"])
         write_json(attempt_path, attempt)
-        write_json(attempt_dir / "commands.json", dict(srun=command, environment=spec["env"],
+        write_json(attempt_dir / "commands.json", dict(**launch, environment=spec["env"],
                    docker=docker_command(spec, attempt, spec_path, attempt_path, 0),
                    torchrun=torch_command(spec, attempt, spec_path, attempt_path, 0, "python3")))
+        if pool:
+            cids = {node: attempt_dir / f"node-{i}.cid" for i, node in enumerate(attempt["nodes"])}
+            with (attempt_dir / "controller.log").open("xb") as out:
+                code = launch_steps(pool, commands, cids, out, timeout, run / "provenance.json", endpoint)
+            write_json(attempt_dir / "exit.json", dict(srun_returncode=code))
+            return finish(run, attempt_id, history, code)
         fault = None
         terminal_marker = attempt_dir / "terminal_commit.json"
         ready = attempt_dir / "ready.json"
@@ -336,6 +378,20 @@ class CleanupError(RuntimeError):
     """Never start another step while the previous one may still be alive."""
 
 
+def launch_steps(pool, commands, cids, out, timeout, provenance, endpoint):
+    """Never accept success until all node and TCPStore cleanup receipts are verified."""
+    code = None
+    try:
+        code = slurm_steps.supervise(pool, commands, cids, out, timeout, provenance)
+        return code
+    finally:
+        cause = sys.exc_info()[1]
+        try:
+            verify_cleanup(list(cids.values()), endpoint, code == 0)
+        except CleanupError as exc:
+            raise CleanupError(f"{cause or f'srun exit {code}'}; {exc}") from exc
+
+
 def verify_cleanup(cids, endpoint, require_port):
     """Wait for all node-side receipts, including after a failed Slurm step."""
     paths = [p.with_suffix(".cleanup.json") for p in cids]
@@ -382,6 +438,7 @@ def run_owned_container(command, cid, endpoint=None):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, terminate)
+    slurm_steps.record_step(cid)
     try:
         code = subprocess.call(command, stdin=subprocess.DEVNULL)
     finally:

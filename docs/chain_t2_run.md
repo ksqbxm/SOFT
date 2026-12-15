@@ -1,8 +1,34 @@
 # SOFT 三规模主链运行单
 
-在 zz-login02 进入本次提交的独立干净工作树。每项先运行 `df -h /public/home/qianyj1`，目标盘剩余不足 30 GB 时停止。只在现有分配内起 step，`check_idle.py` 实测通过后启动。每条 srun 从 /dev/null 读取。中断时在当前前台控制器按 Ctrl+C，只回收本次子进程，禁止取消共享作业。保留全部已有目录。
+在 zz-login02 的 tmux 会话进入本次提交的独立干净工作树。每项先运行 `df -h /public/home/qianyj1`，目标盘剩余不足 30 GB 时停止。只在现有分配内起 step，`check_idle.py` 实测通过后启动。每条 srun 从 /dev/null 读取。中断时在当前前台控制器按 Ctrl+C，只回收本次子进程，禁止取消共享作业。保留全部已有目录。
 
 使用 `python3 -B scripts/chain_suite.py N --commit HEAD_FULL`，N 替换为下表序号，HEAD_FULL 替换为本次发布的 40 位提交号。每项可独立输入作业号，或加 `--jobid` 明确指定。控制器验证干净 HEAD、预演、执行、分阶段检查 SHA-256。无检查点，所有目录新建。前两条主链完成后无需释放 32 节点分配，下一组和 T5 可沿用。
+
+## 跨作业拼节点
+
+在 zz-login02 开一个专用 tmux 会话。进入干净工作树后再执行第二段。把 HEAD_FULL 换成完整提交号，J1 和 J2 换成明确获准使用的作业号。省略作业参数会提示输入逗号分隔的清单。
+
+```bash
+tmux new-session -s soft-pool
+```
+
+```bash
+df -h /public/home/qianyj1
+export LAUNCH_BACKEND=torchrun
+python3 -B scripts/chain_suite.py 1 --commit HEAD_FULL --jobids J1,J2 --split-smoke
+```
+
+① 选择跨作业冒烟或普通冒烟之一。两者共用本提交的冒烟输出名。跨作业冒烟要求两个不同作业各提供一个空闲节点，即使一个作业可以取满也强制拆分。核对 `SMOKE OK`、两次恢复、10 秒内两台主机确认同一 TCP 端点，以及 `smoke/run/provenance.json` 的两条 allocation 分属两份作业。若跨作业节点间网络不通，停止并保留失败包。
+
+② 至 ⑧ 仍用下表的 N。按优先级填写任意个普通数字作业号，如 `--jobids J1,J2,J3`。单作业沿用 `--jobid J1`，两项互斥。控制器只查询这些作业，在每个合格作业内运行 check_idle.py，先选首个单独够用的作业，否则按优先级拼够不同的 TRUE_IDLE 节点。全局按主机名升序编号，物理 rank 等于节点序号乘 8 加本机卡号。每个作业内各起一个训练 step，传入同一个完整的节点表、attempt 和 TCP 会合端点。预检和 CPU 辅助命令各有独立 step，T3 只用一个节点。
+
+时间门槛逐次检查。单次预估分钟数为冒烟 15、t0 12、64/128 卡参考链 30/45、T3 15、64/128/256 卡每条链 30/45/75、T5 55。各参与作业必须 RUNNING 且剩余时间至少为本次预估加 30 分钟。可用 `--estimate-minutes 80 --margin-minutes 40` 覆盖，按单条运行生效。组合阶段请另外预留连续运行总时长。主链第二条启动前重新选节点和核验时间，不锁定作业。初选节点不足时不占用新的阶段目录。训练前分作业再查 hy-smi、RUNNING、剩余时间和节点归属。
+
+- 节点可用时优先沿用同规模 t0 和同批上一条链的主机。比较物理主机集合，不把单纯的作业号变化计为换机。报告的 `placement` 记录节点列表、`changed_from_t0` 与 `changed_from_previous`。缺少比较对象时为 null。每次的 `provenance.json` 包含每个节点的 jobid、step_id、node_rank、remaining_s 和退出码。Slurm 无时间上限时 remaining_s 为 null。T3 的辅助 step 明细保存在 `steps.json`。
+- 查看本次运行的 `preflight/pool.json` 获取作业筛选证据。第二条链的探测记录放在相应序列子目录。主机回执仅用于归属和退出校验，TCP 端点交换不依赖共享文件的可见性。
+- tmux 中按 Ctrl+B 再按 D 可离开。需中止时回到对应会话，前台按一次 Ctrl+C 并等待清理。异常退出只向仍在运行且通过本次启动标识、节点、作业、数字 step 回执校验的兄弟 step 发出 `scancel J.S`。缺少可信归属时只停止自己的本地 srun 进程。逐节点按唯一标签清理容器并核验退出，主节点还须确认 TCPStore 端口释放。缺回执时停止，禁止取消整个共享作业。
+
+## 分阶段运行
 
 默认根目录为 `/public/home/qianyj1/harry/lxh/e2e_runs`。需要已有的 `soft_chain_20261214_p1/node0-check/verified.json`、`soft_chain_sync14_8cbd981/sync14/library` 和只读样本 `soft_samples_14b_s1234_n192000_v1`。表中 H 是提交号前七位，W 是卡数，前缀 P 表示 `soft_chain_wW_H`。
 

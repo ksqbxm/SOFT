@@ -18,7 +18,10 @@ CPU_ENV = {"ROCR_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "", "CUDA_VISIBLE_
 
 
 def _no_fault_report(run, spec, report, steps):
-    source = read_json(run / "provenance.json")["source"]
+    provenance = read_json(run / "provenance.json")
+    source = provenance["source"]
+    if "placement" in provenance:
+        report["placement"] = provenance["placement"]
     contract = spec["contract"]
     if (source["dirty"] or contract["padded_vocab_size"] != 152576
             or digest(contract) != spec["execution_contract_digest"]):
@@ -211,7 +214,8 @@ def collect(suite, part: str) -> None:
         manifest = generate(out, world, 1, part, models=(model,), methods=("soft",), cases=("no_fault",),
                             calibration_mode="build", reference_mtti_s=600, index_cache_policy=suite.index_cache_policy)
         path, = map(Path, read_json(manifest)["runs"])
-        result = launcher.run_spec(path, suite.job, ",".join(suite.nodes[:world // 8]), dry_run=suite.dry)
+        result = launcher.run_spec(path, suite.job, ",".join(suite.nodes[:world // 8]), dry_run=suite.dry,
+                                   pool=getattr(suite, "pool", None))
         suite.plan.append(dict(spec=str(path), result=result))
         if not suite.dry:
             if result["status"] != "ok":

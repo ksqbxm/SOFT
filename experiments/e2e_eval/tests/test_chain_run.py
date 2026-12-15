@@ -363,6 +363,7 @@ def test_reuse_w64_checks_both_archives_and_runs_only_new_t3_main(tmp_path, monk
     monkeypatch.setattr(chain_suite, "RUNS", tmp_path)
     monkeypatch.setattr(chain_suite.subprocess, "check_output", lambda cmd, **kw: head if "HEAD" in cmd else "")
     monkeypatch.setattr(chain_suite.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    monkeypatch.setattr(chain_suite, "run_controller", calls.append)
     argv = ["chain_suite", "2", "--jobid", "1234", "--commit", head, "--reuse-w64"]
     monkeypatch.setattr(sys, "argv", argv)
     root = tmp_path / "soft_chain_w64_aaaaaaa_main"
@@ -426,3 +427,95 @@ def test_resume_needs_matching_table_samples_and_verified_archive(tmp_path, monk
     assert not chain_run.completed(tmp_path, "A-11", table, None)
     with pytest.raises(FileExistsError):
         chain_run.package(root, chain_run.EVIDENCE)
+
+
+def test_split_smoke_launch_uses_one_world_and_two_probes(tmp_path, monkeypatch):
+    import allocation_pool
+    import launcher
+    import shared_samples
+
+    monkeypatch.setattr(t3_fast, "checked_probe", lambda _: True)
+    t3_fast.run(tmp_path / "paths", None, None, True)
+    table = t3_fast.load_path(tmp_path / "paths", "smoke", 600, None)
+    path = chain_run.manifest(tmp_path / "smoke", table, None)
+    run = tmp_path / "smoke/run"
+    nodes = ["a", "z"]
+    pool = dict(nodes=nodes, by_node={"a": "22", "z": "11"}, jobids=["11", "22"], minutes=15, margin=30,
+                remaining_s={"11": 4000, "22": 4500}, placement=allocation_pool.placement(nodes, [], []))
+    plan = launcher.run_spec(path, "22", "a,z", dry_run=True, pool=pool)
+    assert plan["nodes"] == nodes and set(plan["sruns"]) == {"11", "22"}
+    assert all(cmd[-1] == str(run / "attempts/0/attempt.json") for cmd in plan["sruns"].values())
+    assert plan["training_argv"] == launcher.run_spec(path, "22", "a,z", dry_run=True)["training_argv"]
+    monkeypatch.setattr(launcher.Path, "is_relative_to", lambda *a: True)
+    monkeypatch.setattr(shared_samples, "CACHE", tmp_path)
+    monkeypatch.setattr(shared_samples, "verify", lambda _: "verified")
+    write_json(tmp_path / "cache.json", {"batch_sha256": []})
+    probed = []
+
+    def check(_run, hosts, cmd):
+        job = pool["by_node"][hosts[0]]
+        assert "--jobid=" + job in cmd and cmd[cmd.index("-w")+1] == hosts[0]
+        probed.append(job)
+        return []
+
+    def current(job, required):
+        assert required == 2700
+        return 3850, [n for n in nodes if pool["by_node"][n] == job]
+
+    def supervise(selected, commands, cids, out, timeout, provenance):
+        assert probed == ["22", "11"] and list(cids) == nodes
+        assert commands == plan["sruns"] and selected["remaining_s"] == {"11": 3850, "22": 3850}
+        assert read_json(provenance)["jobids"] == ["22", "11"]
+        for i in range(2):
+            cmd = launcher.torch_argv(path, run / "attempts/0/attempt.json", i)
+            assert cmd[cmd.index("--master-addr")+1] == "a"
+            assert cmd[cmd.index("--nnodes")+1] == "2"
+            assert cmd[cmd.index("--node-rank")+1] == str(i)
+            assert str(run / "attempts/0/rendezvous.json") in cmd
+        return 0
+
+    monkeypatch.setattr(launcher.preflight, "inspect_all", check)
+    monkeypatch.setattr(allocation_pool, "read_job", current)
+    monkeypatch.setattr(launcher.slurm_steps, "supervise", supervise)
+    clean = []
+    monkeypatch.setattr(launcher, "verify_cleanup", lambda *a: clean.append(a))
+    assert launcher.run_spec(path, "22", "a,z", pool=pool)["status"] == "exited"
+    assert clean == [([run / f"attempts/0/node-{i}.cid" for i in range(2)], run / "attempts/0/rendezvous.json", True)]
+
+
+def test_jobids_forwarded_to_reference_main_and_smoke(tmp_path, monkeypatch):
+    calls = []
+    head = "a" * 40
+    monkeypatch.setattr(chain_suite, "RUNS", tmp_path)
+    monkeypatch.setattr(chain_suite.subprocess, "check_output", lambda cmd, **kw: head if "HEAD" in cmd else "")
+    monkeypatch.setattr(chain_suite.subprocess, "run", lambda *a, **kw: None)
+    monkeypatch.setattr(chain_suite, "run_controller", calls.append)
+    root = tmp_path / "soft_chain_w128_aaaaaaa_main"
+    root.mkdir()
+    for label in ("A", "B"):
+        (root / f"{label}-11-w128.tar.gz.sha256").touch()
+    argv = ["chain_suite", "3", "--commit", head, "--jobids", "22,11", "--margin-minutes", "45"]
+    monkeypatch.setattr(sys, "argv", argv)
+    chain_suite.main()
+    assert len(calls) == 4 and all(cmd[-4:] == argv[-4:] for cmd in calls)
+    assert calls[1][calls[1].index("--t0-source")+1] == tmp_path / "soft_chain_w128_aaaaaaa_t0/source.json"
+    argv.append("--split-smoke")
+    with pytest.raises(SystemExit):
+        chain_suite.main()
+    argv[1] = "1"
+    chain_suite.main()
+    assert calls[-1][3] == "smoke" and calls[-1][-1] == "--split-smoke"
+
+
+def test_changed_nodes_rebuild_with_report(tmp_path):
+    import allocation_pool
+    import chain_report
+
+    run = tmp_path / "smoke"
+    chain_report.synthetic(run)
+    placement = allocation_pool.placement(["n1", "n2"], ["n2", "n3"], ["n1", "n2"])
+    assert placement["changed_from_t0"] and not placement["changed_from_previous"]
+    write_json(run / "provenance.json", dict(placement=placement))
+    table = read_json(run / "measurements/decision_table.json")
+    assert chain_report.aggregate(run, table)["placement"] == placement
+    assert chain_report.verify(run)["placement"] == placement

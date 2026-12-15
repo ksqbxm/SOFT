@@ -15,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "experiments/e2e_eval"), str(ROOT)]
 
+import allocation_pool
 import launcher
 import preflight
 from config import (ATOMIC, ENV, IMAGE, MODELS, NO_FAULT_14B,
@@ -162,15 +163,43 @@ class Collection:
                     raise ValueError(f"outside Docker shared mount: {path}")
             if not args.jobid:
                 raise ValueError("provide --jobid or run inside your allocation")
-        self.root.mkdir(parents=True, exist_ok=False)
+        if self.dry or not getattr(args, "jobs", None):
+            self.root.mkdir(parents=True, exist_ok=False)
+        self.pool = getattr(args, "preview_pool", None)
         if self.dry:
             self.job = getattr(args, "jobid", None) or "1234"
             self.nodes = getattr(args, "preview_nodes", None) or [f"node{i}" for i in range(count)]
+        elif getattr(args, "jobs", None):
+            self.jobs = args.jobs
+            self.minutes = args.estimate_minutes
+            self.margin = args.margin_minutes
+            self.t0_nodes = []
+            if args.t0_source:
+                if args.t0_source.is_file():
+                    self.t0_nodes = read_json(args.t0_source)["nodes"]
+                else:
+                    print("No t0 host list available", args.t0_source, flush=True)
+            self.nodelist = args.nodelist
+            self.select(self.root, count, split_smoke=getattr(args, "split_smoke", False))
         else:
             self.job, self.nodes, _ = preflight.select_idle(
                 self.root, count, args.jobid, args.nodelist, **({"excluded": ()} if self.chain else {}))
             print("TRUE_IDLE", self.job, self.nodes, flush=True)
+        if not self.dry:
             write_json(self.root / "source.json", dict(source=source_identity(), nodes=self.nodes))
+
+    def select(self, directory, count, *, split_smoke=False):
+        """Refresh eligibility between chains. Keep the same nodes whenever possible."""
+        previous = getattr(self, "nodes", [])
+        self.pool = allocation_pool.select_pool(directory, self.jobs, count, self.minutes, self.margin,
+                                                preferred=previous or self.t0_nodes, split_smoke=split_smoke,
+                                                nodelist=self.nodelist, fresh=True)
+        self.nodes = self.pool["nodes"]
+        self.job = self.pool["by_node"][self.nodes[0]]
+        change = allocation_pool.placement(self.nodes, self.t0_nodes, previous)
+        self.pool["placement"] = change
+        if change["changed_from_t0"] or change["changed_from_previous"]:
+            print("NODE SET CHANGED", change, flush=True)
 
     def step(self, count, log, *command, env=None, timeout=1200, cpus=None):
         hosts = ",".join(self.nodes[:count])
@@ -194,10 +223,25 @@ class Collection:
             argv.insert(1, "--gres=none")
         if cpus:
             argv.insert(1, f"--cpus-per-task={cpus}")
+        if self.pool:
+            # Only one-node imports, T3 and helper builds use this path.
+            if count != 1:
+                raise ValueError("use run_spec for a distributed chain")
+            start = argv.index("-w")
+            argv[start:start+2] = ["--nodelist=" + hosts, "-n", "1"]
+            argv.insert(1, "--export=ALL")
         self.plan.append(dict(log=str(log), argv=argv))
         if not self.dry:
             log.parent.mkdir(exist_ok=True, parents=True)
             with log.open("xb") as stream:
+                if self.pool:
+                    cids = {hosts: Path(f"{log}.{hosts}.cid")}
+                    record = Path(str(log) + ".provenance.json")
+                    code = launcher.launch_steps(self.pool, {self.job: argv}, cids, stream, timeout+60, record, endpoint)
+                    self.plan[-1].update(read_json(record))
+                    if code:
+                        raise subprocess.CalledProcessError(code, argv)
+                    return
                 child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
                                          start_new_session=True)
                 try:
@@ -417,7 +461,8 @@ def main():
         return launcher.run_owned_container(sys.argv[4:], cid, endpoint)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, nargs="?")
-    parser.add_argument("--jobid", default=os.getenv("SLURM_JOB_ID"))
+    allocation_pool.add_options(parser)
+    parser.add_argument("--t0-source", type=Path, help="source.json of the matching no-fault run")
     parser.add_argument("--nodelist")
     parser.add_argument("--only", type=parse_parts, default=PHASE_A,
                         help="ordered comma-separated stages, default groups,c5,s15,b7")
@@ -439,6 +484,15 @@ def main():
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--checked-run", action="store_true")
     args = parser.parse_args()
+    if args.only in (("t0-14b",), ("reference-14b",)):
+        args.jobs = allocation_pool.requested_jobs(args, dry=args.dry_run)
+        args.jobid = args.jobs[0]
+        if args.estimate_minutes is None:
+            args.estimate_minutes = 12 if args.only == ("t0-14b",) else {64: 30, 128: 45}.get(args.world_size, 45)
+    elif args.jobids is not None or args.t0_source:
+        parser.error("--jobids and --t0-source require t0-14b or reference-14b")
+    else:
+        args.jobid = args.jobid or os.getenv("SLURM_JOB_ID")
     if args.world_size != 256 and args.only not in (("t0-14b",), ("reference-14b",)):
         parser.error("--world-size selects one t0-14b or reference-14b run")
     if "reference-14b" in args.only and args.world_size == 256:
@@ -488,7 +542,6 @@ def main():
         preview = args.output.with_name(args.output.name + "_preview")
         new_output(preview, True)
         if not args.jobid:
-            subprocess.run(["squeue", "-u", "qianyj1", "-t", "RUNNING"], check=True)
             args.jobid = input("Existing allocation ID: ").strip()
         if not args.jobid.isdecimal():
             parser.error("expected numeric job ID")
@@ -497,6 +550,7 @@ def main():
         print("Dry run", preview, flush=True)
         render = argparse.Namespace(**vars(args))
         render.dry_run, render.output, render.preview_nodes = True, preview, suite.nodes
+        render.jobid, render.preview_pool = suite.job, suite.pool
         preview_suite = Collection(render)
         dataset_preflight(preview_suite, args.only)
         run_matrix(preview_suite, args.only)

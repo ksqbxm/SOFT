@@ -1,13 +1,16 @@
 """Run one numbered SOFT stage in an existing allocation, with immutable stage outputs."""
 
 import argparse
-import os
+import signal
 import subprocess
 import sys
 import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "experiments/e2e_eval"))
+import allocation_pool
+
 RUNS = Path("/public/home/qianyj1/harry/lxh/e2e_runs")
 LIBRARY = RUNS / "soft_chain_sync14_8cbd981/sync14/library"
 W64_PACKAGES = (
@@ -16,12 +19,27 @@ W64_PACKAGES = (
 )
 
 
+def run_controller(command: list) -> None:
+    """Let the child reap its own steps on Ctrl+C or SIGTERM, without subprocess.run's SIGKILL."""
+    child = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, start_new_session=True)
+    try:
+        code = child.wait()
+    except BaseException:
+        if child.poll() is None:
+            child.terminate()
+        child.wait()
+        raise
+    if code:
+        raise subprocess.CalledProcessError(code, command)
+
+
 def main() -> None:
     """Reuse the measured t0 and T3 of the selected scale, never a different one."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", type=int, choices=range(1, 9))
     parser.add_argument("--commit", required=True, help="expected full Git HEAD")
-    parser.add_argument("--jobid", default=os.getenv("SLURM_JOB_ID"))
+    allocation_pool.add_options(parser)
+    parser.add_argument("--split-smoke", action="store_true", help="force a 1+1 two-job smoke")
     parser.add_argument("--reuse-w64", action="store_true", help="verify and reuse 5358fc6 t0 and reference")
     args = parser.parse_args()
     if args.reuse_w64 and args.stage != 2:
@@ -30,9 +48,14 @@ def main() -> None:
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     if head != args.commit or subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
         parser.error("wrong HEAD or dirty working tree")
-    job = args.jobid or input("Existing allocation ID: ").strip()
-    if not job.isdecimal():
-        parser.error("expected a numeric job ID")
+    jobs = allocation_pool.requested_jobs(args)
+    if args.split_smoke and (args.stage != 1 or len(jobs) != 2):
+        parser.error("--split-smoke needs stage 1 and exactly two job IDs")
+    options = ["--jobids", ",".join(jobs), "--margin-minutes", str(args.margin_minutes)]
+    if args.estimate_minutes:
+        options.extend(["--estimate-minutes", str(args.estimate_minutes)])
+    if args.split_smoke:
+        options.append("--split-smoke")
     stage = args.stage
     world = {2: 64, 3: 128}.get(stage, 256)
     prefix = f"soft_chain_w{world}_{head[:7]}"
@@ -42,15 +65,15 @@ def main() -> None:
     size = ["--world-size", str(world)]
 
     def call(script, *cmd):
-        subprocess.run([sys.executable, "-B", "scripts/" + script, *cmd, "--jobid", job],
-                       cwd=ROOT, stdin=subprocess.DEVNULL, check=True)
+        run_controller([sys.executable, "-B", "scripts/" + script, *cmd, *options])
 
     def verify(root, name):
         subprocess.run(["sha256sum", "-c", name], cwd=root, check=True)
 
     def no_fault(part, suffix):
         root = RUNS / (prefix + suffix)
-        call("batch4_cluster.py", root, "--only", part, *size, "--checked-run", "--build-missing-index")
+        prefer = ["--t0-source", dp_sync.parents[1] / "source.json"] if part == "reference-14b" else []
+        call("batch4_cluster.py", root, "--only", part, *size, *prefer, "--checked-run", "--build-missing-index")
         verify(root, part + ".tar.gz.sha256")
         verify(root / part, "SHA256SUMS")
 
@@ -93,4 +116,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    def stop(_signal, _frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)
     main()

@@ -1,7 +1,7 @@
 """Existing-allocation controller for calibrated SOFT chains and validation runs."""
 import argparse
-import os
 import shutil
+import signal
 import sys
 import tarfile
 from pathlib import Path
@@ -89,14 +89,15 @@ def measure(suite, label, table, library, *, defer_package=False):
     path = manifest(root, table, library)
     nodes = read_json(path)["world_size"] // 8
     hosts = ",".join(suite.nodes[:nodes])
-    plan = run_spec(path, suite.job, hosts, dry_run=True)
+    pool = getattr(suite, "pool", None)
+    plan = run_spec(path, suite.job, hosts, dry_run=True, pool=pool)
     write_json(root / "preview.json", plan)
     if suite.dry:
         print("PREVIEW", root / "preview.json")
         return
     error = None
     try:
-        result = run_spec(path, suite.job, hosts, timeout=10800)
+        result = run_spec(path, suite.job, hosts, timeout=10800, pool=pool)
         if result["status"] != "exited":
             error = str(result)
         elif label == "smoke":
@@ -139,7 +140,7 @@ def fast_paths(suite, library, smoke, *, scale=False, dp_sync=None, world_size=2
         if not smoke and not scale:
             for name in WORLD_PATHS[world_size]:
                 load_path(out, name, WORLD_MTTI[world_size], library)
-            package(suite.root, ["report", "source.json", "inputs.json"])
+            package(suite.root, ["report", "source.json", "inputs.json", "steps.json"])
             print("T3", out, "seconds", summary.get("elapsed_s"), flush=True)
     return out
 
@@ -215,7 +216,8 @@ def main():
     selection.add_argument("--group", type=int, choices=(1, 2), help="256-card group 1 (A-11/B-11) or 2 (A-22/A-33)")
     parser.add_argument("--dp-sync", type=Path, help="measured DP evidence from t0-14b")
     parser.add_argument("--resume-from", type=Path, action="append", default=[], help="previous main output root")
-    parser.add_argument("--jobid", default=os.getenv("SLURM_JOB_ID"))
+    batch.allocation_pool.add_options(parser)
+    parser.add_argument("--split-smoke", action="store_true", help="force one node from each of two jobs")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if args.world_size != 256 and args.phase not in ("t3", "main"):
@@ -273,13 +275,17 @@ def main():
             load_path(args.paths, "A-11", 600, args.library)
     if source_identity()["dirty"]:
         raise ValueError("use a clean checkout")
-    jobid = args.jobid or ("1234" if args.dry_run else input("Existing allocation ID: ").strip())
-    if not jobid.isdecimal():
-        raise ValueError("invalid job ID")
+    jobs = batch.allocation_pool.requested_jobs(args, dry=args.dry_run)
+    if args.split_smoke and (args.phase != "smoke" or len(jobs) != 2):
+        parser.error("--split-smoke requires smoke and exactly two job IDs")
     count = {"t3": 1, "smoke": 2}.get(args.phase, args.world_size // 8)
     batch.NODE_COUNTS["chain"] = batch.CHAIN_PARTS["chain"] = count
-    suite = batch.Collection(SimpleNamespace(output=RUNS / args.output, dry_run=args.dry_run,
-                                           jobid=jobid, nodelist=None, only=("chain",)))
+    minutes = {"smoke": 15, "t3": 15, "t4": 45, "t5": 55, "main": {64: 30, 128: 45, 256: 75}[args.world_size]}
+    t0_source = args.dp_sync.parent.parent / "source.json" if args.phase in ("main", "t5") else None
+    suite = batch.Collection(SimpleNamespace(
+        output=RUNS / args.output, dry_run=args.dry_run, jobid=jobs[0], nodelist=None, only=("chain",),
+        jobs=jobs, estimate_minutes=args.estimate_minutes or minutes[args.phase],
+        margin_minutes=args.margin_minutes, split_smoke=args.split_smoke, t0_source=t0_source))
     if args.phase != "smoke":
         inputs = dict(library=str(args.library), node0_verified=str(PROBE), dp_sync=str(args.dp_sync))
         if args.paths:
@@ -296,6 +302,7 @@ def main():
             # A cold helpers build on rank zero must not consume the handshake budget.
             suite.step(1, suite.root / "helpers.log", "experiments/e2e_eval/dataset_helpers.py")
             tables = {"smoke": load_path(out, "smoke", 600, None)}
+    launched = False
     try:
         for name, table in tables.items():
             if not suite.dry and shutil.disk_usage(RUNS).free < batch.SOFT_CHAIN_MIN_GB * 1_000_000_000:
@@ -307,7 +314,10 @@ def main():
                     print("SKIP VERIFIED", name, evidence, flush=True)
                     break
             else:
+                if launched and not suite.dry and args.phase == "main":
+                    suite.select(suite.root / name, count)
                 measure(suite, name, table, args.library, defer_package=supplement)
+                launched = True
     finally:
         if supplement and not suite.dry:
             names = ["source.json", "inputs.json", "report", "steps.json"]
@@ -316,4 +326,7 @@ def main():
 
 
 if __name__ == "__main__":
+    def stop(_signal, _frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)
     main()
