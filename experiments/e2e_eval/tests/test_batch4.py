@@ -294,6 +294,21 @@ def test_fresh_and_space(monkeypatch, tmp_path):
         cluster.new_output(root, False)
 
 
+@pytest.mark.parametrize("only", [("t0-14b",), ("chain",)])
+def test_soft_chain_space_excludes_checkpoint_stages(monkeypatch, tmp_path, only):
+    monkeypatch.setattr(cluster, "RUNS", tmp_path)
+    disk = SimpleNamespace(free=30_000_000_000)
+    monkeypatch.setattr(cluster.shutil, "disk_usage", lambda _: disk)
+    out = tmp_path / "run"
+    assert cluster.new_output(out, False, only=only) == out.resolve()
+    disk.free -= 1
+    with pytest.raises(ValueError, match="30 GB"):
+        cluster.new_output(out, False, only=only)
+    disk.free = 100_000_000_000
+    with pytest.raises(ValueError, match="200 GB"):
+        cluster.new_output(out, False, only=("s15",))
+
+
 def test_rank_timers(tmp_path):
     log = tmp_path / "attempts/0/ranks/rank-1.log"
     log.parent.mkdir(parents=True)

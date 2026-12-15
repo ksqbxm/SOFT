@@ -24,9 +24,10 @@ from config import (ATOMIC, ENV, IMAGE, MODELS, RECOVERY_PROBE_ENV,
 from scripts.chain_stages import CPU_ENV
 
 RUNS = Path("/public/home/qianyj1/harry/lxh/e2e_runs")
+SOFT_CHAIN_MIN_GB = 30
 
 
-def new_output(path, dry):
+def new_output(path, dry, *, only=()):
     if path.is_symlink():
         raise FileExistsError(path)
     root = external_dir(path.resolve())
@@ -39,8 +40,10 @@ def new_output(path, dry):
     if not dry:
         free = shutil.disk_usage(RUNS).free
         print(f"{RUNS} free: {free / 1e9:.1f} GB", flush=True)
-        if free < 200_000_000_000:
-            raise ValueError("less than 200 GB available")
+        # Only the no-checkpoint SOFT chain and its standalone t0 use the smaller floor.
+        minimum = SOFT_CHAIN_MIN_GB if only in (("chain",), ("t0-14b",)) else 200
+        if free < minimum * 1_000_000_000:
+            raise ValueError(f"less than {minimum} GB available")
     return root
 
 
@@ -144,7 +147,7 @@ class Collection:
         self.soft_only = getattr(args, "soft_only", False)
         self.donor_report = getattr(args, "donor_report", False)
         self.index_cache_policy = "build" if getattr(args, "build_missing_index", False) else "require"
-        self.root = new_output(args.output, self.dry)
+        self.root = new_output(args.output, self.dry, only=args.only)
         self.plan, self.failures = [], {}
         self.overlap = getattr(args, "overlap", "off")
         self.baseline_s = None

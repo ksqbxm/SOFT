@@ -112,7 +112,7 @@ def test_one_package_per_validation_run(tmp_path, monkeypatch, phase, labels):
     monkeypatch.setattr(chain_run, "source_identity", lambda: dict(dirty=False, commit="same"))
     monkeypatch.setattr(chain_run, "load_path", lambda *a: t3_fast._trace("A-11")[0])
     monkeypatch.setattr(chain_run, "fast_paths", lambda *a, **kw: paths)
-    monkeypatch.setattr(chain_run.shutil, "disk_usage", lambda _: NS(free=300_000_000_000))
+    monkeypatch.setattr(chain_run.shutil, "disk_usage", lambda _: NS(free=30_000_000_000))
     monkeypatch.setattr(chain_run.batch, "Collection", lambda args: NS(root=args.output, dry=False))
     monkeypatch.setitem(chain_run.batch.NODE_COUNTS, "chain", 32)
     monkeypatch.setitem(chain_run.batch.CHAIN_PARTS, "chain", 32)

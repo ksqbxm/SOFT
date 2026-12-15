@@ -285,8 +285,8 @@ def main():
             tables = {"smoke": load_path(out, "smoke", 600, None)}
     try:
         for name, table in tables.items():
-            if not suite.dry and shutil.disk_usage(RUNS).free < 200_000_000_000:
-                raise RuntimeError("less than 200 GB available")
+            if not suite.dry and shutil.disk_usage(RUNS).free < batch.SOFT_CHAIN_MIN_GB * 1_000_000_000:
+                raise RuntimeError(f"less than {batch.SOFT_CHAIN_MIN_GB} GB available")
             for previous in args.resume_from:
                 evidence = completed(previous, name, table, args.library)
                 if evidence:
