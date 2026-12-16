@@ -83,6 +83,82 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(): pass
     assert dict(rows)["split_policy"]["split_calls"] == int(disabled == "0")
 
 
+@pytest.mark.parametrize("mode,world", [("split64-1", 64), ("split64-0", 64), ("t0-14b", 128)])
+def test_rank_logs_survive_controller_validation(tmp_path, mode, world):
+    """Start before read_events, not at the already-merged events.jsonl."""
+    from entrypoint import Recorder
+
+    from scripts.chain_stages import memory_report
+
+    manifest = config.generate(tmp_path, world, 1, mode, models=("14b",), methods=("soft",),
+                               cases=("no_fault",), calibration_mode="build")
+    spec = config.read_json(config.read_json(manifest)["runs"][0])
+    run = Path(spec["output_dir"])
+    attempt = run / "attempts/0"
+    config.write_json(run / "spec.json", spec)
+    config.write_json(run / "provenance.json", dict(source=dict(commit="a"*40, dirty=False)))
+    config.write_json(run / "evidence.json", dict(input_sha256={"dataset": "test"}, effective_model=spec["model"],
+                                                   overlap_grad_reduce=False))
+    config.write_json(attempt / "attempt.json", dict(attempt=0, physical_ranks=list(range(world))))
+    gbs = spec["gbs"]
+    batches = [[[i, 2048, f"{i:064x}"] for i in range(start, start+128)] for start in range(0, gbs*20, 128)]
+    config.write_json(run / "shared_samples.json",
+                      dict(cache_sha256="b"*64, batch_sha256=[config.digest(batch) for batch in batches]))
+    disabled = config.SPLIT_T0.get(mode)
+    for rank, location in enumerate(spec["contract"]["rank_mapping"]):
+        recorder = Recorder(attempt / "events", rank, 0)
+        emit = recorder.emit
+        hbm = dict(pid=100+rank, allocated_bytes=300, reserved_bytes=500, capacity_bytes=1000,
+                   free_bytes=200, outside_allocator_bytes=300)
+        with recorder.handle:
+            emit("runtime", physical_rank=rank, local_device=rank%8, hostname=str(rank//8), memory_bytes=1000)
+            emit("recovery_hbm", iteration=0, phase="training_ready", **hbm)
+            if disabled is not None:
+                emit("split_policy", disabled=disabled, world_bound=disabled == "0", split_calls=int(disabled == "0"))
+            emit("train_ready", iteration=0, consumed_samples=0, setup_peak_allocated_bytes=300,
+                 setup_peak_reserved_bytes=500)
+            for i in range(20):
+                step = dict(iteration=i+1, skipped=False, recovery=False, duration_s=1)
+                emit("step_start", iteration=i+1)
+                emit("step_end", **step)
+                emit("commit", **step, consumed_samples=(i+1)*gbs, interval_start_s=i, interval_end_s=i+1,
+                     commit_interval_s=1, peak_allocated_bytes=300, peak_reserved_bytes=500,
+                     rank_location=location, padded_vocab_size=152576, loss=2.5 if location[1] == 7 else None,
+                     learning_rate=1e-5, dp_sync=dict(ready_s=.25, done_s=.5, grad_bytes=1024),
+                     samples=batches[i*(world//32)+location[0]] if location[1:] == [0, 0] else [])
+            emit("recovery_hbm", iteration=20, phase="commit", **hbm)
+            emit("process_complete")
+
+    result = cluster.launcher.finish(run, 0, [], 0)
+    assert result["status"] == "ok", result["issues"][:3]
+    report = memory_report(run)
+    assert report["steps"] == 20 and report["world_size"] == world
+    if disabled is not None:
+        assert snapshots(run, disabled, report["cards"])["commit"] == dict.fromkeys(range(world), 300)
+    else:
+        events = (run / "measurements/events.jsonl").read_text().splitlines()
+        assert sum(json.loads(line)["event"] == "recovery_hbm" for line in events) == 2*world
+
+
+def test_recovery_wave_evidence_and_rejected_records(tmp_path):
+    from entrypoint import Recorder
+    from parse_logs import read_events
+
+    recorder = Recorder(tmp_path / "attempts/0/events", 0, 0)
+    with recorder.handle:
+        for phase in ("donor", "intra"):
+            recorder.emit("recovery_waves", phase=phase, iteration=21, drained_waves=38,
+                          max_staging_bytes=33553920, reused_self_bytes=0, retire_source=True,
+                          remaining_source_keys=0)
+        recorder.emit("split_policy", disabled="1", world_bound=False, split_calls=-1)
+        recorder.emit("recovery_hbm", iteration=0, phase="training_ready")
+        recorder.emit("not_a_real_event")
+    rows, errors = read_events(tmp_path)
+    assert [r["phase"] for r in rows] == ["donor", "intra"]
+    assert len(errors) == 3 and "split_calls" in errors[0] and "missing or invalid" in errors[1]
+    assert "unknown event" in errors[2]
+
+
 def test_compare_matched_rank_differences_and_missing_policy(tmp_path):
     folder = tmp_path / "measurements"
     folder.mkdir()
