@@ -9,15 +9,29 @@ import random
 import subprocess
 from pathlib import Path
 
-# 14B DCU incident (724f6da, rank 54): total - free - reserved peaked at
-# 32.456 GiB in OOM snapshots. Conservative proxy until stage traces arrive.
-# This excludes Torch reservations and is independent of NU_PREALLOC_VRAM_GB.
-CHAIN_EXTERNAL_BYTES = 65 * 2**29  # 32.5 GiB
+
+# SOFT 14B historical outside-allocator observations. Source topology and the
+# actual selected layout are recorded separately: these are not per-PG tariffs.
+def chain_hbm_profile(world):
+    """Use the original allocation size, never the shrinking count of survivors."""
+    reserve, source, observed = {
+        16: (7, "6ab1760-smoke-tp4-pp2", [6.133, 7.469]),
+        64: (6, "20261210-smoke-v3", [6, 28.24]),
+        128: (31.5, "724f6da-w128-tp4-pp8", [20.96, 31.5, 32.456]),
+        256: (36.8, "20261211-world255x2-subgroups11", [36.8]),
+    }[world]
+    return dict(version="bounded-transfer-v1", world_size=world, source=source,
+                reserve_bytes=round(reserve * 2**30), historical_gib=observed,
+                split_disabled=True, wave_mib=32)
+
+
 SCHEMA_VERSION = 3
 ATOMIC = "atomic256"
 ATOMIC_VERSION = 4
-NO_FAULT_14B = ("t0-14b", "reference-14b")
-P3_MODES = {"p3-pp4": 4, "p3-pp8": 8, "t0-14b": 8, "reference-14b": 8}
+# Independent, uncalibrated 64-card t0 pair. No override for production modes.
+SPLIT_T0 = {"split64-1": "1", "split64-0": "0"}
+NO_FAULT_14B = ("t0-14b", "reference-14b", *SPLIT_T0)
+P3_MODES = {"p3-pp4": 4, "p3-pp8": 8, **dict.fromkeys(NO_FAULT_14B, 8)}
 # Same horizon for t0, reference and both fault families at a given scale.
 LR_DECAY_ITERS = {64: 92, 128: 164, 256: 308}
 PAPER_CKPT_INTERVAL = 20
@@ -31,8 +45,7 @@ MODELS = {
     "14b": dict(layers=40, hidden=5120, ffn=17408, heads=40, groups=8, kv=128, tp=4, pp=4),
     "32b": dict(layers=64, hidden=5120, ffn=25600, heads=64, groups=8, kv=128, tp=8, pp=4),
 }
-# Keep both rebuilds under the same admission limit as the 40-layer chain.
-CHAIN_SMOKE_MODEL = dict(MODELS["14b"], layers=8, hidden=3072, ffn=12288, heads=24, tp=4, pp=2)
+CHAIN_SMOKE_MODEL = dict(MODELS["14b"], layers=8, tp=4, pp=2)
 WORLD_SIZES = (32, 64, 128, 256)
 TOPOLOGY_256 = {"8b": (8, 4), "14b": (4, 8), "32b": (8, 8)}
 ENV = dict(
@@ -278,7 +291,8 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
     spec = dict(schema_version=SCHEMA_VERSION, run_id=run.name, method="soft", model_name="14b",
                 model=dims, world_size=world, gbs=gbs, repeat_id=0, mode="chain", case_id=table["sequence_id"],
                 seed=1234, faults=faults, checkpoint_interval=0, train_iters=1500 if timed else 20+9*len(events),
-                recompute=True, image=IMAGE, env=dict(ENV, SOFT_CHAIN_TABLE=str(run / "table.json")),
+                recompute=True, image=IMAGE, env=dict(ENV, SOFT_CHAIN_TABLE=str(run / "table.json"),
+                    NU_RECOVERY_WAVE_MB=str(chain_hbm_profile(world)["wave_mib"])),
                 output_dir=str(run), recovery_mtti_seconds=table["mtti_s"], recovery_calibration_root=str(library),
                 recovery_calibration_mode="build" if smoke else "require", overlap_grad_reduce=False,
                 diagnostic=False, index_cache_policy="build", table_digest=digest(table),
@@ -293,6 +307,14 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
     return spec
 
 
+def _mode_env(mode: str, world: int) -> dict:
+    if mode in SPLIT_T0:
+        if world != 64:
+            raise ValueError("split64 needs 64 cards")
+        return dict(ENV, NU_DISABLE_SPLIT_GROUP=SPLIT_T0[mode])
+    return dict(ENV)
+
+
 def validate_spec(spec: dict, *, historical: bool = False) -> None:
     """Check batch, head, layer and fault invariants without GPU imports."""
     if spec["mode"] == "chain":
@@ -304,10 +326,11 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
     atomic = spec["mode"] == ATOMIC
     m, world = spec["model"], spec["world_size"]
     feasibility = spec["mode"] in P3_MODES
+    expected_env = _mode_env(spec["mode"], world)
     if feasibility and (spec["method"] != "soft" or spec["case_id"] != "no_fault" or spec["faults"]
                         or spec.get("diagnostic") is not False or spec.get("overlap_grad_reduce") is not False
                         or spec.get("recovery_calibration_mode") != "build" or spec.get("image") != IMAGE
-                        or spec.get("repeat_id") != 0 or spec.get("env") != ENV
+                        or spec.get("repeat_id") != 0 or spec.get("env") != expected_env
                         or "reference_mtti_s" not in spec or "index_cache_policy" not in spec):
         raise ValueError("P3 only permits one uncalibrated no-fault feasibility run with production flags")
     if world not in WORLD_SIZES or (world == 32 and spec["mode"] == "formal") or spec["method"] not in ("soft", "ckpt_restart"):
@@ -339,7 +362,6 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
             spec["index_cache_policy"] == "build" and (feasibility or comparison or (spec.get("diagnostic") and spec["mode"] == "smoke"))):
         raise ValueError("building missing indices requires an explicit smoke diagnostic or ResiHP comparison")
     legacy = historical and "reference_mtti_s" not in spec
-    expected_env = dict(ENV)
     if spec.get("diagnostic") and not legacy and spec["mode"] == "smoke" and spec["method"] == "soft":
         expected_env.update({key: "1" for key in RECOVERY_PROBE_ENV if key in spec["env"]})
         if "NU_DISABLE_GRAD_OVERLAP" in spec["env"] and spec["case_id"] != "no_fault":
@@ -460,7 +482,7 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
         raise ValueError("invalid world size, repeats or mode")
     if (output / "manifest.json").exists():
         raise FileExistsError("manifest already exists; choose a new output directory")
-    env = dict(ENV)
+    env = _mode_env(mode, world)
     if diagnostic and mode == "smoke":
         env.update({key: "1" for key in RECOVERY_PROBE_ENV if os.environ.get(key) == "1"})
     version = SCHEMA_VERSION

@@ -164,6 +164,11 @@ class RecoveryTransferHandle:
     _segment_index: dict[tuple[ParameterSemanticId, SourceClass], tuple[ShardSegment, ...]] | None = (
         field(default_factory=lambda: None, repr=False, compare=False)
     )
+    bounded_waves: bool = False
+    retire_source: bool = False
+    drained_waves: int = 0
+    max_staging_bytes: int = 0
+    reused_self_bytes: int = 0
     phase_has_local_work: bool = False
     _local_device_work: bool = False
     _wait_complete: bool = False
@@ -270,9 +275,13 @@ def build_recovery_transfer_handle(
     rank: int,
     device: torch.device | None,
     allocate_local_targets: bool,
+    bounded_waves: bool = False,
+    retire_source: bool = False,
 ) -> RecoveryTransferHandle:
     """Allocate target tensors and streams for a prepared recovery context."""
 
+    if retire_source and not (bounded_waves and allocate_local_targets):
+        raise ValueError("only rebuilding workers using bounded waves may retire source state")
     if device is None:
         device = _default_device(local_source_tensors)
     old_index = build_ownership_index(context.old_layout, param_schema)
@@ -281,10 +290,10 @@ def build_recovery_transfer_handle(
         _validate_state_key_schedule(state_keys, rank, param_schema, new_index)
     local_targets = (
         _allocate_local_targets(state_keys, rank, device, param_schema, new_index)
-        if allocate_local_targets and rank in context.new_layout.active_ranks
+        if not bounded_waves and allocate_local_targets and rank in context.new_layout.active_ranks
         else {}
     )
-    if local_targets:
+    if allocate_local_targets and rank in context.new_layout.active_ranks:
         _validate_target_coverage(context.plan, state_keys, rank, param_schema, new_index)
 
     if torch.cuda.is_available() and device.type == "cuda":
@@ -303,8 +312,13 @@ def build_recovery_transfer_handle(
         old_ownership_index=old_index,
         new_ownership_index=new_index,
         local_targets=local_targets,
-        report=_planned_recovery_report(context, state_keys, param_schema),
+        report=_planned_recovery_report(
+            context, state_keys, param_schema,
+            wave_bytes=_recovery_wave_settings()[0] if bounded_waves else 0,
+        ),
         recovery_stream=recovery_stream,
+        bounded_waves=bounded_waves,
+        retire_source=retire_source,
     )
 
 
@@ -407,6 +421,20 @@ def launch_async_segments(
         for segment in handle.context.plan.segments:
             indexed.setdefault((segment.semantic_id, segment.source_class), []).append(segment)
         handle._segment_index = {key_: tuple(value) for key_, value in indexed.items()}
+    if handle.bounded_waves:
+        if sync_waves:
+            raise ValueError("bounded per-rank waves cannot also use legacy Store alignment")
+        if handle._wait_error is not None:
+            raise handle._wait_error
+        handle._wait_complete = False
+        try:
+            with stream_context:
+                _bounded_phase(handle, requested, wave_max_bytes)
+        except BaseException as exc:
+            handle._wait_error = exc
+            raise
+        handle.launched_source_classes.update(requested)
+        return
     with stream_context:
         # Batched submission in waves (see RECOVERY_WAVE_MAX_OPS). Every rank
         # walks the same global (key, segment) order and accounts every
@@ -515,6 +543,149 @@ def launch_async_segments(
                 handle.requests.extend(requests)
     handle.launched_source_classes.update(requested)
     handle._wait_complete = False
+
+
+def _bounded_view(tensor, entry, segment, part, row, rows):
+    """Select the same logical rectangle at either endpoint, without packing the shard."""
+    axis = segment.partition_dim
+    if axis is not None:
+        offset = segment.reduced_axis_offset - entry.reduced_range()[0]
+        start = _physical_axis_start(entry, offset, part)
+        tensor = tensor.narrow(axis, start, segment.reduced_axis_length)
+    return tensor.narrow(0, row, rows)
+
+
+def _drain_local_wave(handle, pieces, release):
+    """One local wave. No subsequent device allocation until transport is fenced."""
+    ops, unpack = [], []
+    staging = 0
+    rank = handle.rank
+    for key, segment, part, row, rows in pieces:
+        sid = key.semantic_id
+        src, dst = segment.source_rank, segment.target_rank
+        if rank == src:
+            source = handle.local_source_tensors[key]
+            old = handle.old_ownership_index[sid, rank]
+            view = _bounded_view(source, old, segment, part, row, rows)
+        if rank == dst:
+            entry = handle.new_ownership_index[sid, rank]
+            if key not in handle.local_targets:
+                shape = local_shard_shape(handle.param_schema[sid], entry)
+                handle.local_targets[key] = torch.empty(shape, dtype=key.dtype, device=handle.device)
+            target = _bounded_view(handle.local_targets[key], entry, segment, part, row, rows)
+        if src == dst:
+            target.copy_(view)
+            continue
+        if handle.context.recovery_group is None or not dist.is_initialized():
+            raise RuntimeError("distributed recovery P2P requires an initialized recovery group")
+        if rank == src:
+            payload = view.contiguous()
+            if not view.is_contiguous():
+                staging += payload.numel() * payload.element_size()
+            op, peer = dist.isend, dst
+        else:
+            if target.is_contiguous():
+                payload = target
+            else:
+                payload = torch.empty(target.shape, dtype=key.dtype, device=handle.device)
+                unpack.append((target, payload))
+                staging += payload.numel() * payload.element_size()
+            op, peer = dist.irecv, src
+        ops.append(dist.P2POp(op, payload, nonuniform_parallel_distributed_rank(peer),
+                             handle.context.recovery_group))
+    # The function scope pins all views until the backend streams and unpack copies finish.
+    if pieces:
+        _wait_recovery_requests(dist.batch_isend_irecv(ops) if ops else [], handle.device)
+        for target, payload in unpack:
+            target.copy_(payload)
+        if unpack and handle.recovery_stream is not None:
+            handle.recovery_stream.synchronize()
+        handle.drained_waves += 1
+        handle.max_staging_bytes = max(handle.max_staging_bytes, staging)
+    for key in release:
+        del handle.local_source_tensors[key]
+
+
+def _bounded_rows(seg, limit, itemsize):
+    shape = list(seg.logical_shape)
+    if seg.partition_dim is not None:
+        shape[seg.partition_dim] = seg.reduced_axis_length
+    width = _shape_numel(shape[1:])
+    block = min(limit // itemsize, RECOVERY_CHUNK_NUMEL) // width
+    if block < 1:
+        raise ValueError("one recovery tensor row exceeds the wave budget")
+    return shape[0], width, block
+
+
+def _bounded_phase(handle, requested, limit):
+    """Cut identical waves from the global schedule, charging BOTH endpoints per piece.
+
+    Ranks skip disjoint waves. Each incident wave drains before the next one,
+    without introducing a Store barrier across hundreds of unrelated ranks.
+    """
+    rank = handle.rank
+    handle.drained_waves = handle.max_staging_bytes = handle.reused_self_bytes = 0
+    future = set()
+    if handle.retire_source:
+        needed = set()
+        for seg in handle.context.plan.segments:
+            if seg.source_rank != rank or seg.source_class in handle.launched_source_classes:
+                continue
+            needed.add(seg.semantic_id)
+            if seg.source_class not in requested:
+                future.add(seg.semantic_id)
+        for key in tuple(handle.local_source_tensors):
+            if key.semantic_id not in needed:
+                del handle.local_source_tensors[key]
+
+    loads, pieces, release = {}, [], []
+    count = 0
+    for key in handle.state_keys:
+        sid = key.semantic_id
+        itemsize = key.dtype.itemsize
+        for kind in sorted(requested):
+            for seg in handle._segment_index.get((sid, kind), ()):
+                src, dst = seg.source_rank, seg.target_rank
+                local = rank == src or rank == dst
+                if local:
+                    handle.phase_has_local_work = True
+                if src == dst:
+                    if not local:
+                        continue
+                    old = handle.old_ownership_index[sid, rank]
+                    new = handle.new_ownership_index[sid, rank]
+                    if (handle.retire_source and old.reduced_range() == new.reduced_range()
+                            and new.reduced_range() == (seg.reduced_axis_offset,
+                                                        seg.reduced_axis_offset + seg.reduced_axis_length)):
+                        handle.local_targets[key] = handle.local_source_tensors[key]
+                        handle.reused_self_bytes += handle.local_targets[key].numel() * itemsize
+                        continue
+                    # Partial SELF is a direct strided copy; it does not affect wire order.
+                    shape = _segment_payload_shape(seg)
+                    rows = seg.reduced_axis_length if seg.partition_dim == 0 else shape[0]
+                    for part in range(seg.partition_stride):
+                        pieces.append((key, seg, part, 0, rows))
+                    continue
+                height, width, block = _bounded_rows(seg, limit, itemsize)
+                for part in range(seg.partition_stride):
+                    for row in range(0, height, block):
+                        rows = min(block, height - row)
+                        size = rows * width * itemsize
+                        if (count == RECOVERY_WAVE_MAX_OPS or loads.get(src, 0) + size > limit
+                                or loads.get(dst, 0) + size > limit):
+                            _drain_local_wave(handle, pieces, release)
+                            loads, pieces, release = {}, [], []
+                            count = 0
+                        loads[src] = loads.get(src, 0) + size
+                        loads[dst] = loads.get(dst, 0) + size
+                        count += 1
+                        if local:
+                            pieces.append((key, seg, part, row, rows))
+        # A shard can feed multiple peers and both phases. Drop it only after
+        # its final reader has passed the device fence, never on submission.
+        if handle.retire_source and sid not in future and key in handle.local_source_tensors:
+            release.append(key)
+    _drain_local_wave(handle, pieces, release)
 
 
 def _log_recovery_wave(event: str, context: dict[str, Any], **fields: Any) -> None:
@@ -943,6 +1114,8 @@ def _planned_recovery_report(
     context: RecoveryContext,
     state_keys: tuple[RecoveryStateKey, ...],
     param_schema: Mapping[ParameterSemanticId, ParameterSpec],
+    *,
+    wave_bytes: int = 0,
 ) -> RecoveryReport:
     bytes_moved = 0
     chunks_moved = 0
@@ -957,7 +1130,11 @@ def _planned_recovery_report(
         for segment in by_semantic.get(key.semantic_id, ()):
             moved = segment.reduced_axis_length * tail_numel
             bytes_moved += moved * dtype_size
-            chunks_moved += _ceil_div(moved, RECOVERY_CHUNK_NUMEL)
+            if wave_bytes:
+                rows, _, block = _bounded_rows(segment, wave_bytes, dtype_size)
+                chunks_moved += segment.partition_stride * _ceil_div(rows, block)
+            else:
+                chunks_moved += _ceil_div(moved, RECOVERY_CHUNK_NUMEL)
     return RecoveryReport(
         bytes_moved=bytes_moved,
         chunks_moved=chunks_moved,

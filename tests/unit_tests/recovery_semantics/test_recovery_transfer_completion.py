@@ -158,6 +158,65 @@ def test_full_shard_aliases_preserve_wire_order_and_partial_slices(transfer, axi
     assert transfer._extract_segment_payload(segment, entry, transposed).is_contiguous()
 
 
+@pytest.mark.parametrize("axis,stride", [(0, 1), (0, 2), (1, 1), (1, 2)])
+def test_bounded_fragment_order_and_host_fence(monkeypatch, transfer, device_runtime, axis, stride):
+    # 32 bytes is one row of the logical tensor. Every wire segment exceeds a wave.
+    monkeypatch.setattr(transfer, "_recovery_wave_settings", lambda: (32, False))
+    sender = make_handle(transfer, device_runtime.device, rank=3, partition_dim=axis, stride=stride)
+    receiver = make_handle(transfer, device_runtime.device, partition_dim=axis, stride=stride)
+    receiver.local_targets.clear()
+    receiver.retire_source = True
+    receiver.bounded_waves = sender.bounded_waves = True
+    for handle in (sender, receiver):
+        for tensor in handle.local_source_tensors.values():
+            tensor.copy_(torch.arange(tensor.numel()).view_as(tensor) + handle.rank * 100)
+    a = next(iter(receiver.local_source_tensors.values()))
+    b = next(iter(sender.local_source_tensors.values()))
+    expected = torch.cat([t for pair in zip(a.chunk(stride, axis), b.chunk(stride, axis))
+                          for t in pair], dim=axis)
+    wire = []
+
+    def batch(ops):
+        assert not device_runtime.pending
+        assert sum(op.tensor.numel() * op.tensor.element_size() for op in ops) <= 32
+        for op in ops:
+            if op.op == transfer.dist.isend:
+                device_runtime.pending.append(lambda t=op.tensor: wire.append(t.clone()))
+            else:
+                device_runtime.pending.append(lambda t=op.tensor: t.copy_(wire.pop(0)))
+        return []
+
+    monkeypatch.setattr(transfer.dist, "batch_isend_irecv", batch)
+    for handle in (sender, receiver):
+        transfer.launch_async_segments(handle, {transfer.DONOR})
+        handle.wait()
+    assert sender.local_source_tensors and receiver.local_source_tensors
+    assert receiver.drained_waves > 1 and receiver.max_staging_bytes <= 32
+    if axis == 1:
+        assert receiver.max_staging_bytes > 0
+    transfer.launch_async_segments(receiver, {transfer.SELF, transfer.INTRA_REPLICA})
+    receiver.wait()
+    assert not receiver.local_source_tensors and not device_runtime.pending and not wire
+    assert len(receiver.local_targets) == 4
+    for target in receiver.local_targets.values():
+        torch.testing.assert_close(target, expected)
+
+
+def test_bounded_failed_wave_keeps_unsent_source(monkeypatch, transfer, device_runtime):
+    handle = make_handle(transfer, device_runtime.device, rank=3)
+    handle.retire_source = handle.bounded_waves = True
+
+    def fail(device):
+        raise RuntimeError("wave failed")
+
+    monkeypatch.setattr(torch.cuda, "synchronize", fail)
+    with pytest.raises(RuntimeError, match="wave failed"):
+        transfer.launch_async_segments(handle, {transfer.DONOR})
+    assert handle.local_source_tensors and not handle._wait_complete
+    with pytest.raises(RuntimeError, match="wave failed"):
+        handle.wait()
+
+
 def test_donor_keeps_send_buffers_until_device_completion(monkeypatch, transfer, device_runtime):
     handle = make_handle(transfer, device_runtime.device, rank=3)
     transfer.launch_async_segments(handle, {transfer.DONOR})

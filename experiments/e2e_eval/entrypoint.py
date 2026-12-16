@@ -14,8 +14,8 @@ import sys
 import time
 from pathlib import Path
 
-from config import (ATOMIC, DATA, P3_MODES, ROOT, TOKENIZER, cyclic_samples,
-                    read_json, validate_train_argv, write_json)
+from config import (ATOMIC, DATA, P3_MODES, ROOT, SPLIT_T0, TOKENIZER,
+                    cyclic_samples, read_json, validate_train_argv, write_json)
 from nfs import publish_marker
 
 
@@ -143,7 +143,22 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
     faults = {e["iteration"]: e for e in spec["faults"] if e["event_id"] >= attempt["next_event"]}
     first = True
     cyclic = cyclic_samples(spec)
-    measure_dp = cyclic and (spec["mode"] == "t0-14b" or spec["case_id"].startswith("T4-"))
+    t0 = spec["mode"] in ("t0-14b", *SPLIT_T0)
+    measure_dp = cyclic and (t0 or spec["case_id"].startswith("T4-"))
+    if spec["mode"] in SPLIT_T0:
+        import torch.distributed as c10d
+
+        split_calls = 0
+        original_split = c10d.split_group
+
+        @functools.wraps(original_split)
+        def count_split(*args, **kwargs):
+            nonlocal split_calls
+            group = original_split(*args, **kwargs)
+            split_calls += 1
+            return group
+
+        c10d.split_group = count_split
     diagnostics = None
     donor = None
     chain = None
@@ -257,7 +272,16 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                 write_json(Path(spec["output_dir"]) / "evidence.json", evidence)
             if chain:
                 chain.setup(effective)
+            if chain or t0:
                 record_hbm(recorder, "training_ready", iteration)
+            if spec["mode"] in SPLIT_T0:
+                c10d.split_group = original_split
+                world_bound = c10d.group.WORLD.bound_device_id is not None
+                actual = os.environ["NU_DISABLE_SPLIT_GROUP"]
+                recorder.emit("split_policy", disabled=actual, world_bound=world_bound, split_calls=split_calls)
+                if (actual != SPLIT_T0[spec["mode"]] or world_bound != (actual == "0")
+                        or bool(split_calls) != (actual == "0")):
+                    raise ValueError("split policy or observed group creation differs from paired t0")
             pending["previous_commit"] = time.perf_counter()
             ready_metrics = {}
             if spec.get("mode") in P3_MODES:
@@ -393,9 +417,9 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                           peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                           **({"peak_reserved_bytes": torch.cuda.max_memory_reserved()}
                              if spec.get("mode") in P3_MODES or chain else {}))
+            if (chain and pending["fault"]) or ((chain or t0) and iteration == 20):
+                record_hbm(recorder, "commit", iteration)
             if chain:
-                if iteration == 20 or pending["fault"]:
-                    record_hbm(recorder, "commit", iteration)
                 chain.commit(state, pending.pop("chain_state"), pending["previous_commit"], now)
             elif cyclic:
                 torch.cuda.reset_peak_memory_stats()
@@ -485,6 +509,11 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                 completed = wait()
                 if chain:
                     record_hbm(recorder, phase + "_drained", pending["fault_iteration"] + 1)
+                    if getattr(handle, "bounded_waves", False):
+                        recorder.emit("recovery_waves", phase=phase, iteration=pending["fault_iteration"] + 1,
+                                      drained_waves=handle.drained_waves, max_staging_bytes=handle.max_staging_bytes,
+                                      reused_self_bytes=handle.reused_self_bytes, retire_source=handle.retire_source,
+                                      remaining_source_keys=len(handle.local_source_tensors))
                 recorder.emit(
                     "transfer_end", iteration=pending["fault_iteration"], duration_s=time.perf_counter() - start,
                     local_work=getattr(handle, "phase_has_local_work", True), launch_wall_ns=launch_wall_ns,
@@ -533,11 +562,13 @@ def main() -> None:
     effective_env = {k: os.environ.get(k) for k in spec["env"]}
     if effective_env != spec["env"]:
         raise ValueError("worker environment differs from spec")
-    if spec["mode"] == ATOMIC:
+    if spec["mode"] in (ATOMIC, "chain", "t0-14b", "reference-14b", *SPLIT_T0):
         if (os.getenv("NCCL_SHM_DISABLE") == "1"
+                or any(os.getenv(key) == "32" for key in ("NCCL_MIN_NCHANNELS", "NCCL_MIN_P2P_NCHANNELS"))
                 or any("expandable_segments:true" in os.getenv(k, "").replace(" ", "").lower()
                        for k in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF"))):
-            raise ValueError("worker environment conflicts with atomic256 recovery settings")
+            raise ValueError("worker environment conflicts with DCU evaluation settings")
+    if spec["mode"] == ATOMIC:
         cache = Path("/tmp") / f"e2e_{spec['config_id'][:16]}_a{attempt['attempt']}_r{rank}"
         for key, name in (("TRITON_CACHE_DIR", "triton"), ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
                           ("TORCH_EXTENSIONS_DIR", "extensions"), ("TORCH_HOME", "torch"),

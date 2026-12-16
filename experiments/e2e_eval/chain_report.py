@@ -402,6 +402,7 @@ def _build(run, table, failure=None):
     if "recovery_margin_bytes" in table:
         report["recovery_margin_bytes"] = table["recovery_margin_bytes"]
         if "recovery_external_bytes" in table:
+            report["recovery_profile"] = table.get("recovery_profile")
             report["recovery_external_bytes"] = table["recovery_external_bytes"]
             report["recovery_limit_bytes"] = table["recovery_limit_bytes"]
     if "interval_s" in table:

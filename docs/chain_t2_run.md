@@ -6,9 +6,29 @@
 
 ## 恢复显存与两节点验证
 
-TP4 链用 63.984375 GiB 设备容量，扣除 1 GiB 安全余量和 32.5 GiB 分配器外预留，得到 30.484375 GiB 恢复上限。后者以 724f6da 的 128 卡 OOM 快照最大差额 32.456 GiB 向上取整，属于暂用估计。NU_PREALLOC_VRAM_GB=36 仍用于稳态预算，未重复扣除。旧 T3 表必须重算。worst_fault_index 表示稳态最紧事件，worst_recovery_fault_index 表示恢复预测峰值事件。Q、R、J 与正式模型配置不变。
+恢复按原始分配规模选历史分配器外占用，容量按 63.984375 GiB，另留 1 GiB。标定来源是历史场景，不能把单次快照解释为所有布局的硬上界。稳态仍用 30.6 GiB，Q、R、J 及注入规则不变。重新生成 T3 表，旧表不可混用。worst_fault_index 指稳态最紧事件，worst_recovery_fault_index 指恢复预测峰值事件。
 
-先单跑 ① 并核验同提交的 SMOKE OK。冒烟保持 8 层、TP4×PP2、GBS256、两次故障和 rank 0 控制面，缩小到 hidden 3072、FFN 12288、24 个注意力头，以在相同恢复门槛下覆盖全局重排和异构重建。该结果只验证功能。随包的 measurements/events.jsonl 中 recovery_hbm 按物理卡记录初始训练就绪、第 20 步、建组、两个搬运阶段（发起前、发起后、等待完成）和恢复提交时的当前 reserved 与驱动 free。比较同卡同阶段的差额，不能用跨卡峰值相减。
+| 卡数 | 外部预留 GiB | 恢复上限 GiB | 历史依据 |
+|---:|---:|---:|---|
+|16|7|55.984|6ab1760 双节点冒烟，TP4 PP2|
+|64|6|56.984|12 月 10 日 smoke-v3，另一次 flex 消融约 28.24|
+|128|31.5|31.484|724f6da，部分 OOM 快照达 32.456|
+|256|36.8|26.184|12 月 11 日两个 255 卡组及 11 个子组|
+
+表内 recovery_profile 记录来源和波大小。每次事件的 hbm_layout 记录源和目标布局指纹、活动卡、DP、单卡最多多卡组数（不含 WORLD）和最多跨节点搬运 peer 数。缺少同规模逐布局配对数据时沿用该规模预留，不从四个历史点推导每组的固定开销。用 t0 和链的 measurements/events.jsonl 中 recovery_hbm 逐卡交叉验证。按同卡同时刻的 capacity − free − reserved 计算，不能拿峰值相减。若实测外部占用加预测恢复峰值再加 1 GiB 超过容量，暂停放大规模，复核对应布局。
+
+同提交先跑 ①，确认两次恢复和 SMOKE OK 后再扩大。冒烟用 8 层、hidden 5120、FFN 17408、40 头、TP4 PP2、GBS256。链式模式下每卡每波最多 32 MiB 网络载荷，逐波等待设备完成、回填后才开下一波。NU_RECOVERY_SYNC_WAVES=0 仅关闭旧的全局 Store 对齐。recovery_waves 记录已排空波数、临时打包峰值、SELF 复用量与剩余源键数。仅重建卡退役旧训练状态，最后一个阶段排空后其剩余源键数应为 0。搬运等待仍计入恢复时间。
+
+## 64 卡 split 对照
+
+在同一干净工作树先检查磁盘和冒烟结果，再执行以下命令。将 RUN_ROOT 替换为 e2e_runs 下不存在的新目录。控制器在同一组 8 台机器上依次以 NU_DISABLE_SPLIT_GROUP=1 和 0 各跑 20 步 t0，无故障、无检查点。预计 18–25 分钟。正式链保持 1。
+
+```bash
+df -h /public/home/qianyj1
+python3 -B scripts/batch4_cluster.py RUN_ROOT --only split64 --world-size 64 --checked-run --build-missing-index --exclude-nodes a14r4n15
+```
+
+核验 RUN_ROOT 下的 split64.tar.gz 及同名 .sha256。split64/comparison.json 的 training_ready 与 commit 分别对应训练就绪和提交第 20 步。正差表示启用 split 后节省显存。检查 WORLD 绑定和实际 split_group 调用，防止只改了环境变量。无故障结果只能说明初始布局，不能直接下调 128 或 256 卡恢复预留。
 
 ## 跨作业拼节点
 

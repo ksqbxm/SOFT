@@ -32,6 +32,7 @@ def bounded_search(source, failed, args, schema, stack, library, budget_ms, hbm,
                             global_uniform=getattr(args, "global_uniform", False),
                             initial_pp=getattr(args, "initial_pp", 8),
                             allow_node0_idle=getattr(args, "allow_node0_idle", False),
+                            bounded_wave_bytes=getattr(args, "bounded_wave_bytes", 0),
                             force_uniform_pp=force_uniform_pp),
         ranks_per_node=stack.qmodel.node_size, materialize_plan=False,
     )
@@ -83,6 +84,7 @@ def main() -> None:
     args = SimpleNamespace(**job["args"])
     args.global_uniform = table.get("global_uniform", False)
     args.initial_pp = table.get("pp", 8)
+    args.bounded_wave_bytes = table.get("recovery_profile", {}).get("wave_mib", 0) * 2**20
     args.allow_node0_idle = table.get("allow_node0_idle", False)
     if "dp_sync" in table:
         args.dp_sync = table["dp_sync"]

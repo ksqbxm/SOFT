@@ -22,6 +22,7 @@ from megatron.core.nonuniform_parallel import get_nonuniform_parallel_logical_ra
 from megatron.core.nonuniform_parallel_layout import (
     NonuniformParallelLayout,
     ParameterSemanticId,
+    rebuild_target_replica_ids,
     semantic_id_for_dense_gpt_parameter_name,
 )
 from megatron.core.nonuniform_parallel_migration import (
@@ -155,6 +156,8 @@ def prepare_recovery_transfer(
     rank: int | None = None,
     device: torch.device | None = None,
     allocate_local_targets: bool = True,
+    retire_source: bool = False,
+    bounded_waves: bool = False,
     previous_iteration_skipped: bool = False,
 ) -> RecoveryTransferHandle:
     """Symmetrically derive metadata and prepare one asynchronous transfer.
@@ -169,6 +172,15 @@ def prepare_recovery_transfer(
     if decision.action is not RecoveryAction.RECONFIGURE:
         raise ValueError("asynchronous recovery transfer requires a RECONFIGURE decision")
     rank = get_nonuniform_parallel_logical_rank() if rank is None else rank
+    if retire_source and (
+        not bounded_waves
+        or not allocate_local_targets
+        or source_runtime is None
+        or source_runtime is target_runtime
+        or decision.target_layout.stage_rank(rank).replica_id
+        not in rebuild_target_replica_ids(decision.source_layout, decision.target_layout)
+    ):
+        raise ValueError("only a rebuilding rank with bounded waves can retire its source")
     source_chunks = _as_model_list(source_model)
     source_raw_chunks = [_unwrap_ddp_wrapped_model_chunk(chunk) for chunk in source_chunks]
     source_mapper = _resolve_semantic_id_for_param_name(None, runtime=source_runtime)
@@ -208,6 +220,10 @@ def prepare_recovery_transfer(
     optimizer_state_metadata = _gather_optimizer_state_metadata(
         local_optimizer_state_metadata, context=context
     )
+    if retire_source:
+        _retire_transfer_source(
+            source_chunks, source_optimizer, source_runtime, source_records, local_source_tensors
+        )
     handle = build_recovery_transfer_handle(
         context=context,
         param_schema=param_schema,
@@ -217,9 +233,66 @@ def prepare_recovery_transfer(
         rank=rank,
         device=device,
         allocate_local_targets=allocate_local_targets,
+        retire_source=retire_source,
+        bounded_waves=bounded_waves,
     )
     connect_recovery_peers(handle)
     return handle
+
+
+def _retire_transfer_source(
+    chunks: Sequence[torch.nn.Module],
+    optimizer: Any,
+    runtime: Any,
+    records: Sequence[_LocalParameterRecord],
+    sources: Mapping[RecoveryStateKey, torch.Tensor],
+) -> None:
+    """Make detached source shards the owners after a validated, irreversible recovery cut.
+
+    The old modules can outlive this function in train/pretrain and hook closures.
+    Rebind their tensors to empty storage, never resize storage shared with a send
+    or SELF target. A failure beyond this point must terminate the chain.
+    """
+    old = _resolve_float16_optimizer(optimizer)
+    params = [p for chunk in chunks for p in chunk.parameters()]
+    if not sources or set(params) != {record.param for record in records}:
+        raise RuntimeError("cannot retire a model with unmapped parameters")
+    masters = [p for group in old.optimizer.param_groups for p in group["params"]]
+    slots = [
+        value for state in old.optimizer.state.values() for value in state.values()
+        if torch.is_tensor(value) and value.ndim
+    ]
+    owners = set(params + masters + slots)
+    storage = {t.untyped_storage().data_ptr() for t in sources.values()}
+    if any(t.requires_grad or t in owners for t in sources.values()):
+        raise RuntimeError("recovery sources must be detached from retired tensor objects")
+    if any(t.untyped_storage().data_ptr() not in storage for t in owners):
+        raise RuntimeError("cannot retire uncaptured parameter or optimizer storage")
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    runtime.release_grad_sync_plan()  # Reject pending bucket work before dropping any hooks.
+    _clear_old_wrapper_references(chunks)
+    for chunk in chunks:
+        _clear_te_weight_tensor_refs(chunk)
+        for module in chunk.modules():
+            if torch.is_tensor(getattr(module, "input_tensor", None)):
+                module.input_tensor = None
+            for name in ("embedding_activation_buffer", "grad_output_buffer"):
+                buffer = getattr(module, name, None)
+                if isinstance(buffer, list):
+                    buffer.clear()
+    with torch.no_grad():
+        for tensor in owners:
+            _clear_stale_parameter_references(tensor)
+            tensor.set_(tensor.new_empty(0))
+    old.optimizer.state.clear()
+    old.optimizer.param_groups.clear()
+    old.float16_groups.clear()
+    old.fp32_from_float16_groups.clear()
+    old.fp32_from_fp32_groups.clear()
+    for owner in (optimizer, old):
+        if hasattr(owner, "model_chunks"):
+            owner.model_chunks = []
 
 
 def land_recovered_model_optimizer(

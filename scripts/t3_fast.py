@@ -10,10 +10,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from experiments.e2e_eval.config import (CHAIN_EXTERNAL_BYTES,
-                                         CHAIN_SMOKE_MODEL, ENV, MODELS,
-                                         RECOVERY_PROBE_ENV, digest, layout,
-                                         rank_mapping, read_json, write_json)
+from experiments.e2e_eval.config import (CHAIN_SMOKE_MODEL, ENV, MODELS,
+                                         RECOVERY_PROBE_ENV, chain_hbm_profile,
+                                         digest, layout, rank_mapping,
+                                         read_json, write_json)
 from experiments.e2e_eval.dp_exposure import validate_dp_sync
 from experiments.e2e_eval.faults.gen_sequences import (FROZEN, V2,
                                                        read_sequence,
@@ -83,9 +83,11 @@ def load_path(root: Path, name: str, mtti: int, library: Path | None) -> dict:
         validate_dp_sync(table["dp_sync"], 256 if name in SCALE else trace["world_size"])
     if digest(table["dp_sync"]) != summary["dp_sync_digest"]:
         raise ValueError("wrong t0 DP calibration")
-    if (table["hardware_bytes"] != 68_702_699_520 or table.get("recovery_margin_bytes") != 2**30
-            or table.get("recovery_external_bytes") != CHAIN_EXTERNAL_BYTES
-            or table.get("recovery_limit_bytes") != table["hardware_bytes"] - CHAIN_EXTERNAL_BYTES - 2**30
+    profile = chain_hbm_profile(trace["world_size"])
+    external = profile["reserve_bytes"]
+    if (table.get("recovery_profile") != profile or table["hardware_bytes"] != 68_702_699_520 or table.get("recovery_margin_bytes") != 2**30
+            or table.get("recovery_external_bytes") != external
+            or table.get("recovery_limit_bytes") != table["hardware_bytes"] - external - 2**30
             or (not smoke and table["provenance"].get("dp_gradient_sync") != "peak_bytes_ring")):
         raise ValueError("regenerate T3 with candidate recovery limits and measured DP sync")
     if any(table.get(k) != v for k, v in expected.items()):
@@ -106,7 +108,7 @@ def load_path(root: Path, name: str, mtti: int, library: Path | None) -> dict:
                 or sum(r["num_microbatches"] for r in row["layout"]["replicas"]) != gbs
                 or row["rank_mapping"] != rank_mapping(row["layout"], trace["world_size"])
                 or row["predicted_peak_bytes"] > 29.6 * 2**30
-                or row["recovery_headroom_bytes"] != (table["hardware_bytes"] - CHAIN_EXTERNAL_BYTES
+                or row["recovery_headroom_bytes"] != (table["hardware_bytes"] - external
                                                       - row["predicted_recovery_peak_bytes"])
                 or not 0 < row["predicted_recovery_peak_bytes"] <= table["recovery_limit_bytes"]):
             raise ValueError(f"T3 gate failed at event {original['fault_index']}")

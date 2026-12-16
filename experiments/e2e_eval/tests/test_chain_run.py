@@ -25,9 +25,10 @@ def test_two_node_launch_preview(tmp_path, monkeypatch):
     assert argv[argv.index("--global-batch-size")+1] == "256"
     assert argv[argv.index("--make-vocab-size-divisible-by")+1] == "256"
     assert argv[argv.index("--train-iters")+1] == "38"
-    assert argv[argv.index("--hidden-size")+1] == "3072"
-    assert argv[argv.index("--num-attention-heads")+1] == "24"
-    assert argv[argv.index("--ffn-hidden-size")+1] == "12288"
+    assert argv[argv.index("--hidden-size")+1] == "5120"
+    assert argv[argv.index("--num-attention-heads")+1] == "40"
+    assert argv[argv.index("--ffn-hidden-size")+1] == "17408"
+    assert preview["environment"]["NU_RECOVERY_WAVE_MB"] == "32"
     assert "SOFT_CHAIN_NODE0_RECEIPT" in preview["environment"]
     assert "--nonuniform-parallel-prototype-elastic-config" in argv
     assert not any("profile" in arg or "timing-log" in arg for arg in argv)

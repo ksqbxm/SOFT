@@ -53,6 +53,7 @@ class SearchConfig:
     initial_pp: int = 8
     allow_node0_idle: bool = False
     force_uniform_pp: int | None = None
+    bounded_wave_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -328,6 +329,61 @@ class RecoverySearch:
                 or (sid.component in ("output", "final_norm") and hi == self.source.num_layers)
             )
         return self._stage_params[key]
+
+    def _streamed_peak(self, candidate, old_state, wave_bytes):
+        """Chain workers retire sources after the final reader, before model setup.
+
+        Allow the entire old and target parameter state to coexist during transport,
+        except exact SELF aliases. No credit for the order of partial releases. Keep
+        the full 18 B/parameter installation allowance for optimizer variants.
+        """
+        plan, weights = self._plan_for(candidate.layout)
+        target_tp = {r: s.tp_size for rep in candidate.layout.replicas
+                     for s in rep.stages for r in s.tp_ranks}
+        aliases, peers = {}, {}
+        for seg in plan.segments:
+            src, dst = seg.source_rank, seg.target_rank
+            if src != dst:
+                continue
+            axis = seg.partition_dim
+            if axis is None or (self._source_tp[src] == target_tp[dst] and
+                    seg.reduced_axis_length * seg.partition_stride * target_tp[dst] == seg.logical_shape[axis]):
+                n = segment_bytes(seg) * weights.get(seg.semantic_id, 1)
+                aliases[src] = aliases.get(src, 0) + n
+        for src, dst in plan.source_pairs:
+            peers.setdefault(src, set()).add(dst)
+            peers.setdefault(dst, set()).add(src)
+        peak, winners, components = -1, [], {}
+        for replica in candidate.layout.replicas:
+            rebuilt = replica.replica_id not in candidate.healthy_ids
+            for stage in replica.stages:
+                steady = math.ceil(self.checker.estimate_bytes(stage, replica))
+                params = self._local_params(stage) if rebuilt else 0
+                install, targets = params * 18, params * 14
+                for rank in stage.tp_ranks:
+                    prior = old_state[rank]
+                    retained = prior // 18 * 14 if rebuilt else prior
+                    scratch = wave_bytes if rank in peers else 0
+                    reused = aliases.get(rank, 0)
+                    transfer = retained + targets - reused + scratch
+                    size = max(steady, prior, transfer, targets + install)
+                    if size < peak:
+                        continue
+                    if size > peak:
+                        peak, winners = size, []
+                    if not winners or rank < first:
+                        first = rank
+                        components = dict(peak_bytes=size, old_state_bytes=prior,
+                                          source_after_grad_release_bytes=retained,
+                                          new_state_bytes=install, transfer_targets_bytes=targets,
+                                          transfer_buffers_bytes=scratch, self_alias_bytes=reused,
+                                          transfer_peak_bytes=transfer, install_peak_bytes=targets + install,
+                                          steady_bytes=steady)
+                    winners.append(rank)
+        components["max_cross_node_peers"] = max(
+            (sum(p // 8 != rank // 8 for p in ps) for rank, ps in peers.items()), default=0)
+        return dict(predicted_recovery_peak_bytes=peak, recovery_peak_ranks=sorted(winners),
+                    recovery_peak_components=components)
 
     def _recovery_peak(self, candidate, old_state):
         """Bound co-resident bytes per rank using the cached, layer-folded migration.
@@ -699,7 +755,8 @@ class RecoverySearch:
             # prune the lower-ranked feasible candidates behind it.
             recovery = {}
             if config.recovery_limit_bytes is not None:
-                recovery = self._recovery_peak(evaluated, old_state)
+                recovery = (self._streamed_peak(evaluated, old_state, config.bounded_wave_bytes)
+                            if config.bounded_wave_bytes else self._recovery_peak(evaluated, old_state))
                 transient = recovery["predicted_recovery_peak_bytes"]
                 if transient > config.recovery_limit_bytes:
                     outcome.recovery_filtered += 1

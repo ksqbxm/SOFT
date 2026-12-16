@@ -82,12 +82,20 @@ def test_smoke_two_rebuilds_and_payload_bounds(tmp_path, monkeypatch):
         components = row["recovery_peak_components"]
         wire = max(sum(phase.get(rank, {}).values()) for phase in traffic.values())
         assert 0 <= components["transfer_buffers_bytes"] <= wire
-        expected = components["old_state_bytes"] + components["transfer_targets_bytes"] + max(
-            components["new_state_bytes"], components["transfer_buffers_bytes"])
+        assert components["transfer_buffers_bytes"] == 32 * 2**20
+        assert components["source_after_grad_release_bytes"] == components["old_state_bytes"] // 18 * 14
+        assert components["self_alias_bytes"] > 0
+        assert components["transfer_peak_bytes"] == (
+            components["source_after_grad_release_bytes"] + components["transfer_targets_bytes"]
+            - components["self_alias_bytes"] + components["transfer_buffers_bytes"])
+        expected = max(components["old_state_bytes"], components["steady_bytes"],
+                       components["transfer_peak_bytes"], components["install_peak_bytes"])
         assert row["predicted_recovery_peak_bytes"] == expected > row["predicted_peak_bytes"]
-        assert table["recovery_external_bytes"] == 65 * 2**29
-        assert row["recovery_headroom_bytes"] == cp.HARDWARE_BYTES - cp.CHAIN_EXTERNAL_BYTES - expected
-        assert table["recovery_limit_bytes"] == cp.HARDWARE_BYTES - cp.CHAIN_EXTERNAL_BYTES - cp.GIB
+        assert table["recovery_external_bytes"] == 7 * cp.GIB
+        assert row["recovery_headroom_bytes"] == cp.HARDWARE_BYTES - 7 * cp.GIB - expected
+        assert table["recovery_limit_bytes"] == cp.HARDWARE_BYTES - 8 * cp.GIB
+        assert row["hbm_layout"]["target_digest"] == cp.digest(row["layout"])
+        assert row["hbm_layout"]["max_cross_node_peers"] > 0
         source = target
     # Steady and transient maxima may be on different events.
     first, second = table["events"]
@@ -162,7 +170,10 @@ def test_scale_replays_one_frozen_fault_at_each_world_size(tmp_path, monkeypatch
         assert all(rep.num_microbatches == 1024 // table["dp"] for rep in source.replicas)
         row, = table["events"]
         assert table["provenance"]["dp_gradient_sync"] == "peak_bytes_ring"
-        assert table["recovery_limit_bytes"] == cp.HARDWARE_BYTES - 2**30 - cp.CHAIN_EXTERNAL_BYTES
+        reserved = round({64: 6, 128: 31.5, 256: 36.8}[world] * cp.GIB)
+        assert table["recovery_limit_bytes"] == cp.HARDWARE_BYTES - cp.GIB - reserved
+        assert table["recovery_profile"]["world_size"] == world
+        assert row["hbm_layout"]["reserve_bytes"] == reserved
         assert table["dp_sync"] == evidence
         dp = len(row["microbatches"])
         peak = row["dp_gradient"]["max_grad_bytes"]

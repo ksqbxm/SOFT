@@ -51,7 +51,7 @@ ABORT = ("control", "parallel-abort", "defer-abort", "parallel-defer-abort")
 PHASE_A = ("groups", "c5", "s15", "b7")
 COMPARISONS = {"baseline32": 4, "prod32": 4, "prod64": 8, "pin-resihp": 4, "pin-top1": 4}
 CHAIN_PARTS = {"cal14": 2, "sync14": 4, "node0-check": 2, "t3-14b": 1, "p3-cpu": 1, "p3-pp4": 32, "p3-pp8": 32,
-               "t0-14b": 32, "reference-14b": 16}
+               "t0-14b": 32, "reference-14b": 16, "split64": 8}
 NODE_COUNTS = dict(groups=8, c5=8, s15=4, b7=4, calibration=2, **COMPARISONS, **CHAIN_PARTS)
 
 
@@ -485,16 +485,18 @@ def main():
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--checked-run", action="store_true")
     args = parser.parse_args()
-    if args.only in (("t0-14b",), ("reference-14b",)):
+    if "split64" in args.only and (args.only != ("split64",) or args.world_size != 64 or args.calibration_root):
+        parser.error("run --only split64 --world-size 64 alone without a calibration library")
+    if args.only in (("t0-14b",), ("reference-14b",), ("split64",)):
         args.jobs = allocation_pool.requested_jobs(args, dry=args.dry_run)
         args.jobid = args.jobs[0]
         if args.estimate_minutes is None:
-            args.estimate_minutes = 12 if args.only == ("t0-14b",) else {64: 30, 128: 45}.get(args.world_size, 45)
+            args.estimate_minutes = {"t0-14b": 12, "split64": 25}.get(args.only[0], 30 if args.world_size == 64 else 45)
     elif args.jobids is not None or args.t0_source or args.exclude_nodes:
-        parser.error("--jobids, --exclude-nodes and --t0-source require t0-14b or reference-14b")
+        parser.error("--jobids, --exclude-nodes and --t0-source require t0-14b, reference-14b or split64")
     else:
         args.jobid = args.jobid or os.getenv("SLURM_JOB_ID")
-    if args.world_size != 256 and args.only not in (("t0-14b",), ("reference-14b",)):
+    if args.world_size != 256 and args.only not in (("t0-14b",), ("reference-14b",), ("split64",)):
         parser.error("--world-size selects one t0-14b or reference-14b run")
     if "reference-14b" in args.only and args.world_size == 256:
         parser.error("reference-14b requires --world-size 64 or 128")
@@ -572,7 +574,7 @@ def dataset_preflight(suite, parts):
             print("Checking CPU imports", entry, log, flush=True)
             suite.step(1, log, "scripts/cpu_import_smoke.py", entry, env=CPU_ENV, timeout=300)
     if {"c5", "b7", "s15", "calibration", "cal14", "sync14", "p3-pp4", "p3-pp8",
-        *NO_FAULT_14B, *COMPARISONS}.intersection(parts):
+        "split64", *NO_FAULT_14B, *COMPARISONS}.intersection(parts):
         log = suite.root / "preflight" / "helpers.log"
         print("Checking dataset helpers in the training image", log, flush=True)
         suite.step(1, log, "experiments/e2e_eval/dataset_helpers.py")
@@ -605,6 +607,10 @@ def run_part(suite, part):
         suite.collect("calibration", suite.calibration)
     elif part == "cal14":
         suite.collect(part, suite.calibration, part)
+    elif part == "split64":
+        from scripts.split64 import collect
+
+        suite.collect(part, collect, suite)
     elif part == "sync14":
         from scripts.sync14_probe import collect
 

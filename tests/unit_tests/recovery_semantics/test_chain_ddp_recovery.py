@@ -7,16 +7,17 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.distributed as dist
+from experiments.e2e_eval import chain_planner as cp
+from hcu_megatron.features_manager.nonuniform import chain_table as chain
+
 from megatron.core import nonuniform_parallel_recovery_landing as landing
 from megatron.core import nonuniform_parallel_recovery_transfer as transfer
 from megatron.core.distributed import param_and_grad_buffer
 from megatron.core.distributed.distributed_data_parallel import (
-    DistributedDataParallel, DistributedDataParallelConfig)
-from megatron.core.nonuniform_parallel_layout import (NonuniformParallelLayout,
-                                                      ParameterSemanticId)
-
-from experiments.e2e_eval import chain_planner as cp
-from hcu_megatron.features_manager.nonuniform import chain_table as chain
+    DistributedDataParallel,
+    DistributedDataParallelConfig,
+)
+from megatron.core.nonuniform_parallel_layout import NonuniformParallelLayout, ParameterSemanticId
 from scripts import t3_fast
 
 
@@ -65,8 +66,61 @@ def _train(model, optimizer, count):
     return calls
 
 
+def _storage_weakref(tensor):
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    return StorageWeakRef(tensor.untyped_storage())
+
+
+def test_detached_shards_outlive_owner_but_not_last_use(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    module = torch.nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
+    param = module.weight
+    param.main_grad = torch.ones_like(param, dtype=torch.float32)
+    master = torch.nn.Parameter(param.detach().float())
+    master.grad = param.main_grad
+    param.main_param = master
+    module.input_tensor = torch.ones(3)
+    module.embedding_activation_buffer = [torch.ones(3)]
+    module.grad_output_buffer = [torch.ones(3)]
+    old = object.__new__(landing.Float16OptimizerWithFloat16Params)
+    old.float16_groups = [[param]]
+    old.fp32_from_float16_groups = [[master]]
+    old.fp32_from_fp32_groups = [[]]
+    old.optimizer = torch.optim.Adam([master])
+    old.optimizer.step()
+    state = old.optimizer.state[master]
+    owners = [param, master, state["exp_avg"], state["exp_avg_sq"]]
+    expected = [t.detach().clone() for t in owners]
+    sources = {i: t.detach() for i, t in enumerate(owners)}
+    refs = [_storage_weakref(t) for t in owners]
+    grad = _storage_weakref(param.main_grad)
+    ready = []
+    runtime = SimpleNamespace(release_grad_sync_plan=lambda: ready.append(True))
+
+    def retire():
+        landing._retire_transfer_source([module], old, runtime, [SimpleNamespace(param=param)], sources)
+
+    last = sources.pop(3)
+    with pytest.raises(RuntimeError, match="uncaptured"):
+        retire()
+    assert not ready and module.input_tensor is not None and master.grad is not None
+    sources[3] = last
+    del last
+    retire()
+    assert ready and grad.expired()
+    assert all(t.numel() == 0 for t in owners)
+    assert not old.optimizer.param_groups and not old.optimizer.state
+    assert module.input_tensor is None and not module.embedding_activation_buffer and not module.grad_output_buffer
+    for i, want in enumerate(expected):
+        assert not refs[i].expired()
+        torch.testing.assert_close(sources.pop(i), want)
+        assert refs[i].expired()
+
+
 @pytest.mark.parametrize("overlap", [False, True])
-def test_two_faults_rebuild_and_park_controller(tmp_path, monkeypatch, overlap):
+@pytest.mark.parametrize("bounded", [False, True])
+def test_two_faults_rebuild_and_park_controller(tmp_path, monkeypatch, overlap, bounded):
     """Rank 11 owns a local copy of layer zero across both directed smoke repairs."""
     table = cp.replay("14b", 2, t3_fast._trace("smoke")[0], 600, 30.6, {}, smoke=True, global_uniform=True)
     assert table["events"][0]["strategy"] == "global_uniform_repair"
@@ -83,7 +137,7 @@ def test_two_faults_rebuild_and_park_controller(tmp_path, monkeypatch, overlap):
     for key in ("_control", "_parking", "_last_fault"):
         monkeypatch.setattr(chain, key, None)
     source = NonuniformParallelLayout.from_dict(table["initial_layout"])
-    args = cp.model_args("14b", 600)
+    args = cp.model_args("14b", 600, smoke=True)
     args.overlap_grad_reduce = overlap
     args.rank, args.num_layers, args.global_batch_size = 11, 8, 256
     faults = [SimpleNamespace(kill_ranks=e["failed_ranks"]) for e in table["events"]]
@@ -92,6 +146,7 @@ def test_two_faults_rebuild_and_park_controller(tmp_path, monkeypatch, overlap):
     groups = SimpleNamespace(dp=group, dp_cp=group, pp=group, tp=group, ep=group, expt_dp=group)
     semantic = ParameterSemanticId("decoder", 0, "input_layernorm.weight")
     runtime = SimpleNamespace(pg_collection=groups, _semantic_id_for_param_name=lambda _: semantic)
+    source_runtime = SimpleNamespace(**vars(runtime), release_grad_sync_plan=lambda: None)
     model, optimizer = _pair(groups, overlap)
     with ThreadPoolExecutor(16) as pool:
         try:
@@ -114,10 +169,31 @@ def test_two_faults_rebuild_and_park_controller(tmp_path, monkeypatch, overlap):
                     parked = pool.submit(chain.park_chain_controller)
                     chain._control.wait(["parked"], timedelta(seconds=5))
                 assert not parked.done()
+                expected = model.module.weight.detach().clone()
+                original = model.module.weight.data_ptr()
+                prior_master = optimizer.fp32_from_float16_groups[0][0]
+                master_ptr = prior_master.data_ptr()
+                moments = {name: t.data_ptr() for name, t in optimizer.optimizer.state[prior_master].items()
+                           if name in ("exp_avg", "exp_avg_sq")}
+                grad = _storage_weakref(model.module.weight.main_grad)
+                rebuild = decision.target_layout.stage_rank(11).replica_id in landing.rebuild_target_replica_ids(
+                    source, decision.target_layout
+                )
+                retire = bounded and rebuild
+                if not rebuild:
+                    with pytest.raises(ValueError, match="only a rebuilding rank"):
+                        landing.prepare_recovery_transfer(
+                            decision, model, optimizer, epoch=epoch, step=step, source_runtime=source_runtime,
+                            target_runtime=runtime, rank=11, retire_source=True, bounded_waves=True,
+                        )
                 handle = landing.prepare_recovery_transfer(
                     decision, model, optimizer, epoch=epoch, step=step,
-                    source_runtime=runtime, target_runtime=runtime, rank=11,
+                    source_runtime=source_runtime, target_runtime=runtime, rank=11,
+                    retire_source=retire, bounded_waves=retire,
                 )
+                if retire:
+                    assert grad.expired() and not model.bucket_groups
+                    assert not optimizer.optimizer.state
                 transfer.launch_async_segments(handle, {transfer.SELF})
                 handle.wait()
                 target, next_optimizer = _pair(groups, overlap)
@@ -125,10 +201,17 @@ def test_two_faults_rebuild_and_park_controller(tmp_path, monkeypatch, overlap):
                     handle, target, next_optimizer, target_runtime=runtime
                 )
                 assert report.rebuilt_buckets == 1 and not target.bucket_groups
-                torch.testing.assert_close(rebuilt.module.weight, model.module.weight)
+                torch.testing.assert_close(rebuilt.module.weight, expected)
                 master = rebuilt.module.weight.main_param
+                if retire:
+                    assert not handle.local_source_tensors and rebuilt.module.weight.data_ptr() == original
+                    assert master.data_ptr() == master_ptr
+                    assert set(moments) == {"exp_avg", "exp_avg_sq"}
+                    for name, ptr in moments.items():
+                        assert next_optimizer.optimizer.state[master][name].data_ptr() == ptr
                 assert next_optimizer.optimizer.state[master]["step"].item() == step
-                landing.release_retired_state([model], [rebuilt], optimizer, next_optimizer)
+                if not retire:
+                    landing.release_retired_state([model], [rebuilt], optimizer, next_optimizer)
                 model, optimizer, source = rebuilt, next_optimizer, decision.target_layout
             _train(model, optimizer, 1)
         finally:

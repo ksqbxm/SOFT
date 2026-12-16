@@ -2210,6 +2210,8 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
             "--nonuniform-parallel-prototype-elastic-config requires a live optimizer scheduler"
         )
     source_optimizer = optimizer
+    retire_source = False
+    retired_storages = None
 
     source_layout = old_runtime.topology.layout
     engine_is_planner = (
@@ -2356,6 +2358,10 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
         rebuild_local_state = target_runtime.metadata.stage_rank.replica_id in rebuild_set
         _refresh_nonuniform_parallel_args_after_recovery(args, target_runtime)
         _refresh_nonuniform_parallel_model_config_after_recovery(cfg_container, target_runtime)
+        retire_source = bool(chain and rebuild_local_state)
+        if retire_source:
+            _, retired_storages = local_state(model, source_optimizer)
+            scheduler_state = opt_param_scheduler.state_dict()
         transfer_handle = prepare_recovery_transfer(
             decision,
             model,
@@ -2367,6 +2373,8 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
             target_runtime=target_runtime,
             rank=args.rank,
             allocate_local_targets=rebuild_local_state,
+            retire_source=retire_source,
+            bounded_waves=bool(chain),
             previous_iteration_skipped=iteration in getattr(args, "iterations_to_skip", ()),
         )
         # Recovery P2P runs alone on a rank: every phase completes on the host
@@ -2419,7 +2427,13 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
                 _get_all_rng_states, _set_all_rng_states)
 
             rng_states = _get_all_rng_states()
-            scheduler_state = opt_param_scheduler.state_dict()
+            if retire_source:
+                if transfer_handle.local_source_tensors:
+                    raise RuntimeError("source shards remain after completed migration")
+                gc.collect()
+                torch.cuda.empty_cache()
+            else:
+                scheduler_state = opt_param_scheduler.state_dict()
             saved_load, saved_pretrained = args.load, args.pretrained_checkpoint
             saved_iteration = args.iteration
             saved_flops = args.num_floating_point_operations_so_far
@@ -2494,11 +2508,12 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
         recovery_timings_ns["barrier_ns"] = time.perf_counter_ns()-barrier_start
     get_rerun_state_machine().set_reduction_group(recovery_group)
     get_timers().set_barrier_group(recovery_group)
-    old_runtime.release_grad_sync_plan()
-    retired_storages = None
+    if not retire_source:
+        old_runtime.release_grad_sync_plan()
     if retired_model:
-        _, retired_storages = local_state(retired_model, source_optimizer)
-        release_retired_state(retired_model, model, source_optimizer, optimizer)
+        if not retire_source:
+            _, retired_storages = local_state(retired_model, source_optimizer)
+            release_retired_state(retired_model, model, source_optimizer, optimizer)
         if retired_config is not config:
             # The launcher's initial P2P communicator keeps this config alive.
             # Bound methods would otherwise pin its DDP and optimizer.

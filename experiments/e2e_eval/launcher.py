@@ -13,9 +13,10 @@ from pathlib import Path
 
 import preflight
 import slurm_steps
-from config import (ATOMIC, DATA, ROOT, TOKENIZER, cyclic_samples, digest,
-                    external_dir, layout, read_json, source_identity,
-                    surviving_ranks, train_argv, validate_spec, write_json)
+from config import (ATOMIC, DATA, NO_FAULT_14B, ROOT, TOKENIZER,
+                    cyclic_samples, digest, external_dir, layout, read_json,
+                    source_identity, surviving_ranks, train_argv,
+                    validate_spec, write_json)
 from nfs import publish_marker, refresh_directory, wait_file, wait_files
 from store_launch import agent_command
 
@@ -155,7 +156,7 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
     probe = []
     try:
         if pool:
-            if spec["mode"] not in ("chain", "t0-14b", "reference-14b") or spec["method"] != "soft":
+            if spec["mode"] not in ("chain", *NO_FAULT_14B) or spec["method"] != "soft":
                 raise ValueError("multi-job steps require a SOFT chain or its no-fault reference")
             nodes = nodelist.split(",")
             if len(nodes) != count or nodes != pool["nodes"][:count]:

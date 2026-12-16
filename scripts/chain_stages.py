@@ -164,7 +164,7 @@ def memory_report(run: Path) -> dict:
                   cards=cards)
     if shared:
         _no_fault_report(run, spec, report, steps)
-    filename = {"t0-14b": "t0.json", "reference-14b": "reference.json"}.get(spec["mode"], "p3_memory.json")
+    filename = "reference.json" if spec["mode"] == "reference-14b" else "t0.json" if shared else "p3_memory.json"
     write_json(folder / filename, report)
     return report
 

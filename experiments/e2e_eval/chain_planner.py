@@ -14,11 +14,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from .config import (CHAIN_EXTERNAL_BYTES, CHAIN_SMOKE_MODEL, ENV, IMAGE,
-                     MODELS, RECOVERY_PROBE_ENV, digest, layout, rank_mapping,
+from .config import (CHAIN_SMOKE_MODEL, ENV, IMAGE, MODELS, RECOVERY_PROBE_ENV,
+                     chain_hbm_profile, digest, layout, rank_mapping,
                      read_json, write_json)
 from .faults.gen_sequences import read_sequence, resolve_event
 from .node0_evidence import checked_probe
+from .planner_cpu.nonuniform_parallel_groups import \
+    _process_group_specs_by_namespace
 from .planner_cpu.nonuniform_parallel_layout import (NonuniformParallelLayout,
                                                      ParameterSemanticId)
 from .planner_cpu.nonuniform_parallel_migration import (ParameterSpec,
@@ -164,6 +166,7 @@ def _select(source, victims, schema, args, library, memory, budget, recovery_lim
                                 initial_pp=getattr(args, "initial_pp", 8),
                                 allow_node0_idle=getattr(args, "allow_node0_idle", False),
                                 force_uniform_pp=getattr(args, "force_uniform_pp", None),
+                                bounded_wave_bytes=getattr(args, "bounded_wave_bytes", 0),
                                 recovery_limit_bytes=recovery_limit_bytes if cap is not None else None),
         )
 
@@ -268,7 +271,12 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
         path["prediction_reliability"] = "unreliable_uncalibrated_32b"
         path["hardware_bytes"] = P3_HARDWARE_BYTES
     else:
-        external = CHAIN_EXTERNAL_BYTES if v2 else 0
+        external = 0
+        if v2:
+            profile = chain_hbm_profile(sequence["world_size"])
+            path["recovery_profile"] = profile
+            args.bounded_wave_bytes = profile["wave_mib"] * 2**20
+            external = profile["reserve_bytes"]
         path.update(recovery_margin_bytes=RECOVERY_MARGIN_BYTES,
                     recovery_external_bytes=external,
                     recovery_limit_bytes=HARDWARE_BYTES - external - RECOVERY_MARGIN_BYTES)
@@ -348,6 +356,21 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
                            recovery_peak_components=dict(steady_bytes=peak, peak_bytes=peak))
             row["recovery_headroom_bytes"] = (path["hardware_bytes"] - path.get("recovery_external_bytes", 0)
                                              - row["predicted_recovery_peak_bytes"])
+            if v2:
+                groups = _process_group_specs_by_namespace(
+                    target.build_topology(untied_embeddings=True), sequence_parallel=False)
+                membership = dict.fromkeys(active, 0)
+                for namespace in groups.values():
+                    for group in namespace:
+                        if len(group) > 1:
+                            for rank in group:
+                                membership[rank] += 1
+                row["hbm_layout"] = dict(
+                    world_size=path["world_size"], active=len(active), dp=len(target.replicas),
+                    source_digest=digest(source.to_dict()), target_digest=digest(row["layout"]),
+                    max_multi_rank_groups_excluding_world=max(membership.values()),
+                    max_cross_node_peers=row["recovery_peak_components"].get("max_cross_node_peers", 0),
+                    reserve_bytes=external, recovery_limit_bytes=path["recovery_limit_bytes"])
             if row["headroom_gib"] < 0:
                 raise ValueError("selected layout exceeds the requested cap")
         source = target
