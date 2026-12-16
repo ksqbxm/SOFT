@@ -643,17 +643,20 @@ def _direct_target_view(
     """Contiguous in-place receive view for an aligned segment (B3).
 
     A stride-1 segment whose target slice narrows to a contiguous view is
-    received directly into the destination tensor — no staging payload and
-    no wait-time copy. Strided or non-contiguous slices keep the staged path.
+    received directly into the destination tensor. A full contiguous shard
+    can also be received in place regardless of its partition stride.
     """
 
     if segment.partition_dim is None:
         return target if target.is_contiguous() else None
+    axis = segment.partition_dim
+    target_offset = segment.target_local_offset(target_entry)
+    # A full packed shard has exactly the wire order, including strided gate/up.
+    if (target_offset == 0 and target.is_contiguous()
+            and target.size(axis) == segment.reduced_axis_length * segment.partition_stride):
+        return target
     if segment.partition_stride != 1:
         return None
-    axis = segment.partition_dim
-    assert axis is not None
-    target_offset = segment.target_local_offset(target_entry)
     view = target.narrow(axis, target_offset, segment.reduced_axis_length)
     return view if view.is_contiguous() else None
 
@@ -852,6 +855,10 @@ def _extract_segment_payload(
     axis = segment.partition_dim
     assert axis is not None
     local_offset = segment.source_local_offset(source_entry)
+    # The handle pins the unmodified source until request completion and device sync.
+    if (local_offset == 0 and source.is_contiguous()
+            and source.size(axis) == segment.reduced_axis_length * segment.partition_stride):
+        return source
     pieces = []
     for stride_idx in range(segment.partition_stride):
         start = _physical_axis_start(source_entry, local_offset, stride_idx)

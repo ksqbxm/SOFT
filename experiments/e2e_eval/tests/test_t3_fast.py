@@ -16,6 +16,23 @@ from scripts import chain_run, sync14_analysis
 from scripts import t3_fast as fast
 
 
+def test_recovery_staging_counts_only_temporary_storage():
+    from experiments.e2e_eval.planner_cpu.recovery_decision.search import \
+        _staging_bytes
+
+    # Half the TP1 source, full TP2 destination. One donor, two folded layers.
+    part = SimpleNamespace(partition_dim=1, logical_shape=(4, 16), partition_stride=2,
+                           reduced_axis_length=4, semantic_id="gate", source_class="donor",
+                           source_rank=1, target_rank=2)
+    plan = SimpleNamespace(segments=[part])
+    assert _staging_bytes(plan, {"gate": 2}, {1: 1}, {2: 2}) == {1: 32 * 14 * 2}
+    assert _staging_bytes(plan, {}, {1: 2}, {2: 2}) == {}
+    assert _staging_bytes(plan, {}, {1: 2}, {2: 1}) == {2: 32 * 14}
+    part.target_rank = 1
+    part.source_class = "self"
+    assert _staging_bytes(plan, {"gate": 2}, {1: 1}, {1: 2}) == {1: 32 * 4}
+
+
 def test_loss_accounting_and_signed_scaling():
     terms = sync14_analysis.breakdown(64, 8, 4, 55, 62)
     assert terms == dict(physical=2, idle_retire_and_layout=0, cross=7, idle_equivalent=1,
@@ -49,8 +66,8 @@ def test_smoke_two_rebuilds_and_payload_bounds(tmp_path, monkeypatch):
     assert table["sequence_id"] == "smoke" and table["calibration_digest"] is None
     assert (table["layers"], table["tp"], table["pp"], table["dp"]) == (8, 4, 2, 2)
     assert table["gbs"] == 256 and table["events"][0]["strategy"] == "global_uniform_repair"
-    args = cp.model_args("14b", 600)
-    args.num_layers = 8
+    assert table["events"][1]["strategy"] == "cost_repartition"
+    args = cp.model_args("14b", 600, smoke=True)
     schema = cp.parameter_schema(args)
     source = cp.NonuniformParallelLayout.from_dict(table["initial_layout"])
     for row, victim in zip(table["events"], [7, 10], strict=True):
@@ -63,14 +80,21 @@ def test_smoke_two_rebuilds_and_payload_bounds(tmp_path, monkeypatch):
         traffic = migration_bytes_by_phase(plan)
         rank = row["recovery_peak_ranks"][0]
         components = row["recovery_peak_components"]
-        assert components["transfer_buffers_bytes"] == max(
-            sum(phase.get(rank, {}).values()) for phase in traffic.values()
-        )
+        wire = max(sum(phase.get(rank, {}).values()) for phase in traffic.values())
+        assert 0 <= components["transfer_buffers_bytes"] <= wire
         expected = components["old_state_bytes"] + components["transfer_targets_bytes"] + max(
             components["new_state_bytes"], components["transfer_buffers_bytes"])
         assert row["predicted_recovery_peak_bytes"] == expected > row["predicted_peak_bytes"]
-        assert row["recovery_headroom_bytes"] == cp.HARDWARE_BYTES - expected
+        assert table["recovery_external_bytes"] == 65 * 2**29
+        assert row["recovery_headroom_bytes"] == cp.HARDWARE_BYTES - cp.CHAIN_EXTERNAL_BYTES - expected
+        assert table["recovery_limit_bytes"] == cp.HARDWARE_BYTES - cp.CHAIN_EXTERNAL_BYTES - cp.GIB
         source = target
+    # Steady and transient maxima may be on different events.
+    first, second = table["events"]
+    separate = dict(table, events=[dict(first, headroom_gib=1), dict(second, headroom_gib=2)])
+    summary = cp._summary(separate, "unused", True)
+    assert summary["worst_fault_index"] == 1 and summary["worst_recovery_fault_index"] == 2
+    assert summary["max_recovery_peak_bytes"] == second["predicted_recovery_peak_bytes"]
     table["events"][1]["recovery_headroom_bytes"] = -1
     blocked = cp._summary(table, "unused", False)
     assert blocked["recovery_overflow_events"] == [2] and not blocked["gate_ok"]
@@ -138,7 +162,7 @@ def test_scale_replays_one_frozen_fault_at_each_world_size(tmp_path, monkeypatch
         assert all(rep.num_microbatches == 1024 // table["dp"] for rep in source.replicas)
         row, = table["events"]
         assert table["provenance"]["dp_gradient_sync"] == "peak_bytes_ring"
-        assert table["recovery_limit_bytes"] == cp.HARDWARE_BYTES - 2**30
+        assert table["recovery_limit_bytes"] == cp.HARDWARE_BYTES - 2**30 - cp.CHAIN_EXTERNAL_BYTES
         assert table["dp_sync"] == evidence
         dp = len(row["microbatches"])
         peak = row["dp_gradient"]["max_grad_bytes"]

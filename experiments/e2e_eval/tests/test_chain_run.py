@@ -25,6 +25,9 @@ def test_two_node_launch_preview(tmp_path, monkeypatch):
     assert argv[argv.index("--global-batch-size")+1] == "256"
     assert argv[argv.index("--make-vocab-size-divisible-by")+1] == "256"
     assert argv[argv.index("--train-iters")+1] == "38"
+    assert argv[argv.index("--hidden-size")+1] == "3072"
+    assert argv[argv.index("--num-attention-heads")+1] == "24"
+    assert argv[argv.index("--ffn-hidden-size")+1] == "12288"
     assert "SOFT_CHAIN_NODE0_RECEIPT" in preview["environment"]
     assert "--nonuniform-parallel-prototype-elastic-config" in argv
     assert not any("profile" in arg or "timing-log" in arg for arg in argv)
@@ -167,6 +170,25 @@ def test_observer_checks_margin_against_actual_device(tmp_path):
     with pytest.raises(ValueError, match="safety margin"):
         observer.ChainObserver(spec, NS(runtime_identity=dict(memory_bytes=209)), {})
     observer.ChainObserver(spec, NS(runtime_identity=dict(memory_bytes=210)), {})
+    table["recovery_external_bytes"] = 25
+    write_json(tmp_path / "table.json", table)
+    spec["table_digest"] = digest(table)
+    with pytest.raises(ValueError, match="safety margin"):
+        observer.ChainObserver(spec, NS(runtime_identity=dict(memory_bytes=234)), {})
+    observer.ChainObserver(spec, NS(runtime_identity=dict(memory_bytes=235)), {})
+
+
+def test_hbm_uses_paired_current_reservation(monkeypatch):
+    import entrypoint
+
+    cuda = NS(is_available=lambda: True, memory_reserved=lambda: 300,
+              memory_allocated=lambda: 200, mem_get_info=lambda: (100, 900))
+    monkeypatch.setitem(sys.modules, "torch", NS(cuda=cuda))
+    rows = []
+    entrypoint.record_hbm(NS(emit=lambda event, **kw: rows.append((event, kw))), "groups_ready", 21)
+    (event, row), = rows
+    assert event == "recovery_hbm" and row["phase"] == "groups_ready" and row["iteration"] == 21
+    assert row["allocated_bytes"] == 200 and row["outside_allocator_bytes"] == 500
 
 
 @pytest.mark.parametrize("timed,interrupt", [(False, False), (True, False), (False, True)])

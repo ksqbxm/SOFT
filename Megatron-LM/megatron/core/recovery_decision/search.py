@@ -25,8 +25,8 @@ from .layout_gen import layout_from_spec
 from .objective import ExponentialHazard
 from .rmodel import (
     BwTrack,
-    migration_bytes_by_phase,
     replica_time_linear,
+    segment_bytes,
     t_rec_capcheck,
     t_tr_cut,
 )
@@ -112,6 +112,35 @@ class SearchOutcome:
                     proven_optimal=None if self.directed_smoke else bool(value and not self.truncated and gap == 0))
 
 
+def _staging_bytes(plan, weights, source_tp, target_tp):
+    """Mirror contiguous dense shards in launch_async_segments, not bytes on the wire."""
+    donor, intra, local = {}, {}, {}
+    for seg in plan.segments:
+        axis = seg.partition_dim
+        if axis is None:
+            continue
+        src, dst = seg.source_rank, seg.target_rank
+        width = seg.reduced_axis_length * seg.partition_stride
+        size = seg.logical_shape[axis]
+        partial_src = width * source_tp[src] != size
+        if src == dst:
+            # SELF copies one state tensor at a time, never a folded layer bundle.
+            if partial_src:
+                local[src] = max(local.get(src, 0), segment_bytes(seg, dtype_bytes=4))
+            continue
+        partial_dst = width * target_tp[dst] != size
+        if not (partial_src or partial_dst):
+            continue
+        phase = donor if seg.source_class == "donor" else intra
+        nbytes = segment_bytes(seg) * weights.get(seg.semantic_id, 1)
+        if partial_src:
+            phase[src] = phase.get(src, 0) + nbytes
+        if partial_dst and (seg.partition_stride != 1 or axis != 0):
+            phase[dst] = phase.get(dst, 0) + nbytes
+    return {r: max(donor.get(r, 0), intra.get(r, 0) + local.get(r, 0))
+            for r in donor.keys() | intra.keys() | local.keys()}
+
+
 class RecoverySearch:
     """One search over one fault context."""
 
@@ -147,6 +176,7 @@ class RecoverySearch:
         self._alive_by_unavailable = {}
         self._plans = {}
         self._stage_params = {}
+        self._source_tp = {r: s.tp_size for rep in source.replicas for s in rep.stages for r in s.tp_ranks}
         self._unfolded_schema = {}
         self._decoder_by_layer = {}
         for semantic, spec in param_schema.items():
@@ -303,16 +333,13 @@ class RecoverySearch:
         """Bound co-resident bytes per rank using the cached, layer-folded migration.
 
         Old training state (18 B/param) coexists with rebuilt transfer targets
-        (14 B/param) and either installation (18 B/param) or all send and
-        receive payloads of one asynchronous phase. Healthy donors keep only
-        their old state and traffic. Compare each rank with normal training too.
+        (14 B/param) and either installation (18 B/param) or staging
+        allocations of one async phase. Wire traffic still determines R.
         """
         plan, weights = self._plan_for(candidate.layout)
-        traffic = migration_bytes_by_phase(plan, weights)
-        buffers = {}
-        for phase in traffic.values():
-            for rank, directions in phase.items():
-                buffers[rank] = max(buffers.get(rank, 0), int(sum(directions.values())))
+        target_tp = {r: s.tp_size for rep in candidate.layout.replicas
+                     for s in rep.stages for r in s.tp_ranks}
+        buffers = _staging_bytes(plan, weights, self._source_tp, target_tp)
         peak, winners, components = -1, [], {}
         for replica in candidate.layout.replicas:
             rebuilt = replica.replica_id not in candidate.healthy_ids

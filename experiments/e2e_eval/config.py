@@ -9,6 +9,10 @@ import random
 import subprocess
 from pathlib import Path
 
+# 14B DCU incident (724f6da, rank 54): total - free - reserved peaked at
+# 32.456 GiB in OOM snapshots. Conservative proxy until stage traces arrive.
+# This excludes Torch reservations and is independent of NU_PREALLOC_VRAM_GB.
+CHAIN_EXTERNAL_BYTES = 65 * 2**29  # 32.5 GiB
 SCHEMA_VERSION = 3
 ATOMIC = "atomic256"
 ATOMIC_VERSION = 4
@@ -27,6 +31,8 @@ MODELS = {
     "14b": dict(layers=40, hidden=5120, ffn=17408, heads=40, groups=8, kv=128, tp=4, pp=4),
     "32b": dict(layers=64, hidden=5120, ffn=25600, heads=64, groups=8, kv=128, tp=8, pp=4),
 }
+# Keep both rebuilds under the same admission limit as the 40-layer chain.
+CHAIN_SMOKE_MODEL = dict(MODELS["14b"], layers=8, hidden=3072, ffn=12288, heads=24, tp=4, pp=2)
 WORLD_SIZES = (32, 64, 128, 256)
 TOPOLOGY_256 = {"8b": (8, 4), "14b": (4, 8), "32b": (8, 8)}
 ENV = dict(
@@ -249,7 +255,7 @@ def _fingerprints(contract):
 def chain_spec(run: Path, table: dict, library: Path) -> dict:
     """Derive an elastic schedule. Iterations here are lower bounds before CV extensions."""
     smoke = table["sequence_id"] == "smoke"
-    dims = dict(MODELS["14b"], **(dict(layers=8, tp=4, pp=2) if smoke else dict(tp=4, pp=8)))
+    dims = dict(CHAIN_SMOKE_MODEL) if smoke else dict(MODELS["14b"], tp=4, pp=8)
     name = table["sequence_id"]
     scale = {f"T4-{n}": n for n in LR_DECAY_ITERS}
     multi = {f"{family}-11-w{n}": n for n in (64, 128) for family in ("A", "B")}

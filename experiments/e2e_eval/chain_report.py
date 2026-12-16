@@ -327,7 +327,9 @@ def validate(report: dict) -> None:
             _check(event["rank_mapping"] == rank_mapping(event["layout"], report["world_size"]),
                    f"invalid rank mapping at fault {k}")
         margin = report.get("recovery_margin_bytes", 0)
-        _check(margin >= 0 and 0 < event["predicted_recovery_peak_bytes"] <= min(capacity.values()) - margin
+        external = report.get("recovery_external_bytes", 0)
+        _check(margin >= 0 and external >= 0
+               and 0 < event["predicted_recovery_peak_bytes"] <= min(capacity.values()) - margin - external
                and event["headroom_gib"] >= 1,
                f"failure of launch memory gate at fault {k}")
         _check(target <= active & alive and event["active_ranks"] == sorted(target)
@@ -399,6 +401,9 @@ def _build(run, table, failure=None):
                       sample_cycle=COUNT)
     if "recovery_margin_bytes" in table:
         report["recovery_margin_bytes"] = table["recovery_margin_bytes"]
+        if "recovery_external_bytes" in table:
+            report["recovery_external_bytes"] = table["recovery_external_bytes"]
+            report["recovery_limit_bytes"] = table["recovery_limit_bytes"]
     if "interval_s" in table:
         report["interval_s"] = table["interval_s"]
     try:

@@ -14,8 +14,8 @@ from test_recovery_semantics import CORE, load_source
 
 @pytest.fixture
 def transfer():
-    layout = load_source(CORE / "nonuniform_parallel_layout.py")
-    migration = load_source(CORE / "nonuniform_parallel_migration.py", vars(layout))
+    from experiments.e2e_eval.planner_cpu import nonuniform_parallel_migration as migration
+
     return load_source(
         CORE / "nonuniform_parallel_recovery_transfer.py",
         {**vars(migration), "nonuniform_parallel_distributed_rank": lambda rank: rank},
@@ -131,6 +131,31 @@ def test_transport_completes_before_payload_reads_and_host_return(
     handle.wait()
     for target in handle.local_targets.values():
         torch.testing.assert_close(target, torch.full_like(target, 7.0))
+
+
+@pytest.mark.parametrize("axis,stride", [(0, 1), (0, 2), (1, 1), (1, 2)])
+def test_full_shard_aliases_preserve_wire_order_and_partial_slices(transfer, axis, stride):
+    source = torch.arange(32).reshape(4, 8)
+    target = torch.empty_like(source)
+    length = source.shape[axis] // stride
+    entry = NS(reduced_range=lambda: (length, length * 2))
+    segment = transfer.ShardSegment(None, 3, 0, transfer.DONOR, source.shape, axis, stride, length, length)
+    payload = transfer._extract_segment_payload(segment, entry, source)
+    receive = transfer._direct_target_view(segment, entry, target)
+    assert payload is source and receive is target
+    receive.copy_(payload)
+    torch.testing.assert_close(target, source)
+    part = transfer.ShardSegment(None, 3, 0, transfer.DONOR, source.shape, axis, stride,
+                                 length + length // 2, length // 2)
+    packed = transfer._extract_segment_payload(part, entry, source)
+    expected = torch.cat([t.chunk(2, axis)[1] for t in source.chunk(stride, axis)], axis)
+    torch.testing.assert_close(packed, expected)
+    if axis != 0 or stride != 1:
+        assert transfer._direct_target_view(part, entry, target) is None
+    # Equal shape does not authorize aliasing a non-contiguous buffer.
+    transposed = torch.empty(8, 4).t()
+    assert transfer._direct_target_view(segment, entry, transposed) is None
+    assert transfer._extract_segment_payload(segment, entry, transposed).is_contiguous()
 
 
 def test_donor_keeps_send_buffers_until_device_completion(monkeypatch, transfer, device_runtime):

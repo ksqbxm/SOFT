@@ -118,6 +118,19 @@ def gradient_bytes(model):
     return sum(p.main_grad.numel() * p.main_grad.element_size() for p in params)
 
 
+def record_hbm(recorder, phase, iteration):
+    """Paired driver and allocator readings, without synchronizing or clearing caches."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return
+    reserved = torch.cuda.memory_reserved()
+    free, total = torch.cuda.mem_get_info()
+    recorder.emit("recovery_hbm", phase=phase, iteration=iteration, pid=os.getpid(),
+                  allocated_bytes=torch.cuda.memory_allocated(), reserved_bytes=reserved,
+                  free_bytes=free, capacity_bytes=total, outside_allocator_bytes=total - free - reserved)
+
+
 def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder):
     """Install hooks in the actual training function globals, after HCU patching."""
     train = namespace["train"]
@@ -244,6 +257,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                 write_json(Path(spec["output_dir"]) / "evidence.json", evidence)
             if chain:
                 chain.setup(effective)
+                record_hbm(recorder, "training_ready", iteration)
             pending["previous_commit"] = time.perf_counter()
             ready_metrics = {}
             if spec.get("mode") in P3_MODES:
@@ -380,6 +394,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                           **({"peak_reserved_bytes": torch.cuda.max_memory_reserved()}
                              if spec.get("mode") in P3_MODES or chain else {}))
             if chain:
+                if iteration == 20 or pending["fault"]:
+                    record_hbm(recorder, "commit", iteration)
                 chain.commit(state, pending.pop("chain_state"), pending["previous_commit"], now)
             elif cyclic:
                 torch.cuda.reset_peak_memory_stats()
@@ -444,6 +460,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             if "groups_start" in pending:
                 recorder.emit("training_groups_end", iteration=pending["fault_iteration"],
                               duration_s=time.perf_counter() - pending.pop("groups_start"))
+                if chain:
+                    record_hbm(recorder, "groups_ready", pending["fault_iteration"] + 1)
             return group
 
         space["reconfigure_nonuniform_parallel_process_groups"] = rebuild_groups
@@ -454,12 +472,19 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         def transfer(handle, *args, **kwargs):
             launch_wall_ns = time.time_ns()
             start = time.perf_counter()
+            if chain:
+                phase = "intra" if handle.launched_source_classes else "donor"
+                record_hbm(recorder, phase + "_begin", pending["fault_iteration"] + 1)
             result = launch(handle, *args, **kwargs)
+            if chain:
+                record_hbm(recorder, phase + "_launched", pending["fault_iteration"] + 1)
             wait = handle.wait
 
             def measured_wait():
                 del handle.wait
                 completed = wait()
+                if chain:
+                    record_hbm(recorder, phase + "_drained", pending["fault_iteration"] + 1)
                 recorder.emit(
                     "transfer_end", iteration=pending["fault_iteration"], duration_s=time.perf_counter() - start,
                     local_work=getattr(handle, "phase_has_local_work", True), launch_wall_ns=launch_wall_ns,

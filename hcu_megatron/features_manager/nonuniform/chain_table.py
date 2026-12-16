@@ -14,7 +14,8 @@ from megatron.core.nonuniform_parallel_recovery_policy import (
     RecoveryAction, RecoveryDecision)
 from megatron.core.recovery_decision.stack import _model_fingerprint
 
-from experiments.e2e_eval.config import digest, read_json, write_json
+from experiments.e2e_eval.config import (CHAIN_EXTERNAL_BYTES, digest,
+                                         read_json, write_json)
 
 # The subprocess owns no device or process group. Keep the logical training
 # ranks fixed even when c10d WORLD compacts the backend ranks after each fault.
@@ -35,7 +36,11 @@ def validate_table(table, initial, args, faults, capacity):
             or table["calibration_digest"] != (digest(library) if library else None)
             or not table["events"] or len(table["events"]) != len(faults)):
         raise ValueError("T3 table and live model, calibration or schedule disagree")
-    limit = min(capacity - table["recovery_margin_bytes"], table["recovery_limit_bytes"])
+    external = table.get("recovery_external_bytes", 0)
+    if table.get("tp") == 4 and (external != CHAIN_EXTERNAL_BYTES
+            or table["recovery_limit_bytes"] != table["hardware_bytes"] - table["recovery_margin_bytes"] - external):
+        raise ValueError("stale T3 recovery memory budget")
+    limit = min(capacity - table["recovery_margin_bytes"] - external, table["recovery_limit_bytes"])
     source = initial
     choices = {}
     for i, (row, fault) in enumerate(zip(table["events"], faults), 1):

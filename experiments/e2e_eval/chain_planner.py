@@ -14,8 +14,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from .config import (ENV, IMAGE, MODELS, RECOVERY_PROBE_ENV, digest, layout,
-                     rank_mapping, read_json, write_json)
+from .config import (CHAIN_EXTERNAL_BYTES, CHAIN_SMOKE_MODEL, ENV, IMAGE,
+                     MODELS, RECOVERY_PROBE_ENV, digest, layout, rank_mapping,
+                     read_json, write_json)
 from .faults.gen_sequences import read_sequence, resolve_event
 from .node0_evidence import checked_probe
 from .planner_cpu.nonuniform_parallel_layout import (NonuniformParallelLayout,
@@ -36,9 +37,9 @@ SEQUENCES = ("A-11", "A-22", "A-33", "B-11")
 EXPECTED = {"14b": (40, 1140), "32b": (2, 64)}
 
 
-def model_args(model: str, mtti: int) -> SimpleNamespace:
+def model_args(model: str, mtti: int, *, smoke=False) -> SimpleNamespace:
     """Build the production model context without importing training entrypoints."""
-    dims = MODELS[model]
+    dims = CHAIN_SMOKE_MODEL if smoke else MODELS[model]
     return SimpleNamespace(
         num_layers=dims["layers"], hidden_size=dims["hidden"], ffn_hidden_size=dims["ffn"],
         num_attention_heads=dims["heads"], num_query_groups=dims["groups"], kv_channels=dims["kv"],
@@ -234,8 +235,8 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
             raise ValueError("expected scaled 14B smoke without library")
     elif (model == "14b") != bool(library):
         raise ValueError("14B requires a library, 32B uses only priors")
-    args = model_args(model, mtti)
     v2 = global_uniform is not None
+    args = model_args(model, mtti, smoke=smoke and v2)
     if v2:
         if model != "14b" or pp != (2 if smoke else 8):
             raise ValueError("TP4 chain topology mismatch")
@@ -246,7 +247,7 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
     gbs = args.global_batch_size
     if smoke:
         args.num_layers = 8
-        raw = layout(dict(MODELS[model], layers=8, tp=4, pp=pp), 16, gbs=gbs)
+        raw = layout(CHAIN_SMOKE_MODEL, 16, gbs=gbs)
         source = NonuniformParallelLayout.from_dict(raw)
     elif v2:
         source = NonuniformParallelLayout.from_dict(layout(
@@ -267,8 +268,10 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
         path["prediction_reliability"] = "unreliable_uncalibrated_32b"
         path["hardware_bytes"] = P3_HARDWARE_BYTES
     else:
+        external = CHAIN_EXTERNAL_BYTES if v2 else 0
         path.update(recovery_margin_bytes=RECOVERY_MARGIN_BYTES,
-                    recovery_limit_bytes=HARDWARE_BYTES - RECOVERY_MARGIN_BYTES)
+                    recovery_external_bytes=external,
+                    recovery_limit_bytes=HARDWARE_BYTES - external - RECOVERY_MARGIN_BYTES)
         if "sync_probe" in library:
             path["provenance"] = dict(path["provenance"], dp_gradient_sync="measured_dp2_constant",
                                       dp_control_exposed_s=library["sync_probe"]["control_exposed_s"])
@@ -343,7 +346,8 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
                 peak = math.ceil(peaks["predicted_peak_bytes"])
                 row.update(predicted_recovery_peak_bytes=peak, recovery_peak_ranks=peaks["peak_ranks"],
                            recovery_peak_components=dict(steady_bytes=peak, peak_bytes=peak))
-            row["recovery_headroom_bytes"] = path["hardware_bytes"] - row["predicted_recovery_peak_bytes"]
+            row["recovery_headroom_bytes"] = (path["hardware_bytes"] - path.get("recovery_external_bytes", 0)
+                                             - row["predicted_recovery_peak_bytes"])
             if row["headroom_gib"] < 0:
                 raise ValueError("selected layout exceeds the requested cap")
         source = target
@@ -366,6 +370,8 @@ def path_averages(path: dict) -> dict:
 def _summary(path, file, verified):
     events = path["events"]
     worst = min((e for e in events if e["feasible"]), key=lambda e: e["headroom_gib"], default=None)
+    transient_worst = max((e for e in events if e["feasible"]),
+                          key=lambda e: e["predicted_recovery_peak_bytes"], default=None)
     failure = next((e for e in events if e["feasible"] is False), None)
     blocked = [e["fault_index"] for e in events
                if any(r == 0 or (r < 8 and not verified) for r in e.get("failed_ranks", []))]
@@ -381,8 +387,8 @@ def _summary(path, file, verified):
         final_q_ratio=events[-1].get("q_ratio") if events else None,
         rank0_idle_events=[e["fault_index"] for e in events if 0 in e.get("idle_ranks", [])],
         recovery_overflow_events=transient,
-        max_recovery_peak_bytes=max((e["predicted_recovery_peak_bytes"] for e in events if e["feasible"]),
-                                    default=None),
+        max_recovery_peak_bytes=transient_worst and transient_worst["predicted_recovery_peak_bytes"],
+        worst_recovery_fault_index=transient_worst and transient_worst["fault_index"],
         max_gap=max((e["optimality_gap"] for e in events if e.get("optimality_gap") is not None), default=None),
         unproven_events=[e["fault_index"] for e in events if e.get("proven_optimal") is False],
         file=file, sequence_id=path["sequence_id"], pp=path["pp"], mtti_s=path["mtti_s"],

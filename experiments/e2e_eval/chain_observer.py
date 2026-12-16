@@ -88,7 +88,8 @@ class ChainObserver:
         self.grad = None
         margin = self.table.get("recovery_margin_bytes", 0)
         peak = max(e["predicted_recovery_peak_bytes"] for e in self.events)
-        if margin < 0 or peak + margin > recorder.runtime_identity["memory_bytes"]:
+        external = self.table.get("recovery_external_bytes", 0)
+        if margin < 0 or external < 0 or peak + margin + external > recorder.runtime_identity["memory_bytes"]:
             raise ValueError("transient recovery prediction plus safety margin exceeds device capacity")
 
     def setup(self, args):
