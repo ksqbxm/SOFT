@@ -16,7 +16,7 @@ def chain_hbm_profile(world):
     """Use the original allocation size, never the shrinking count of survivors."""
     reserve, source, observed = {
         16: (7, "6ab1760-smoke-tp4-pp2", [6.133, 7.469]),
-        64: (6, "20261210-smoke-v3", [6, 28.24]),
+        64: (8, "2a29498-split64-commit", [6, 7.45703125, 28.24]),
         128: (31.5, "724f6da-w128-tp4-pp8", [20.96, 31.5, 32.456]),
         256: (36.8, "20261211-world255x2-subgroups11", [36.8]),
     }[world]

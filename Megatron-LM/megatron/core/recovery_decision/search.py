@@ -334,8 +334,8 @@ class RecoverySearch:
         """Chain workers retire sources after the final reader, before model setup.
 
         Allow the entire old and target parameter state to coexist during transport,
-        except exact SELF aliases. No credit for the order of partial releases. Keep
-        the full 18 B/parameter installation allowance for optimizer variants.
+        except exact SELF aliases. No credit for the order of partial releases.
+        The 2a29498 smoke envelope covers installation including migrated targets.
         """
         plan, weights = self._plan_for(candidate.layout)
         target_tp = {r: s.tp_size for rep in candidate.layout.replicas
@@ -359,14 +359,16 @@ class RecoverySearch:
             for stage in replica.stages:
                 steady = math.ceil(self.checker.estimate_bytes(stage, replica))
                 params = self._local_params(stage) if rebuilt else 0
-                install, targets = params * 18, params * 14
+                targets = params * 14
+                # 24.82 B/parameter total, rounded up to the next whole byte.
+                install_peak = (params * 2482 + 99) // 100
                 for rank in stage.tp_ranks:
                     prior = old_state[rank]
                     retained = prior // 18 * 14 if rebuilt else prior
                     scratch = wave_bytes if rank in peers else 0
                     reused = aliases.get(rank, 0)
                     transfer = retained + targets - reused + scratch
-                    size = max(steady, prior, transfer, targets + install)
+                    size = max(steady, prior, transfer, install_peak)
                     if size < peak:
                         continue
                     if size > peak:
@@ -375,9 +377,9 @@ class RecoverySearch:
                         first = rank
                         components = dict(peak_bytes=size, old_state_bytes=prior,
                                           source_after_grad_release_bytes=retained,
-                                          new_state_bytes=install, transfer_targets_bytes=targets,
+                                          new_state_bytes=params * 18, transfer_targets_bytes=targets,
                                           transfer_buffers_bytes=scratch, self_alias_bytes=reused,
-                                          transfer_peak_bytes=transfer, install_peak_bytes=targets + install,
+                                          transfer_peak_bytes=transfer, install_peak_bytes=install_peak,
                                           steady_bytes=steady)
                     winners.append(rank)
         components["max_cross_node_peers"] = max(
