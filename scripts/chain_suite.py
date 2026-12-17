@@ -11,7 +11,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from experiments.e2e_eval import allocation_pool
-
 from experiments.e2e_eval.chain_ablation import ABLATIONS
 from scripts.t3_fast import ABLATION_BASE, ABLATION_PATH
 
@@ -115,6 +114,9 @@ def main() -> None:
         call("chain_run.py", "t3", "--output", paths.parent.name, *size,
              "--library", LIBRARY, "--dp-sync", dp_sync)
         verify(RUNS, paths.parent.name + ".tar.gz.sha256")
+        if args.ablation and (paths / "chain_summary.json").is_file():
+            print("INFEASIBLE", (paths / "chain_summary.json").read_text(encoding="utf-8"), flush=True)
+            return
     if stage in (2, 3, 6, 7):
         group = ["--group", str(stage - 5)] if stage in (6, 7) else []
         root = RUNS / (prefix + ("_g" + group[1] if group else "_main"))

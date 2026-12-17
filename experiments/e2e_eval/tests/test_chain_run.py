@@ -13,7 +13,8 @@ from scripts import chain_run, chain_suite, t3_fast
 
 
 @pytest.mark.parametrize("level", t3_fast.ABLATIONS)
-def test_ablation_suite_reuses_t0_and_requires_current_smoke(monkeypatch, level):
+def test_ablation_suite_reuses_t0_and_requires_current_smoke(tmp_path, monkeypatch, level):
+    monkeypatch.setattr(chain_suite, "RUNS", tmp_path)
     calls = []
     head = "b" * 40
     monkeypatch.setattr(chain_suite.subprocess, "check_output", lambda cmd, **kw: head if "HEAD" in cmd else "")
@@ -30,9 +31,41 @@ def test_ablation_suite_reuses_t0_and_requires_current_smoke(monkeypatch, level)
     assert t3[t3.index("--dp-sync")+1] == chain_suite.RUNS / "soft_chain_w64_5358fc6_t0/t0-14b/dp_sync.json"
     assert main[main.index("--smoke")+1] == chain_suite.RUNS / "soft_chain_smoke_bbbbbbb"
     assert calls[-1] == ["sha256sum", "-c", "A-11-w64.tar.gz.sha256"]
+    calls.clear()
+    paths = tmp_path / t3[t3.index("--output")+1] / "report"
+    paths.mkdir(parents=True)
+    event = dict(fault_index=4, feasible=False, stop_reason="recovery_memory",
+                 predicted_recovery_peak_bytes=1001, recovery_peak_ranks=[0, 1])
+    write_json(paths / "p.json", dict(events=[dict(fault_index=i, feasible=True) for i in (1, 2, 3)] + [event],
+                                      sequence_id="A-11-w64", recovery_limit_bytes=1000))
+    row = dict(gate_ok=False, runtime_blocked_events=[], recovery_overflow_events=[], low_headroom_events=[],
+               file="p.json")
+    assert t3_fast._record_infeasible(paths, row, level) == 4
+    summary = read_json(paths / "chain_summary.json")
+    assert summary["infeasible_at_event"] == 4 and summary["status"] == "infeasible"
+    assert summary["total_samples"] == 0 and summary["predicted_recovery_peak_bytes"] == 1001
+    chain_suite.main()
+    assert [cmd for cmd in calls if cmd[0] == sys.executable] == [t3]
+    assert calls[-1] == ["sha256sum", "-c", paths.parent.name + ".tar.gz.sha256"]
     argv[1] = "3"
     with pytest.raises(SystemExit):
         chain_suite.main()
+
+
+def test_preflight_packages_only_known_ablation_rejections(tmp_path):
+    root = tmp_path / "blocked"
+    level = "flex_heuristic"
+    suite = NS(root=root, step=lambda *a, **kw: None, plan=[], dry=False)
+    report = root / "report"
+    write_json(report / "summary.json", dict(gate_ok=False, path_count=1, event_count=8,
+                                             ablation=level, infeasible_at_event=4))
+    with pytest.raises(ValueError, match="blocked paths"):
+        chain_run.fast_paths(suite, tmp_path, False, world_size=64, ablation=level)
+    write_json(report / "chain_summary.json", dict(status="infeasible", infeasible_at_event=4))
+    assert chain_run.fast_paths(suite, tmp_path, False, world_size=64, ablation=level) == report
+    with tarfile.open(tmp_path / "blocked.tar.gz") as archive:
+        assert "blocked/report/chain_summary.json" in archive.getnames()
+    assert (tmp_path / "blocked.tar.gz.sha256").is_file()
 
 
 def test_two_node_launch_preview(tmp_path, monkeypatch):
@@ -195,7 +228,7 @@ def test_observer_checks_margin_against_actual_device(tmp_path):
     with pytest.raises(ValueError, match="safety margin"):
         observer.ChainObserver(spec, NS(runtime_identity=dict(memory_bytes=209)), {})
     observer.ChainObserver(spec, NS(runtime_identity=dict(memory_bytes=210)), {})
-    table["recovery_external_bytes"] = 25
+    table["recovery_external_bytes"] = 29
     write_json(tmp_path / "table.json", table)
     spec["table_digest"] = digest(table)
     with pytest.raises(ValueError, match="safety margin"):
@@ -378,7 +411,7 @@ def test_w64_pinned_dp_still_checks_commit_hash_and_shared_samples(tmp_path, mon
     commit, _ = chain_run.W64_DP
     monkeypatch.setattr(chain_run, "source_identity", lambda: dict(commit="a" * 40))
     monkeypatch.setattr(chain_run, "CACHE", tmp_path)
-    monkeypatch.setattr(chain_run, "validate_dp_sync", lambda data: data)
+    monkeypatch.setattr(chain_run, "validate_dp_sync", lambda data, world: data)
     write_json(tmp_path / "cache.json", {"id": 1234})
     record = dict(commit=commit, cache_sha256=chain_run.sha(tmp_path / "cache.json"))
 

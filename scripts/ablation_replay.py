@@ -1,4 +1,4 @@
-"""CPU-only A-11 comparison at the three frozen scales, using the original Qopt calibration."""
+"""CPU-only A-11-w64 ablation preview, using the original Qopt calibration."""
 import argparse
 import csv
 import math
@@ -33,34 +33,30 @@ def summarize(path: dict) -> dict:
                 prefix_mean_q_over_qopt=total / len(ok) if ok else None)
 
 
-def run(library: Path, output: Path, ablation: str | None = None) -> None:
-    """Write one row per scale and the complete event tables for one policy."""
+def run(library: Path, output: Path, ablation: str) -> None:
+    """Write the 64-card event table for one ablation policy."""
     data = cp.load_library(library)
     if cp.digest(data) != CALIBRATION:
         raise ValueError("Qopt requires the 5358fc6 sync14 library")
     output.mkdir(parents=True, exist_ok=False)
     with patch.dict(os.environ, cp.chain_environment()), (output / "summary.csv").open(
             "x", encoding="utf-8", newline="") as stream:
-        writer = None
-        for world, qopt in QOPT.items():
-            name = WORLD_PATHS[world][0]
-            trace, sha = _trace(name)
-            path = cp.replay("14b", 8, trace, WORLD_MTTI[world], cp.BUDGET, data,
-                             global_uniform=True, ablation=ablation)
-            path.update(sequence_sha256=sha, Qopt=qopt, environment=cp.chain_environment())
-            cp.write_json(output / f"{name}.json", path)
-            row = summarize(path)
-            if writer is None:
-                writer = csv.DictWriter(stream, fieldnames=row.keys())
-                writer.writeheader()
-            writer.writerow(row)
-            stream.flush()
-            print(row, flush=True)
+        name = WORLD_PATHS[64][0]
+        trace, sha = _trace(name)
+        path = cp.replay("14b", 8, trace, WORLD_MTTI[64], cp.BUDGET, data,
+                         global_uniform=True, ablation=ablation)
+        path.update(sequence_sha256=sha, Qopt=QOPT[64], environment=cp.chain_environment())
+        cp.write_json(output / f"{name}.json", path)
+        row = summarize(path)
+        writer = csv.DictWriter(stream, fieldnames=row.keys())
+        writer.writeheader()
+        writer.writerow(row)
+        print(row, flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--ablation", choices=ABLATIONS, help="omit for full SOFT")
+    parser.add_argument("--ablation", choices=ABLATIONS, required=True)
     run(**vars(parser.parse_args()))

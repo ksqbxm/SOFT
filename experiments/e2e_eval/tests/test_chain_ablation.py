@@ -41,8 +41,9 @@ def test_no_search_and_only_damaged_stage_or_replica_changes(replay, mode, monke
     path = replay(mode)
     previous = path["initial_layout"]
     assert len(path["events"]) == 8
-    assert path["recovery_external_bytes"] == 29 * cp.GIB
-    assert path["recovery_limit_bytes"] == cp.HARDWARE_BYTES - 30 * cp.GIB
+    reserve = cp.chain_hbm_profile(64)["reserve_bytes"]
+    assert path["recovery_external_bytes"] == reserve
+    assert path["recovery_limit_bytes"] == cp.HARDWARE_BYTES - reserve - cp.RECOVERY_MARGIN_BYTES
     first = path["events"][0]
     assert first["failed_ranks"] == first["active_victims"] == [9]
     stages = first["layout"]["replicas"][0]["stages"]
@@ -65,7 +66,7 @@ def test_no_search_and_only_damaged_stage_or_replica_changes(replay, mode, monke
         assert e["feasible"] and e["evaluated"] == 0 and sum(e["microbatches"]) == 256
         peak = e["predicted_recovery_peak_bytes"]
         assert peak <= path["recovery_limit_bytes"]
-        assert e["recovery_headroom_bytes"] == cp.HARDWARE_BYTES - 29 * cp.GIB - peak
+        assert e["recovery_headroom_bytes"] == cp.HARDWARE_BYTES - reserve - peak
         assert e["recovery_peak_components"]["transfer_buffers_bytes"] <= 32 * 2**20
         assert cp.NonuniformParallelLayout.from_dict(e["layout"]).num_layers == 40
         previous = e["layout"]
@@ -95,13 +96,20 @@ def test_planner_receives_current_whole_group_and_tp4(replay, monkeypatch):
 def test_infeasible_stops_immediately(replay, monkeypatch, budget, reason):
     if reason == "recovery_memory":
         first = replay("flex_heuristic", length=1)["events"][0]
-        # One byte short, including the external reserve and safety margin.
-        monkeypatch.setattr(cp, "HARDWARE_BYTES", first["predicted_recovery_peak_bytes"] + 30 * cp.GIB - 1)
+        chosen = first["layout"]
+        needed = (first["predicted_recovery_peak_bytes"] + cp.chain_hbm_profile(64)["reserve_bytes"]
+                  + cp.RECOVERY_MARGIN_BYTES)
+        monkeypatch.setattr(cp, "HARDWARE_BYTES", needed)
+        assert replay("flex_heuristic", length=1)["events"][0]["layout"] == chosen
+        monkeypatch.setattr(cp, "HARDWARE_BYTES", needed - 1)
     path = replay("flex_heuristic", budget)
     first, *rest = path["events"]
     assert first["status"] == "infeasible" and first["stop_reason"] == reason
     assert all(e["status"] == "not_run" and "failed_ranks" not in e for e in rest)
     assert summarize(path)["mean_q_over_qopt"] == 0
+    if reason == "recovery_memory":
+        assert first["rejected_layout"] == chosen
+        assert first["predicted_recovery_peak_bytes"] == 1 + path["recovery_limit_bytes"]
 
 
 def test_failed_suffix_charged_as_zero():

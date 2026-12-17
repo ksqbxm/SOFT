@@ -177,8 +177,10 @@ def _heuristic(source, victims, schema, args, library, estimator, budget, recove
                  for stage in rep.stages for r in stage.tp_ranks}
     recovery = scorer._streamed_peak(candidate, old_state, args.bounded_wave_bytes)
     if peaks["headroom_gib"] < 0 or recovery["predicted_recovery_peak_bytes"] > recovery_limit_bytes:
-        reason = "steady_memory" if peaks["headroom_gib"] < 0 else "recovery_memory"
-        return None, dict(status="infeasible", stop_reason=reason, **peaks, **recovery)
+        reason = ("recovery_memory" if recovery["predicted_recovery_peak_bytes"] > recovery_limit_bytes
+                  else "steady_memory")
+        return None, dict(status="infeasible", stop_reason=reason, rejected_layout=target.to_dict(),
+                          **peaks, **recovery)
     return target, dict(status="selected", strategy="heuristic", evaluated=0, generated=0, truncated=False,
                         proof_scope="no_search", Q=candidate.q, R=candidate.r, J=candidate.j,
                         Q_components=candidate.q_components, R_components=candidate.r_components,
@@ -288,8 +290,8 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
     select = _select
     if ablation is not None:
         if (ablation not in ABLATIONS or not global_uniform or smoke or sequence.get("schema_version") != 2
-                or sequence["sequence_id"] not in ("A-11-w64", "A-11-w128", "A-11")):
-            raise ValueError("expected a v2 A-11 chain ablation")
+                or sequence["sequence_id"] != "A-11-w64" or sequence["world_size"] != 64):
+            raise ValueError("ablation only supports 64-card A-11-w64")
         if ablation == "drop_group_planner":
             args.legal_tps = (4,)
         else:

@@ -148,6 +148,32 @@ def _worker(output, name, mtti, data, verified, dp_record, ablation=None):
     return row
 
 
+def _record_infeasible(output: Path, row: dict, ablation: str) -> int | None:
+    """Report a rejected ablation before any GPU launch. Keep other T3 errors fatal."""
+    if row["gate_ok"] or row["runtime_blocked_events"]:
+        return None
+    path = read_json(output / row["file"])
+    for event in path["events"]:
+        index = event["fault_index"]
+        if event["feasible"] is False:
+            reason = event["stop_reason"]
+        elif index in row["recovery_overflow_events"]:
+            reason = "recovery_memory"
+        elif index in row["low_headroom_events"]:
+            reason = "steady_headroom"
+        else:
+            continue
+        write_json(output / "chain_summary.json", dict(
+            status="infeasible", phase="preflight", ablation=ablation, sequence_id=path["sequence_id"],
+            world_size=64, infeasible_at_event=index, failure_reason=reason, table_sha256=digest(path),
+            recovery_limit_bytes=path["recovery_limit_bytes"],
+            predicted_recovery_peak_bytes=event.get("predicted_recovery_peak_bytes"),
+            recovery_peak_ranks=event.get("recovery_peak_ranks"), total_samples=0, steps=[], faults=[]))
+        print("INFEASIBLE", ablation, "event", index, reason, flush=True)
+        return index
+    return None
+
+
 def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: bool, *,
         scale: bool = False, dp_sync: Path | None = None, world_size: int = 256, ablation: str | None = None) -> dict:
     """Run the frozen streams for one scale in parallel, using its own t0 bandwidth."""
@@ -196,6 +222,7 @@ def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: 
                    gate_ok=all(row["gate_ok"] for row in rows))
     if ablation:
         summary["ablation"] = ablation
+        summary["infeasible_at_event"] = _record_infeasible(output, rows[0], ablation)
     write_json(output / "summary.json", summary)
     return summary
 
@@ -212,5 +239,5 @@ if __name__ == "__main__":
     modes.add_argument("--smoke", action="store_true")
     modes.add_argument("--scale", action="store_true", help="T4 first A-11 event at 64, 128 and 256 GPUs")
     result = run(**vars(parser.parse_args()))
-    if not result["gate_ok"]:
+    if not result["gate_ok"] and not result.get("infeasible_at_event"):
         raise SystemExit("T3 blocked one or more paths. See summary.json.")

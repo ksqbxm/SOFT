@@ -151,11 +151,14 @@ def fast_paths(suite, library, smoke, *, scale=False, dp_sync=None, world_size=2
     write_json(suite.root / "steps.json", suite.plan)
     if not suite.dry:
         summary = read_json(out / "summary.json")
-        if (not summary["gate_ok"] or summary["event_count"] != expected_events
+        blocked = (ablation and summary.get("ablation") == ablation
+                   and summary.get("infeasible_at_event") and (out / "chain_summary.json").is_file())
+        if ((not summary["gate_ok"] and not blocked) or summary["event_count"] != expected_events
                 or summary["path_count"] != expected_paths):
             raise ValueError(f"incomplete or blocked paths: {out}")
         if not smoke and not scale:
-            chain_jobs(out, library, world_size=world_size, ablation=ablation)
+            if not blocked:
+                chain_jobs(out, library, world_size=world_size, ablation=ablation)
             package(suite.root, ["report", "source.json", "inputs.json", "steps.json"])
             print("T3", out, "seconds", summary.get("elapsed_s"), flush=True)
     return out
