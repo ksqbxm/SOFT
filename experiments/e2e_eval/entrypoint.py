@@ -15,7 +15,8 @@ import time
 from pathlib import Path
 
 from config import (ATOMIC, DATA, P3_MODES, ROOT, SPLIT_T0, TOKENIZER,
-                    cyclic_samples, read_json, validate_train_argv, write_json)
+                    chain_hbm_profile, cyclic_samples, read_json,
+                    validate_train_argv, write_json)
 from nfs import publish_marker
 
 
@@ -118,17 +119,64 @@ def gradient_bytes(model):
     return sum(p.main_grad.numel() * p.main_grad.element_size() for p in params)
 
 
-def record_hbm(recorder, phase, iteration):
-    """Paired driver and allocator readings, without synchronizing or clearing caches."""
+def record_hbm(recorder, phase, iteration, **extra):
+    """Pair driver and allocator readings without synchronizing or clearing caches."""
     import torch
 
-    if not torch.cuda.is_available():
-        return
-    reserved = torch.cuda.memory_reserved()
-    free, total = torch.cuda.mem_get_info()
-    recorder.emit("recovery_hbm", phase=phase, iteration=iteration, pid=os.getpid(),
-                  allocated_bytes=torch.cuda.memory_allocated(), reserved_bytes=reserved,
-                  free_bytes=free, capacity_bytes=total, outside_allocator_bytes=total - free - reserved)
+    fields = dict(phase=phase, iteration=iteration, pid=os.getpid(), **extra)
+    try:
+        if phase != "recovery_error" and not torch.cuda.is_available():
+            return
+        fields["allocated_bytes"] = torch.cuda.memory_allocated()
+        fields["reserved_bytes"] = torch.cuda.memory_reserved()
+        free, total = torch.cuda.mem_get_info()
+        outside = total - free - fields["reserved_bytes"]
+        fields.update(free_bytes=free, capacity_bytes=total, outside_allocator_bytes=outside)
+    except Exception as error:
+        # A failed HIP context may reject mem_get_info. Still retain the native counters.
+        fields["hbm_error"] = repr(error)
+    native = getattr(recorder, "native", None)
+    if native is not None:
+        fields.update(native.sample())
+    budget = getattr(recorder, "external_budget", None)
+    if budget is not None and phase in ("training_ready", "groups_ready") and "hbm_error" not in fields:
+        fields.update(external_budget_bytes=budget, external_budget_exceeded=outside > budget)
+        if outside > budget:
+            print(f"WARNING external_budget_exceeded rank={recorder.rank} phase={phase} "
+                  f"iteration={iteration} outside={outside} budget={budget}", file=sys.stderr, flush=True)
+    recorder.emit("recovery_hbm_error" if "hbm_error" in fields else "recovery_hbm", **fields)
+
+
+class GroupProgress:
+    """Global registration order and rank-local lazy RCCL initialization are distinct."""
+
+    def __init__(self, recorder, iteration):
+        self.recorder = recorder
+        self.iteration = iteration
+        self.context = dict(created_groups=0, warmup_index=0, operation="before_registration")
+        record_hbm(recorder, "groups_begin", iteration, **self.context)
+
+    def __call__(self, operation, ranks, namespace=None):
+        ctx = self.context
+        ctx.update(operation=operation, logical_members=ranks, namespace=namespace)
+        if operation == "creating":
+            return
+        if operation == "created":
+            ctx["created_groups"] += 1
+            if ctx["created_groups"] % 8:
+                return
+        if operation == "warming":
+            ctx["warmup_index"] += 1
+        record_hbm(self.recorder, "groups_" + operation, self.iteration, **ctx)
+
+
+def capture_failure(recorder, error, iteration, progress=None):
+    """Never let a secondary diagnostic exception replace the original NCCL failure."""
+    try:
+        record_hbm(recorder, "recovery_error", iteration, failure=str(error)[:2048],
+                   **(progress.context if progress else {}))
+    except Exception as secondary:
+        print(f"recovery_error sampling failed: {secondary!r}", file=sys.stderr, flush=True)
 
 
 def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder):
@@ -143,9 +191,10 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
     faults = {e["iteration"]: e for e in spec["faults"] if e["event_id"] >= attempt["next_event"]}
     first = True
     cyclic = cyclic_samples(spec)
-    t0 = spec["mode"] in ("t0-14b", *SPLIT_T0)
+    mode = spec.get("mode")
+    t0 = mode in ("t0-14b", *SPLIT_T0)
     measure_dp = cyclic and (t0 or spec["case_id"].startswith("T4-"))
-    if spec["mode"] in SPLIT_T0:
+    if mode in SPLIT_T0:
         import torch.distributed as c10d
 
         split_calls = 0
@@ -166,6 +215,9 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         from chain_observer import ChainObserver
 
         chain = ChainObserver(spec, recorder, space)
+        recorder.external_budget = chain.table.get("recovery_external_bytes")
+    elif t0 and "world_size" in spec:
+        recorder.external_budget = chain_hbm_profile(spec["world_size"])["reserve_bytes"]
     if spec.get("donor_report") is True:
         from donor_observer import DonorObserver
 
@@ -207,6 +259,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         nonlocal first
         bound = signature.bind(*args, **kwargs)
         iteration = int(bound.arguments["iteration"])
+        recorder.current_iteration = iteration + 1
         if first or cyclic:
             from megatron.training import get_args
             effective = get_args()
@@ -274,12 +327,12 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                 chain.setup(effective)
             if chain or t0:
                 record_hbm(recorder, "training_ready", iteration)
-            if spec["mode"] in SPLIT_T0:
+            if mode in SPLIT_T0:
                 c10d.split_group = original_split
                 world_bound = c10d.group.WORLD.bound_device_id is not None
                 actual = os.environ["NU_DISABLE_SPLIT_GROUP"]
                 recorder.emit("split_policy", disabled=actual, world_bound=world_bound, split_calls=split_calls)
-                if (actual != SPLIT_T0[spec["mode"]] or world_bound != (actual == "0")
+                if (actual != SPLIT_T0[mode] or world_bound != (actual == "0")
                         or bool(split_calls) != (actual == "0")):
                     raise ValueError("split policy or observed group creation differs from paired t0")
             pending["previous_commit"] = time.perf_counter()
@@ -319,6 +372,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             elif rank == 0:
                 recorder.emit("no_active_target", iteration=iteration, event_id=event["event_id"])
         recovery = bool(bound.arguments.get("recovery_step_state")) or pending["fault"]
+        if chain and recovery:
+            record_hbm(recorder, "training_ready", iteration + 1)
         if diagnostics:
             diagnostics.iteration = iteration + 1
             if recovery or iteration + 1 in (5, 6, 7):
@@ -453,6 +508,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         def injection(event):
             pending["fault"] = True
             pending["fault_iteration"] = event.iteration
+            recorder.current_iteration = event.iteration + 1
             event_id = chain.number - 1 if chain else next(
                 e["event_id"] for e in spec["faults"] if e["iteration"] == event.iteration)
             if spec.get("mode") == ATOMIC:
@@ -475,6 +531,9 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         @functools.wraps(rebuild)
         def rebuild_groups(*args, **kwargs):
             pending["groups_start"] = time.perf_counter()
+            if chain:
+                pending["progress"] = GroupProgress(recorder, pending["fault_iteration"] + 1)
+                kwargs["progress"] = pending["progress"]
             return rebuild(*args, **kwargs)
 
         @functools.wraps(active_group)
@@ -485,7 +544,10 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                 recorder.emit("training_groups_end", iteration=pending["fault_iteration"],
                               duration_s=time.perf_counter() - pending.pop("groups_start"))
                 if chain:
-                    record_hbm(recorder, "groups_ready", pending["fault_iteration"] + 1)
+                    progress = pending.pop("progress")
+                    record_hbm(recorder, "groups_ready", progress.iteration,
+                               created_groups=progress.context["created_groups"],
+                               warmed_groups=progress.context["warmup_index"])
             return group
 
         space["reconfigure_nonuniform_parallel_process_groups"] = rebuild_groups
@@ -525,7 +587,20 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
 
         space["launch_async_segments"] = transfer
         key = "_run_nonuniform_parallel_prototype_elastic_recovery"
-        space[key] = observe(space[key], recorder, "recovery_setup")
+        recovery = space[key]
+        if chain:
+            @functools.wraps(recovery)
+            def traced_recovery(*args, **kwargs):
+                iteration = pending["fault_iteration"] + 1
+                record_hbm(recorder, "recovery_begin", iteration)
+                try:
+                    return recovery(*args, **kwargs)
+                except Exception as error:
+                    capture_failure(recorder, error, iteration, pending.get("progress"))
+                    recorder.captured_error_id = id(error)
+                    raise
+
+        space[key] = observe(traced_recovery if chain else recovery, recorder, "recovery_setup")
     else:
         # Native save helper is looked up by checkpoint_and_decide_exit's globals.
         check_space = space["checkpoint_and_decide_exit"].__globals__
@@ -582,6 +657,11 @@ def main() -> None:
         print("evaluation environment", json.dumps(effective_env, sort_keys=True), flush=True)
         print("evaluation argv", json.dumps(train_args), flush=True)
     recorder = Recorder(directory / "events", rank, attempt["attempt"])
+    if spec["mode"] == "chain":
+        from group_lifecycle import NativeLifetimes
+
+        os.environ.pop("NCCL_DEBUG_FILE", None)
+        recorder.native = NativeLifetimes(Path(stream.name), stream.tell())
     sys.path.insert(0, str(ROOT / "Megatron-LM"))
     sys.path.insert(0, str(ROOT))
     script = ROOT / ("pretrain_gpt_nu.py" if spec["method"] == "soft" else "pretrain_gpt.py")
@@ -619,12 +699,24 @@ def main() -> None:
         donor = install_hooks(vars(training), spec, attempt, recorder)
         try:
             runpy.run_path(str(script), run_name="__main__")
+        except Exception as error:
+            if (spec["mode"] == "chain" and getattr(recorder, "captured_error_id", None) != id(error)
+                    and any(word in str(error).lower() for word in ("nccl", "rccl", "cuda error"))):
+                capture_failure(recorder, error, getattr(recorder, "current_iteration", 0))
+            raise
         finally:
             if spec["mode"] == "chain":
                 from hcu_megatron.features_manager.nonuniform.chain_table import \
                     finish_chain_shadow
 
-                finish_chain_shadow()
+                primary = sys.exc_info()[1]
+                try:
+                    finish_chain_shadow()
+                except Exception as secondary:
+                    if not isinstance(primary, Exception):
+                        raise
+                    recorder.emit("error", error_type=type(secondary).__name__,
+                                  message=f"finish_chain_shadow after {primary!r}: {secondary}", status="failed")
             if donor:
                 donor.publish_ready(recorder)
         recorder.emit("process_complete")

@@ -299,12 +299,14 @@ def register_retained_recovery_group(group, snapshot, mapped):
     c10d._register_process_group(name, group)
 
 
-def _warm_recovery_groups(groups: list[tuple[tuple[int, ...], Any]]) -> None:
+def _warm_recovery_groups(groups: list[tuple[tuple[int, ...], Any]], progress=None) -> None:
     """Run blocking reductions in the local projection of the global creation order."""
     rank = get_nonuniform_parallel_logical_rank()
     for ranks, group in groups:
         if len(ranks) == 1:
             continue
+        if progress is not None:
+            progress("warming", ranks)
         payload = torch.tensor([rank + 1], device="cuda", dtype=torch.int64)
         dist.all_reduce(payload, group=group)
         # Reading the device result also fences this group before the next lazy init.
@@ -318,6 +320,7 @@ def reconfigure_nonuniform_parallel_process_groups(
     *,
     force_recreate: bool = False,
     sequence_parallel: bool | None = None,
+    progress=None,
 ) -> None:
     """Replace cached process groups whose topology membership changed.
 
@@ -363,14 +366,16 @@ def reconfigure_nonuniform_parallel_process_groups(
             fresh = tuple(
                 ranks for ranks in specs if (namespace, ranks) not in _NONUNIFORM_PARALLEL_PROCESS_GROUP_CACHE
             )
-            created = _create_ordered_groups(fresh, namespace=namespace, lazy_init=True)
+            created = _create_ordered_groups(fresh, namespace=namespace, lazy_init=True, progress=progress)
             pending.extend((ranks, created[ranks]) for ranks in fresh if rank in ranks)
+        if progress is not None:
+            progress("registered", ())
         # Rendezvous on the generation-specific store before any warmup,
         # including on ranks that only retained cached handles.
         store = dist.distributed_c10d._get_default_store()
         store.set(f"nu-warm-ready/{rank}", "1")
         store.wait([f"nu-warm-ready/{r}" for r in active_group_ranks])
-        _warm_recovery_groups(pending)
+        _warm_recovery_groups(pending, progress=progress)
         return
 
     active_group = _create_ordered_groups(
@@ -1047,6 +1052,7 @@ def _create_ordered_groups(
     namespace: str,
     batch_disjoint_groups: bool = False,
     lazy_init: bool = False,
+    progress=None,
 ) -> dict[tuple[int, ...], Any]:
     """Create process groups in deterministic globally synchronized rounds.
 
@@ -1095,9 +1101,13 @@ def _create_ordered_groups(
                 )
             pending = deferred
     for ranks in pending:
+        if progress is not None:
+            progress("creating", ranks, namespace)
         cache[namespace, ranks] = dist.new_group(
             ranks=list(nonuniform_parallel_distributed_ranks(ranks)), **group_kwargs
         )
+        if progress is not None:
+            progress("created", ranks, namespace)
     return {ranks: cache[namespace, ranks] for ranks in deduped_rank_groups}
 
 

@@ -174,6 +174,16 @@ def test_first_allocation_skips_only_busy_nodes():
     assert cluster.preflight.idle_nodes(output, candidates, 1, excluded=()) == candidates[:1]
 
 
+def test_excerpt_keeps_primary_rank_despite_shutdown_noise(tmp_path):
+    for rank in range(12):
+        (tmp_path / f"rank-{rank}.log").write_text("Traceback: remote peer closed\n")
+    (tmp_path / "rank-120.log").write_text("Failed to CUDA calloc 2818048 bytes\n" + "noise\n" * 90)
+    (tmp_path / "rank-114.log").write_text("ib_plugin.c:998 -> 6\n")
+    failure_excerpt(tmp_path)
+    rows = json.loads((tmp_path / "failure_excerpt.json").read_text())
+    assert len(rows) == 8 and "2818048" in rows[0]["tail"] and "ib_plugin.c" in rows[1]["tail"]
+
+
 def test_failed_archive_preserves_excerpt_only(tmp_path):
     part = tmp_path / "p3-pp4"
     path = part / "attempts/0/ranks/rank-98.log"

@@ -99,7 +99,9 @@ def select_pool(run: Path, jobs: list[str], count: int, minutes: int, margin: in
         raise ValueError("cross-job smoke needs exactly two jobs and two nodes")
     required = (minutes + margin) * 60
     records, idle, starts, remaining = {}, {}, {}, {}
-    excluded = set(exclude_nodes)
+    import preflight
+
+    excluded = preflight.CHAIN_EXCLUDED.union(exclude_nodes)
     allowed = None
     if nodelist:
         requested = subprocess.check_output(["scontrol", "show", "hostnames", nodelist],
