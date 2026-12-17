@@ -84,8 +84,8 @@ from megatron.core.nonuniform_parallel_layout import (
 from megatron.core.nonuniform_parallel_migration import (DONOR, INTRA_REPLICA,
                                                          SELF)
 from megatron.core.nonuniform_parallel_recovery_landing import (
-    land_recovered_model_optimizer, prepare_recovery_transfer,
-    release_retired_state)
+    DDPBuildSpec, land_recovered_model_optimizer, prepare_recovery_transfer,
+    release_retired_state, wrap_recovered_model)
 from megatron.core.nonuniform_parallel_recovery_policy import (
     NonuniformParallelPrototypeFaultEvent, RecoveryAction,
     unavailable_source_ranks)
@@ -1097,6 +1097,7 @@ def setup_model_and_optimizer(
     pg_collection: ProcessGroupCollection | MultiModuleProcessGroupCollection | None = None,
     initialize_nonuniform_parallel_runtime: bool = True,
     optimizer_param_group_sync_group=None,
+    recovery_transfer=None,
 ):
     """Setup model and optimizer."""
     args = get_args()
@@ -1140,9 +1141,31 @@ def setup_model_and_optimizer(
                 pg_collection=pg_collection,
             )
 
-    model = _build_model_wrapper(wrap_with_ddp)
-    unwrapped_model = unwrap_model(model)
+    model = _build_model_wrapper(wrap_with_ddp and recovery_transfer is None)
     nonuniform_parallel_runtime = get_active_nonuniform_parallel_runtime()
+    if recovery_transfer is not None:
+        # Install the migrated shards before constructing DDP. The optimizer needs
+        # the final wrapper's config, process groups and gradient buffers.
+        if cfg_container is not None and getattr(cfg_container, "model", None) is not None:
+            ddp_config = dataclasses.replace(cfg_container.ddp)
+        else:
+            ddp_config = get_megatron_ddp_config(args)
+        ddp_config.bucket_size = resolve_ddp_bucket_size(
+            ddp_config, pg_collection.dp_cp, ddp_config.overlap_grad_reduce,
+            sum(p.numel() for chunk in model for p in chunk.parameters()),
+        )
+        specs = [
+            DDPBuildSpec(
+                config=get_model_config(chunk), ddp_config=ddp_config, pg_collection=pg_collection,
+                disable_bucketing=i > 0 or args.overlap_param_gather_with_optimizer_step,
+                wrapper_cls=DDP,
+            )
+            for i, chunk in enumerate(model)
+        ]
+        model = wrap_recovered_model(
+            recovery_transfer, model, specs, target_runtime=nonuniform_parallel_runtime
+        )
+    unwrapped_model = unwrap_model(model)
     if nonuniform_parallel_runtime is not None and initialize_nonuniform_parallel_runtime:
         nonuniform_parallel_runtime.canonicalize_model_parameters_after_build(
             model, base_seed=args.seed
@@ -2434,6 +2457,13 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
                 torch.cuda.empty_cache()
             else:
                 scheduler_state = opt_param_scheduler.state_dict()
+            direct_install = (
+                retire_source and args.bf16 and not args.use_distributed_optimizer
+                and not getattr(args, "use_layer_wise_distributed_optimizer", False)
+                and not getattr(args, "reuse_fp32_param", False)
+                and not args.use_torch_fsdp2 and not args.use_megatron_fsdp
+                and not args.data_parallel_random_init
+            )
             saved_load, saved_pretrained = args.load, args.pretrained_checkpoint
             saved_iteration = args.iteration
             saved_flops = args.num_floating_point_operations_so_far
@@ -2447,6 +2477,7 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
                     cfg_container=cfg_container,
                     pg_collection=target_runtime.pg_collection,
                     initialize_nonuniform_parallel_runtime=False,
+                    recovery_transfer=transfer_handle if direct_install else None,
                     # Only the damaged replica rebuilds here, and its ranks
                     # are exactly the repaired model-parallel group. The
                     # optimizer's param-group alignment all-gather runs on
@@ -2461,7 +2492,8 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
                 args.iteration = saved_iteration
                 args.num_floating_point_operations_so_far = saved_flops
             rebuilt_model, report = land_recovered_model_optimizer(
-                transfer_handle, rebuilt_model, optimizer, target_runtime=target_runtime
+                transfer_handle, rebuilt_model, optimizer, target_runtime=target_runtime,
+                prebound=direct_install,
             )
             opt_param_scheduler.load_state_dict(scheduler_state)
             _log_nonuniform_parallel_recovery_event(

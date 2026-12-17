@@ -59,20 +59,25 @@ def load_source(path, injected=None, names=None):
     ast.fix_missing_locations(tree)
     module = types.ModuleType(f"_recovery_cpu_{path.stem}_{len(sys.modules)}")
     sys.modules[module.__name__] = module
+    if path.parent == CORE:
+        module.__package__ = "_recovery_cpu_core"
     module.__dict__.update({k: v for k, v in (injected or {}).items() if not k.startswith("__")})
     exec(compile(tree, str(path), "exec"), module.__dict__)
     return module
 
 
 @pytest.fixture
-def modules():
+def modules(monkeypatch):
     enums = runpy.run_path(str(CORE / "transformer/enums.py"))
+    # Resolve the real layout's lazy relative imports without bootstrapping GPU extensions.
+    monkeypatch.setitem(sys.modules, "_recovery_cpu_core.transformer.enums", NS(**enums))
     layout = load_source(
         CORE / "nonuniform_parallel_layout.py",
         {
             "LayerType": enums["LayerType"],
         },
     )
+    monkeypatch.setitem(sys.modules, "_recovery_cpu_core.nonuniform_parallel_layout", layout)
     policy = load_source(CORE / "nonuniform_parallel_recovery_policy.py", vars(layout))
     stub = load_source(CORE / "nonuniform_parallel_recovery_stub.py", vars(policy))
     pipeline = load_source(CORE / "transformer/pipeline_parallel_layer_layout.py", enums)
@@ -404,6 +409,7 @@ def test_executor_roles_and_groups_after_migration(modules, monkeypatch, kind, s
             {
                 "Any": object,
                 "NamedTuple": NamedTuple,
+                "train_step": NS(chain=None),
                 "get_active_nonuniform_parallel_runtime": lambda: old_runtime,
                 "decide_recovery": lambda *a: decision,
                 "json": json,

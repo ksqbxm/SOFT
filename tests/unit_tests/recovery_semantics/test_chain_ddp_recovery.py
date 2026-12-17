@@ -37,6 +37,38 @@ def _pair(groups, overlap):
     return model, optimizer
 
 
+def _direct_pair(groups, overlap, handle, runtime, monkeypatch):
+    raw = torch.nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
+    initial = _storage_weakref(raw.weight)
+    spec = landing.DDPBuildSpec(
+        SimpleNamespace(calculate_per_token_loss=False),
+        DistributedDataParallelConfig(overlap_grad_reduce=overlap, grad_reduce_in_fp32=True),
+        pg_collection=groups,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(handle, "_wait_complete", False)
+        with pytest.raises(RuntimeError, match="drained"):
+            landing.wrap_recovered_model(handle, [raw], [spec], target_runtime=runtime)
+    [model] = landing.wrap_recovered_model(handle, [raw], [spec], target_runtime=runtime)
+    assert initial.expired()
+    param = raw.weight
+    assert param.data_ptr() == next(t.data_ptr() for k, t in handle.local_targets.items()
+                                    if k.state_kind == transfer.RecoveryStateKind.MODEL)
+    # Run Megatron's actual FP32 master construction. Only the base optimizer's
+    # CUDA loss scale and the CUDA type dispatch need adapting for CPU.
+    cls = landing.Float16OptimizerWithFloat16Params
+    base = torch.optim.Adam([param])
+    with monkeypatch.context() as patch:
+        patch.setattr(cls.__base__, "__init__", lambda self, opt, *_: setattr(self, "optimizer", opt))
+        patch.setattr(param, "type", lambda: "torch.cuda.BFloat16Tensor")
+        patch.setattr(param, "detach", lambda: pytest.fail("master copied from BF16"))
+        optimizer = cls(base, None, None, None)
+    assert not hasattr(param, "_nu_recovered_master")
+    assert param.main_param.data_ptr() == next(t.data_ptr() for k, t in handle.local_targets.items()
+                                               if k.state_kind == transfer.RecoveryStateKind.MASTER)
+    return model, optimizer
+
+
 def _train(model, optimizer, count):
     calls = []
     overlap = model.ddp_config.overlap_grad_reduce
@@ -148,6 +180,8 @@ def test_two_faults_rebuild_and_park_controller(tmp_path, monkeypatch, overlap, 
     runtime = SimpleNamespace(pg_collection=groups, _semantic_id_for_param_name=lambda _: semantic)
     source_runtime = SimpleNamespace(**vars(runtime), release_grad_sync_plan=lambda: None)
     model, optimizer = _pair(groups, overlap)
+    reference = torch.nn.Parameter(model.module.weight.detach().float())
+    reference_optim = torch.optim.Adam([reference])
     with ThreadPoolExecutor(16) as pool:
         try:
             for epoch, (step, fault) in enumerate(zip((20, 26), faults), 1):
@@ -196,11 +230,22 @@ def test_two_faults_rebuild_and_park_controller(tmp_path, monkeypatch, overlap, 
                     assert not optimizer.optimizer.state
                 transfer.launch_async_segments(handle, {transfer.SELF})
                 handle.wait()
-                target, next_optimizer = _pair(groups, overlap)
+                if retire:
+                    target, next_optimizer = _direct_pair(groups, overlap, handle, runtime, monkeypatch)
+                    bucket, = target.bucket_groups
+                    grad_buffer = target.module.weight.main_grad
+                else:
+                    target, next_optimizer = _pair(groups, overlap)
                 [rebuilt], report = landing.land_recovered_model_optimizer(
-                    handle, target, next_optimizer, target_runtime=runtime
+                    handle, target, next_optimizer, target_runtime=runtime, prebound=retire
                 )
-                assert report.rebuilt_buckets == 1 and not target.bucket_groups
+                assert report.rebuilt_buckets == 1
+                if retire:
+                    assert rebuilt is target and rebuilt.bucket_groups[0] is bucket
+                    assert rebuilt.module.weight.main_grad is grad_buffer
+                    del bucket, grad_buffer
+                else:
+                    assert not target.bucket_groups
                 torch.testing.assert_close(rebuilt.module.weight, expected)
                 master = rebuilt.module.weight.main_param
                 if retire:
@@ -214,6 +259,14 @@ def test_two_faults_rebuild_and_park_controller(tmp_path, monkeypatch, overlap, 
                     landing.release_retired_state([model], [rebuilt], optimizer, next_optimizer)
                 model, optimizer, source = rebuilt, next_optimizer, decision.target_layout
             _train(model, optimizer, 1)
+            for _ in range(27):
+                reference.grad = torch.ones_like(reference)
+                reference_optim.step()
+            master = model.module.weight.main_param
+            torch.testing.assert_close(master, reference, rtol=0, atol=0)
+            torch.testing.assert_close(
+                optimizer.optimizer.state[master], reference_optim.state[reference], rtol=0, atol=0
+            )
         finally:
             chain._release_controller()
         parked.result(timeout=5)
