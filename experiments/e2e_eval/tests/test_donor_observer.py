@@ -114,13 +114,12 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(): pass
     rows = []
     recorder = SimpleNamespace(rank=1, emit=lambda event, **kw: rows.append(dict(event=event, **kw)))
     attempt = dict(physical_ranks=[0, 1], next_event=0, attempt=0)
-    spec = dict(method="soft", mode="formal", faults=[], donor_report=enabled, gbs=32, contract={"recompute": None})
+    spec = dict(method="soft", faults=[], donor_report=enabled, gbs=32, contract={"recompute": None})
     donor = entrypoint.install_hooks(space, spec, attempt, recorder)
     for i in range(7):
         space["train_step"](None, i, i == 2)
         space["training_log"](i+1)
-    assert not any(r["event"] in ("recovery_diagnostic_span", "recovery_install") for r in rows)
-    assert [r["peak_allocated_bytes"] for r in rows if r["event"] == "commit"] == [42] * 7
+    assert not any(r["event"] == "recovery_diagnostic_span" for r in rows)
     if enabled:
         donor.publish_ready(recorder)
         assert [r["iteration"] for r in rows if r.get("name") == "donor_grad_sync"] == [3, 5, 6, 7]

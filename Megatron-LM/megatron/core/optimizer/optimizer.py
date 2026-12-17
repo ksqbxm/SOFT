@@ -724,20 +724,8 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
                         # float16 params:
                         if param.type() in ['torch.cuda.HalfTensor', 'torch.cuda.BFloat16Tensor']:
                             float16_params_this_group.append(param)
-                            # A recovered FP32 shard already owns the exact optimizer values.
-                            # Consume it once, without round-tripping through the BF16 model.
-                            recovered = vars(param).pop("_nu_recovered_master", None)
-                            if recovered is None:
-                                main_param = param.detach().clone().float()
-                            else:
-                                if (
-                                    recovered.dtype != torch.float32
-                                    or recovered.shape != param.shape
-                                    or recovered.device != param.device
-                                    or recovered.requires_grad
-                                ):
-                                    raise ValueError("invalid recovered FP32 master shard")
-                                main_param = recovered.detach()
+                            # Create a copy
+                            main_param = param.detach().clone().float()
                             # Copy tensor model parallel attributes.
                             tensor_parallel.copy_tensor_model_parallel_attributes(main_param, param)
                             copy_optimizer_param_metadata(main_param, param)

@@ -53,13 +53,7 @@ from megatron.core.optimizer.optimizer import (
     copy_optimizer_param_metadata,
 )
 
-__all__ = [
-    "DDPBuildSpec",
-    "land_recovered_model_optimizer",
-    "prepare_recovery_transfer",
-    "release_retired_state",
-    "wrap_recovered_model",
-]
+__all__ = ["DDPBuildSpec", "land_recovered_model_optimizer", "prepare_recovery_transfer", "release_retired_state"]
 
 
 @dataclass(frozen=True)
@@ -301,88 +295,40 @@ def _retire_transfer_source(
             owner.model_chunks = []
 
 
-def wrap_recovered_model(
-    handle: RecoveryTransferHandle,
-    raw_chunks: list[torch.nn.Module],
-    specs: Sequence[DDPBuildSpec],
-    *,
-    target_runtime: Any,
-) -> list[torch.nn.Module]:
-    """Bind migrated BF16 weights before creating the chain's only DDP and optimizer."""
-    if not handle._wait_complete or not handle.retire_source or handle.local_source_tensors:
-        raise RuntimeError("direct installation requires a drained, retired transfer")
-    if not specs or any(spec.ddp_config.use_distributed_optimizer for spec in specs):
-        raise ValueError("direct installation requires non-distributed optimizer DDP")
-    if any(_is_ddp_like_wrapper(chunk) for chunk in raw_chunks):
-        raise ValueError("bind recovered weights before DDP construction")
-    records = _validated_target_records(handle, raw_chunks, target_runtime)
-    if not records or {r.param for r in records} != {p for c in raw_chunks for p in c.parameters()}:
-        raise ValueError("incomplete recovery parameter mapping")
-    params = _replace_local_model_parameters(
-        records, handle.local_targets, handle.param_schema, handle.context, handle.rank
-    )
-    # Drop the temporary model weights before DDP allocates the FP32 gradient buffer.
-    del records
-    for semantic, param in params.items():
-        if param.requires_grad and param.dtype == torch.bfloat16:
-            key = _state_key(semantic, RecoveryStateKind.MASTER, torch.float32)
-            if key not in handle.local_targets:
-                raise ValueError(f"missing recovered FP32 master for {semantic}")
-            param._nu_recovered_master = handle.local_targets[key]
-    wrapped, _ = _rebuild_ddp_wrappers(raw_chunks, specs)
-    return wrapped
-
-
-def _validated_target_records(handle, raw_chunks, runtime):
-    _validate_runtime_target_layout(runtime, handle.context)
-    _validate_runtime_recovery_epoch(runtime, handle.context)
-    records = _collect_local_parameter_records(
-        raw_chunks, semantic_id_for_param_name=_resolve_semantic_id_for_param_name(None, runtime=runtime)
-    )
-    _validate_recovered_tensor_keys(handle.local_targets)
-    _validate_recovered_tensor_coverage(
-        handle.local_targets, records, handle.state_keys, handle.rank, handle.param_schema, handle.context
-    )
-    return records
-
-
 def land_recovered_model_optimizer(
     handle: RecoveryTransferHandle,
     target_model: list[torch.nn.Module] | torch.nn.Module,
     target_optimizer: Any,
     *,
     target_runtime: Any | None = None,
-    prebound: bool = False,
 ) -> tuple[list[torch.nn.Module], RecoveryReport]:
     """Land a completed transfer into one damaged rank's target objects."""
 
     if not handle._wait_complete:
         raise RuntimeError("recovery transfer must complete successfully before landing")
+    rank = handle.rank
+    context = handle.context
+    param_schema = handle.param_schema
+    _validate_runtime_target_layout(target_runtime, context)
+    _validate_runtime_recovery_epoch(target_runtime, context)
     target_chunks = _as_model_list(target_model)
     target_raw_chunks = [_unwrap_ddp_wrapped_model_chunk(chunk) for chunk in target_chunks]
-    target_records = _validated_target_records(handle, target_raw_chunks, target_runtime)
+    target_mapper = _resolve_semantic_id_for_param_name(None, runtime=target_runtime)
+    target_records = _collect_local_parameter_records(
+        target_raw_chunks, semantic_id_for_param_name=target_mapper
+    )
+    _validate_recovered_tensor_keys(handle.local_targets)
+    _validate_recovered_tensor_coverage(
+        handle.local_targets, target_records, handle.state_keys, rank, param_schema, context
+    )
+
+    target_ddp_build_specs = _derive_ddp_build_specs(target_chunks, runtime=target_runtime)
     target_float16_optimizer = _resolve_float16_optimizer(target_optimizer)
     target_optimizer_records = _collect_optimizer_records(target_float16_optimizer, target_records)
-    if prebound:
-        new_params_by_semantic = {r.semantic_id: r.param for r in target_records}
-        for semantic, param in new_params_by_semantic.items():
-            key = _model_state_key(handle.local_targets, semantic)
-            if not param.is_set_to(handle.local_targets[key]):
-                raise RuntimeError(f"DDP lost the recovered model shard for {semantic}")
-            if param.requires_grad and param.dtype == torch.bfloat16:
-                master = _state_key(semantic, RecoveryStateKind.MASTER, torch.float32)
-                if (
-                    semantic not in target_optimizer_records
-                    or hasattr(param, "_nu_recovered_master")
-                    or not param.main_param.is_set_to(handle.local_targets[master])
-                ):
-                    raise RuntimeError(f"optimizer lost the recovered master shard for {semantic}")
-    else:
-        target_ddp_build_specs = _derive_ddp_build_specs(target_chunks, runtime=target_runtime)
-        old_param_ids = {id(record.param) for record in target_records}
-        new_params_by_semantic = _replace_local_model_parameters(
-            target_records, handle.local_targets, handle.param_schema, handle.context, handle.rank
-        )
+    old_param_ids = {id(record.param) for record in target_records}
+    new_params_by_semantic = _replace_local_model_parameters(
+        target_records, handle.local_targets, param_schema, context, rank
+    )
     rebuilt_optimizer_states = _rebuild_float16_optimizer(
         target_float16_optimizer,
         target_optimizer_records,
@@ -390,20 +336,15 @@ def land_recovered_model_optimizer(
         handle.local_targets,
         handle.optimizer_state_metadata,
     )
-    if prebound:
-        rebuilt_model = target_chunks
-        rebuilt_buckets = sum(
-            len(chunk.bucket_groups) + len(getattr(chunk, "expert_parallel_bucket_groups", ()))
-            for chunk in target_chunks
-        )
-    else:
-        _clear_old_wrapper_references(target_chunks)
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        rebuilt_model, rebuilt_buckets = _rebuild_ddp_wrappers(
-            target_raw_chunks, target_ddp_build_specs
-        )
-        _assert_no_stale_references(target_float16_optimizer, rebuilt_model, old_param_ids)
+    _clear_old_wrapper_references(target_chunks)
+    # Release unused DDP1 allocator blocks before allocating DDP2. Live
+    # parameters and optimizer state are unaffected.
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    rebuilt_model, rebuilt_buckets = _rebuild_ddp_wrappers(
+        target_raw_chunks, target_ddp_build_specs
+    )
+    _assert_no_stale_references(target_float16_optimizer, rebuilt_model, old_param_ids)
 
     return rebuilt_model, RecoveryReport(
         bytes_moved=handle.report.bytes_moved,

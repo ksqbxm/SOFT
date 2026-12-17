@@ -131,42 +131,6 @@ def record_hbm(recorder, phase, iteration):
                   free_bytes=free, capacity_bytes=total, outside_allocator_bytes=total - free - reserved)
 
 
-def _observe_recovery_install(space, recorder, pending):
-    """Measure a rebuilt rank after its last transfer without losing earlier allocator peaks."""
-    cuda = space["torch"].cuda
-    setup = space["setup_model_and_optimizer"]
-    land = space["land_recovered_model_optimizer"]
-    iteration = pending["fault_iteration"] + 1
-    peaks = {}
-
-    @functools.wraps(setup)
-    def begin(*args, **kwargs):
-        space["setup_model_and_optimizer"] = setup
-        record_hbm(recorder, "install_begin", iteration)
-        peaks.update(pre_peak_allocated_bytes=cuda.max_memory_allocated(),
-                     pre_peak_reserved_bytes=cuda.max_memory_reserved())
-        cuda.reset_peak_memory_stats()
-        result = setup(*args, **kwargs)
-        record_hbm(recorder, "optimizer_ready", iteration)
-        return result
-
-    @functools.wraps(land)
-    def finish(*args, **kwargs):
-        space["land_recovered_model_optimizer"] = land
-        result = land(*args, **kwargs)
-        peaks.update(peak_allocated_bytes=cuda.max_memory_allocated(),
-                     peak_reserved_bytes=cuda.max_memory_reserved())
-        cuda.reset_peak_memory_stats()
-        record_hbm(recorder, "install_end", iteration)
-        params = {p for chunk in result[0] for p in chunk.parameters()}
-        pending["install"] = dict(peaks, prebound=kwargs.get("prebound", False),
-                                  num_params=sum(p.numel() for p in params))
-        return result
-
-    space["setup_model_and_optimizer"] = begin
-    space["land_recovered_model_optimizer"] = finish
-
-
 def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder):
     """Install hooks in the actual training function globals, after HCU patching."""
     train = namespace["train"]
@@ -448,19 +412,11 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
             if cyclic:
                 state.update(interval_start_s=pending["previous_commit"], interval_end_s=now,
                              learning_rate=bound.arguments.get("learning_rate"))
-            peaks = dict(peak_allocated_bytes=torch.cuda.max_memory_allocated())
-            if spec.get("mode") in P3_MODES or chain:
-                peaks["peak_reserved_bytes"] = torch.cuda.max_memory_reserved()
-            install = pending.pop("install", None)
-            if install is not None:
-                recorder.emit("recovery_install", iteration=iteration, **install,
-                              post_peak_allocated_bytes=peaks["peak_allocated_bytes"],
-                              post_peak_reserved_bytes=peaks["peak_reserved_bytes"])
-                # The original recovery window extends through the credited commit.
-                peaks = {k: max(install["pre_" + k], install[k], v) for k, v in peaks.items()}
             recorder.emit("commit", **dict(state, duration_s=wall - pending["saved_s"]), commit_interval_s=wall,
                           train_step_s=state["duration_s"], consumed_samples=int(get_args().consumed_train_samples),
-                          **peaks)
+                          peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+                          **({"peak_reserved_bytes": torch.cuda.max_memory_reserved()}
+                             if spec.get("mode") in P3_MODES or chain else {}))
             if (chain and pending["fault"]) or ((chain or t0) and iteration == 20):
                 record_hbm(recorder, "commit", iteration)
             if chain:
@@ -558,8 +514,6 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                                       drained_waves=handle.drained_waves, max_staging_bytes=handle.max_staging_bytes,
                                       reused_self_bytes=handle.reused_self_bytes, retire_source=handle.retire_source,
                                       remaining_source_keys=len(handle.local_source_tensors))
-                        if phase == "intra" and handle.retire_source:
-                            _observe_recovery_install(space, recorder, pending)
                 recorder.emit(
                     "transfer_end", iteration=pending["fault_iteration"], duration_s=time.perf_counter() - start,
                     local_work=getattr(handle, "phase_has_local_work", True), launch_wall_ns=launch_wall_ns,
