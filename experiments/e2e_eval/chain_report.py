@@ -147,7 +147,9 @@ def _lines(path):
 
 
 def _step(i, rows, active, gbs, expected, clock, layout):
-    _check(set(rows) == active, f"missing or unexpected ranks at step {i}")
+    if rows.keys() != active:
+        raise ValueError(f"missing or unexpected ranks at step {i}, missing={sorted(active - rows.keys())}, "
+                         f"unexpected={sorted(rows.keys() - active)}")
     samples = []
     losses = {}
     for rank, row in rows.items():

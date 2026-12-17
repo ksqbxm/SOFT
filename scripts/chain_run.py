@@ -19,8 +19,8 @@ from experiments.e2e_eval.store_launch import check_exchange
 from scripts import batch4_cluster as batch
 from scripts import cross_job_gpu
 from scripts.chain_stages import CPU_ENV, failure_excerpt
-from scripts.t3_fast import (ABLATION_BASE, ABLATION_PATH, SCALE, WORLD_MTTI,
-                             WORLD_PATHS, load_path)
+from scripts.t3_fast import (ABLATION_PATH, SCALE, WORLD_MTTI, WORLD_PATHS,
+                             load_path)
 
 RUNS = batch.RUNS
 # Exact DP2 evidence from the pre-fix w64 t0. No other cross-commit evidence is accepted.
@@ -290,10 +290,9 @@ def main():
         proof = args.smoke / "smoke/run"
         verify_smoke_exchange(proof)
         summary = verify(proof)
-        smoke_commit = ABLATION_BASE if args.ablation else source_identity()["commit"]
         if (summary["status"] != "ok" or len(summary["faults"]) != 2
                 or read_json(proof / "shared_samples.json")["cache_sha256"] != sha(CACHE / "cache.json")
-                or read_json(proof / "provenance.json")["source"]["commit"] != smoke_commit):
+                or read_json(proof / "provenance.json")["source"]["commit"] != source_identity()["commit"]):
             raise ValueError("two-node smoke did not validate this cache and commit")
         tables = chain_jobs(args.paths, args.library, args.only, args.world_size, args.group, ablation=args.ablation)
     if supplement:

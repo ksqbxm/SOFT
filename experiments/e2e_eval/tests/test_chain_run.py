@@ -13,11 +13,12 @@ from scripts import chain_run, chain_suite, t3_fast
 
 
 @pytest.mark.parametrize("level", t3_fast.ABLATIONS)
-def test_ablation_suite_uses_only_existing_baselines(monkeypatch, level):
+def test_ablation_suite_reuses_t0_and_requires_current_smoke(monkeypatch, level):
     calls = []
     head = "b" * 40
     monkeypatch.setattr(chain_suite.subprocess, "check_output", lambda cmd, **kw: head if "HEAD" in cmd else "")
     monkeypatch.setattr(chain_suite.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    monkeypatch.setattr(chain_suite, "run_controller", calls.append)
     argv = ["chain_suite", "2", "--jobid", "1234", "--commit", head, "--ablation", level]
     monkeypatch.setattr(sys, "argv", argv)
     chain_suite.main()
@@ -27,7 +28,7 @@ def test_ablation_suite_uses_only_existing_baselines(monkeypatch, level):
         assert cmd[cmd.index("--world-size")+1] == "64" and cmd[cmd.index("--ablation")+1] == level
         assert level in cmd[cmd.index("--output")+1]
     assert t3[t3.index("--dp-sync")+1] == chain_suite.RUNS / "soft_chain_w64_5358fc6_t0/t0-14b/dp_sync.json"
-    assert main[main.index("--smoke")+1] == chain_suite.RUNS / "soft_chain_smoke_5358fc6"
+    assert main[main.index("--smoke")+1] == chain_suite.RUNS / "soft_chain_smoke_bbbbbbb"
     assert calls[-1] == ["sha256sum", "-c", "A-11-w64.tar.gz.sha256"]
     argv[1] = "3"
     with pytest.raises(SystemExit):
@@ -185,7 +186,8 @@ def test_scale_preview_reserves_three_cpu_workers(tmp_path, monkeypatch):
 def test_observer_checks_margin_against_actual_device(tmp_path):
     import chain_observer as observer
 
-    table = dict(events=[dict(active_ranks=[0], predicted_recovery_peak_bytes=200)], recovery_margin_bytes=10)
+    table = dict(events=[dict(active_ranks=[0], predicted_recovery_peak_bytes=200)],
+                 recovery_margin_bytes=6, recovery_external_bytes=4)
     write_json(tmp_path / "table.json", table)
     write_json(tmp_path / "shared_samples.json", dict(batch_sha256=[]))
     spec = dict(output_dir=str(tmp_path), env={"SOFT_CHAIN_TABLE": str(tmp_path / "table.json")},

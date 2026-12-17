@@ -8,9 +8,9 @@ import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "experiments/e2e_eval"))
-import allocation_pool
 sys.path.insert(0, str(ROOT))
+
+from experiments.e2e_eval import allocation_pool
 
 from experiments.e2e_eval.chain_ablation import ABLATIONS
 from scripts.t3_fast import ABLATION_BASE, ABLATION_PATH
@@ -45,7 +45,7 @@ def main() -> None:
     allocation_pool.add_options(parser)
     parser.add_argument("--split-smoke", action="store_true", help="force a 1+1 two-job smoke")
     parser.add_argument("--reuse-w64", action="store_true", help="verify and reuse 5358fc6 t0 and reference")
-    parser.add_argument("--ablation", choices=ABLATIONS, help="stage 2 only, reuse 5358fc6 t0 and smoke")
+    parser.add_argument("--ablation", choices=ABLATIONS, help="stage 2 only, reuse 5358fc6 t0 and current smoke")
     args = parser.parse_args()
     if args.reuse_w64 and args.stage != 2:
         parser.error("--reuse-w64 only supports stage 2 (64 cards)")
@@ -69,7 +69,7 @@ def main() -> None:
     world = {2: 64, 3: 128}.get(stage, 256)
     prefix = f"soft_chain_w{world}_{head[:7]}"
     baseline = ABLATION_BASE if args.ablation else head
-    smoke = RUNS / f"soft_chain_smoke_{baseline[:7]}"
+    smoke = RUNS / f"soft_chain_smoke_{head[:7]}"
     dp_sync = RUNS / f"soft_chain_w{world}_{baseline[:7]}_t0/t0-14b/dp_sync.json"
     if args.ablation:
         prefix += "_" + args.ablation

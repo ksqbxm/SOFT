@@ -41,10 +41,11 @@ def test_recovery_gate_keeps_hardware_margin(tmp_path):
     run = tmp_path / "chain"
     synthetic(run)
     table = read_json(run / "measurements/decision_table.json")
-    table["recovery_margin_bytes"] = 64 * 2**30 - 400
+    table.update(recovery_margin_bytes=2**30, recovery_external_bytes=63 * 2**30 - 400,
+                 recovery_limit_bytes=400)
     assert aggregate(run, table)["status"] == "ok"
     assert verify(run)["recovery_margin_bytes"] == table["recovery_margin_bytes"]
-    table["recovery_margin_bytes"] += 1
+    table["recovery_external_bytes"] += 1
     assert "failure of launch memory gate at fault 1" in aggregate(run, table)["failure_reason"]
 
 
@@ -186,7 +187,10 @@ def test_invalid_evidence(tmp_path, change):
     else:
         table["events"][0]["layout"]["replicas"][0]["stages"][0]["ranks"].reverse()
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
-    assert aggregate(run, table)["status"] == "failed"
+    result = aggregate(run, table)
+    assert result["status"] == "failed"
+    if change == "rank":
+        assert "step 21, missing=[0], unexpected=[]" in result["failure_reason"]
 
 
 def test_prefix_failure_preserves_rank_errors_before_first_fault(tmp_path):

@@ -85,6 +85,9 @@ def test_smoke_two_rebuilds_and_payload_bounds(tmp_path, monkeypatch):
         assert 0 <= components["transfer_buffers_bytes"] <= wire
         assert components["transfer_buffers_bytes"] == 32 * 2**20
         assert components["source_after_grad_release_bytes"] == components["old_state_bytes"] // 18 * 14
+        params = components["transfer_targets_bytes"] // 14
+        assert params > 0 and components["new_state_bytes"] == 18 * params
+        assert 0 <= 100 * components["install_peak_bytes"] - 2482 * params < 100
         assert components["self_alias_bytes"] > 0
         assert components["transfer_peak_bytes"] == (
             components["source_after_grad_release_bytes"] + components["transfer_targets_bytes"]
@@ -176,7 +179,7 @@ def test_scale_replays_one_frozen_fault_at_each_world_size(tmp_path, monkeypatch
         assert all(rep.num_microbatches == 1024 // table["dp"] for rep in source.replicas)
         row, = table["events"]
         assert table["provenance"]["dp_gradient_sync"] == "peak_bytes_ring"
-        reserved = round({64: 6, 128: 31.5, 256: 36.8}[world] * cp.GIB)
+        reserved = round({64: 8, 128: 31.5, 256: 36.8}[world] * cp.GIB)
         assert table["recovery_limit_bytes"] == cp.HARDWARE_BYTES - cp.GIB - reserved
         assert table["recovery_profile"]["world_size"] == world
         assert row["hbm_layout"]["reserve_bytes"] == reserved
@@ -210,9 +213,10 @@ def test_ablation_t3_and_64_card_preview(tmp_path, monkeypatch):
                             execution_contract_digest="c"*64)
     write_json(path, evidence)
     (tmp_path / "SHA256SUMS").write_text(f"{chain_run.sha(path)}  dp_sync.json\n")
-    assert chain_run.checked_dp(path, ablation=level) == evidence
     with pytest.raises(ValueError, match="commit"):
-        chain_run.checked_dp(path)
+        chain_run.checked_dp(path, ablation=level)
+    monkeypatch.setattr(chain_run, "W64_DP", (fast.ABLATION_BASE, chain_run.sha(path)))
+    assert chain_run.checked_dp(path, ablation=level) == evidence
 
     root = tmp_path / "report"
     summary = fast.run(root, library, None, False, dp_sync=path, world_size=64, ablation=level)
@@ -243,12 +247,22 @@ def test_ablation_t3_and_64_card_preview(tmp_path, monkeypatch):
     write_json(proof / "provenance.json", dict(source=dict(commit="b"*40)))
     with pytest.raises(ValueError, match="two-node smoke"):
         chain_run.main()
-    write_json(proof / "provenance.json", dict(source=dict(commit=fast.ABLATION_BASE)))
+    write_json(proof / "provenance.json", dict(source=dict(commit="a"*40)))
     chain_run.main()
     output = tmp_path / "soft_chain_a" / name
     preview = read_json(output / "preview.json")
     assert len(preview["attempt"]["physical_ranks"]) == 64
+    assert preview["environment"]["NU_RECOVERY_WAVE_MB"] == "32"
+    assert preview["environment"]["NU_RECOVERY_SYNC_WAVES"] == "0"
     assert preview["environment"]["NU_DISABLE_SPLIT_GROUP"] == "1"
     assert preview["environment"]["LAUNCH_BACKEND"] == "torchrun"
     faults = read_json(output / "config/faults.json")["faults"]
     assert len(faults) == 8 and faults[0]["kill_ranks"] == [9]
+
+    # Even a self-consistent old export cannot authorize an unbounded transfer.
+    del table["recovery_profile"]
+    write_json(fast.path_file(root, name, 2400), table)
+    summary["paths"][0]["digest"] = cp.digest(table)
+    write_json(root / "summary.json", summary)
+    with pytest.raises(ValueError, match="regenerate T3"):
+        fast.load_path(root, name, 2400, library, ablation=level)

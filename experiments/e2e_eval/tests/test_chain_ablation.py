@@ -40,6 +40,9 @@ def test_no_search_and_only_damaged_stage_or_replica_changes(replay, mode, monke
     monkeypatch.setattr(search, "allocate_microbatches", forbidden)
     path = replay(mode)
     previous = path["initial_layout"]
+    assert len(path["events"]) == 8
+    assert path["recovery_external_bytes"] == 29 * cp.GIB
+    assert path["recovery_limit_bytes"] == cp.HARDWARE_BYTES - 30 * cp.GIB
     first = path["events"][0]
     assert first["failed_ranks"] == first["active_victims"] == [9]
     stages = first["layout"]["replicas"][0]["stages"]
@@ -48,6 +51,10 @@ def test_no_search_and_only_damaged_stage_or_replica_changes(replay, mode, monke
         assert first["idle_ranks"] == [8, 10, 11]
         assert [s["layers"][1] - s["layers"][0] for s in stages] == [6] * 5 + [5] * 2
     else:
+        fourth = path["events"][3]
+        assert fourth["active_victims"] == [2]
+        assert fourth["layout"]["replicas"][0]["stages"][0]["ranks"] == [0, 1]
+        assert fourth["recovery_peak_ranks"] == [0, 1]
         old = previous["replicas"][0]["stages"]
         assert stages[:2] == old[:2] and stages[4:] == old[3:]
         assert [s["ranks"] for s in stages[2:4]] == [[8, 10], [11]]
@@ -56,6 +63,10 @@ def test_no_search_and_only_damaged_stage_or_replica_changes(replay, mode, monke
     for e in path["events"]:
         validate_ablation_event(mode, previous, e)
         assert e["feasible"] and e["evaluated"] == 0 and sum(e["microbatches"]) == 256
+        peak = e["predicted_recovery_peak_bytes"]
+        assert peak <= path["recovery_limit_bytes"]
+        assert e["recovery_headroom_bytes"] == cp.HARDWARE_BYTES - 29 * cp.GIB - peak
+        assert e["recovery_peak_components"]["transfer_buffers_bytes"] <= 32 * 2**20
         assert cp.NonuniformParallelLayout.from_dict(e["layout"]).num_layers == 40
         previous = e["layout"]
 
@@ -83,7 +94,9 @@ def test_planner_receives_current_whole_group_and_tp4(replay, monkeypatch):
 @pytest.mark.parametrize("budget,reason", [(1, "steady_memory"), (30.6, "recovery_memory")])
 def test_infeasible_stops_immediately(replay, monkeypatch, budget, reason):
     if reason == "recovery_memory":
-        monkeypatch.setattr(cp, "HARDWARE_BYTES", 20 * cp.GIB)
+        first = replay("flex_heuristic", length=1)["events"][0]
+        # One byte short, including the external reserve and safety margin.
+        monkeypatch.setattr(cp, "HARDWARE_BYTES", first["predicted_recovery_peak_bytes"] + 30 * cp.GIB - 1)
     path = replay("flex_heuristic", budget)
     first, *rest = path["events"]
     assert first["status"] == "infeasible" and first["stop_reason"] == reason
