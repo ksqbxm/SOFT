@@ -10,7 +10,8 @@ from pathlib import Path
 from config import external_dir, write_json
 
 IDLE_SCRIPT = "/public/home/qianyj1/harry/lxh/e2e_runs/check_idle.py"
-BLACKLIST = set("a12r1n09 a14r4n12 a14r4n14 a14r4n15 a14r4n17 f14r1n11 a12r3n01 a12r3n02 a12r4n05".split())
+CHAIN_EXCLUDED = {"a14r4n15", "a12r3n06", "f14r1n01", "f14r1n02"}
+BLACKLIST = CHAIN_EXCLUDED | set("a12r1n09 a14r4n12 a14r4n14 a14r4n17 f14r1n11 a12r3n01 a12r3n02 a12r4n05".split())
 
 
 def allocation(table, count, jobid=None):

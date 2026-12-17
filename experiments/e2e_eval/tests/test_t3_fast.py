@@ -179,7 +179,7 @@ def test_scale_replays_one_frozen_fault_at_each_world_size(tmp_path, monkeypatch
         assert all(rep.num_microbatches == 1024 // table["dp"] for rep in source.replicas)
         row, = table["events"]
         assert table["provenance"]["dp_gradient_sync"] == "peak_bytes_ring"
-        reserved = round({64: 8, 128: 31.5, 256: 36.8}[world] * cp.GIB)
+        reserved = round({64: 10, 128: 10, 256: 36.8}[world] * cp.GIB)
         assert table["recovery_limit_bytes"] == cp.HARDWARE_BYTES - cp.GIB - reserved
         assert table["recovery_profile"]["world_size"] == world
         assert row["hbm_layout"]["reserve_bytes"] == reserved

@@ -175,11 +175,29 @@ def failure_excerpt(base: Path) -> None:
     for path in sorted(base.rglob("*.log")):
         if path.is_symlink():
             continue
+        # A late teardown or low-rank peer traceback must not displace the primary RCCL failure.
+        lines = deque(maxlen=60)
         with path.open(encoding="utf-8", errors="replace") as log:
-            tail = "".join(deque(log, 60))[-8192:]
-        if any(t in tail.lower() for t in ("out of memory", "traceback", "exception", "error", "failed")):
-            priority = 0 if "out of memory" in tail.lower() else 1 if "traceback" in tail.lower() else 2
-            tails.append((priority, str(path.relative_to(base)), tail))
+            for line in log:
+                lines.append(line)
+                lower = line.lower()
+                if (("ib_plugin.c:" in lower and " -> 6" in lower)
+                        or any(t in lower for t in ("failed to cuda calloc", "ncclunhandledcudaerror",
+                                                    "unhandled cuda error", "out of memory"))):
+                    break
+        tail = "".join(lines)[-8192:]
+        message = tail.lower()
+        if "failed to cuda calloc" in message or "out of memory" in message:
+            priority = 0
+        elif "ncclunhandledcudaerror" in message or "unhandled cuda error" in message:
+            priority = 1
+        elif "ib_plugin.c:" in message and " -> 6" in message:
+            priority = 2
+        elif any(t in message for t in ("traceback", "exception", "error", "failed")):
+            priority = 3 if "traceback" in message else 4
+        else:
+            continue
+        tails.append((priority, str(path.relative_to(base)), tail))
     write_json(base / "failure_excerpt.json", [{"log": name, "tail": tail}
                                                 for _, name, tail in sorted(tails)[:8]])
 

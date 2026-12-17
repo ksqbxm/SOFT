@@ -16,8 +16,8 @@ def chain_hbm_profile(world):
     """Use the original allocation size, never the shrinking count of survivors."""
     reserve, source, observed = {
         16: (7, "6ab1760-smoke-tp4-pp2", [6.133, 7.469]),
-        64: (8, "2a29498-split64-commit", [6, 7.45703125, 28.24]),
-        128: (31.5, "724f6da-w128-tp4-pp8", [20.96, 31.5, 32.456]),
+        64: (10, "2a29498-split64-commit", [6, 7.45703125, 28.24]),
+        128: (10, "2a29498-w128-A11-faults1-11", [7.751953125, 20.96, 31.5, 32.456]),
         256: (36.8, "20261211-world255x2-subgroups11", [36.8]),
     }[world]
     return dict(version="bounded-transfer-v1", world_size=world, source=source,
@@ -292,6 +292,7 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
                 model=dims, world_size=world, gbs=gbs, repeat_id=0, mode="chain", case_id=table["sequence_id"],
                 seed=1234, faults=faults, checkpoint_interval=0, train_iters=1500 if timed else 20+9*len(events),
                 recompute=True, image=IMAGE, env=dict(ENV, SOFT_CHAIN_TABLE=str(run / "table.json"),
+                    NCCL_DEBUG="INFO", NCCL_DEBUG_SUBSYS="INIT", TORCH_CPP_LOG_LEVEL="INFO",
                     NU_RECOVERY_WAVE_MB=str(chain_hbm_profile(world)["wave_mib"])),
                 output_dir=str(run), recovery_mtti_seconds=table["mtti_s"], recovery_calibration_root=str(library),
                 recovery_calibration_mode="build" if smoke else "require", overlap_grad_reduce=False,

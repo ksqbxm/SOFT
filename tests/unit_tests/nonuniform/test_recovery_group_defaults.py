@@ -100,12 +100,17 @@ def test_ordered_registration_and_local_warmup_after_rank_loss(monkeypatch, seri
     monkeypatch.setattr(nu.dist, "new_group", lambda **kw: calls.append(kw) or len(calls))
     store = SimpleNamespace(set=lambda *args: None, wait=lambda keys: ready.extend(keys))
     monkeypatch.setattr(nu.dist.distributed_c10d, "_get_default_store", lambda: store)
-    monkeypatch.setattr(nu, "_warm_recovery_groups", lambda items: warmed.extend(items))
+    trace = []
+    monkeypatch.setattr(nu, "_warm_recovery_groups", lambda items, progress=None: warmed.extend(items))
     if serial:
         monkeypatch.setenv("NU_RECOVERY_SERIAL_WARMUP", "1")
     else:
         monkeypatch.delenv("NU_RECOVERY_SERIAL_WARMUP", raising=False)
-    nu.reconfigure_nonuniform_parallel_process_groups(topo, topo, force_recreate=True, sequence_parallel=sp)
+    nu.reconfigure_nonuniform_parallel_process_groups(
+        topo, topo, force_recreate=True, sequence_parallel=sp, progress=lambda *args: trace.append(args)
+    )
+    assert trace[-1] == ("registered", ())
+    assert trace[:-1] == [(phase, ranks, ns) for ns, ranks in cache for phase in ("creating", "created")]
     assert ("nonuniform-parallel-boundary", (0, 3)) in cache
     assert (("nonuniform-parallel-boundary", (0, 1, 3, 4)) in cache) == (sp is not False)
     assert all(call["use_local_synchronization"] is False for call in calls)

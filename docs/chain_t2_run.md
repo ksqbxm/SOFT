@@ -11,8 +11,8 @@
 | 卡数 | 外部预留 GiB | 恢复上限 GiB | 历史依据 |
 |---:|---:|---:|---|
 |16|7|55.984|6ab1760 双节点冒烟，TP4 PP2|
-|64|8|54.984|2a29498 的 split64 在提交时最高 7.457，另一次 flex 消融约 28.24|
-|128|31.5|31.484|724f6da，部分 OOM 快照达 32.456|
+|64|10|52.984|2a29498 的 split64 在提交时最高 7.457，另一次 flex 消融约 28.24|
+|128|10|52.984|2a29498 A-11 前 11 次恢复的 7491 条边界快照中最高 7.751953，旧版部分 OOM 快照达 32.456|
 |256|36.8|26.184|12 月 11 日两个 255 卡组及 11 个子组|
 
 有界搬运的安装总预算按每参数 24.82 B 向上取整到字节，已含迁移目标。依据为 2a29498 两节点冒烟的 15 个重建卡次中，整次恢复 allocated 峰值与本卡目标参数量之比最高 24.81693 B。该值只覆盖已测样本。搬运、新旧状态和稳态仍按各阶段独立核算并取最大值。
@@ -52,7 +52,15 @@ python3 -B scripts/chain_suite.py 1 --commit HEAD_FULL --jobids J1,J2 --exclude-
 
 ② 至 ⑧ 仍用下表的 N。按优先级填写任意个普通数字作业号，如 `--jobids J1,J2,J3`。单作业沿用 `--jobid J1`，两项互斥。控制器只查询这些作业，在每个合格作业内运行 check_idle.py，先选首个单独够用的作业，否则按优先级拼够不同的 TRUE_IDLE 节点。全局按主机名升序编号，物理 rank 等于节点序号乘 8 加本机卡号。每个作业内各起一个训练 step，传入同一个完整的节点表、attempt 和 TCP 会合端点。预检和 CPU 辅助命令各有独立 step，T3 只用一个节点。
 
-当前 `1432465` 中的 `a14r4n15` 会返回 `TRUE_IDLE`，但宿主机 Docker 的 libnetwork 故障导致容器启动退出码 125。使用这批节点时，① 至 ⑧ 每次调用都加 `--exclude-nodes a14r4n15`，直接调用 `chain_run.py` 续跑也要加。可用英文逗号分隔多个确切主机名，不接受范围或通配符。该参数只在本次调用内有效，节点修复并验证后可省略。
+调度器默认排除 `a14r4n15`（Docker 启动失败）、`a12r3n06`（检测到外部负载）、`f14r1n01` 和 `f14r1n02`（第 12 次恢复故障待排查）。显式节点清单和 t0 复用均遵守此限制。用 `--exclude-nodes` 可再指定逗号分隔的确切主机名。
+
+## 恢复建组现场
+
+生产链仍禁用 split，训练计时器和重叠保持关闭。运行 ① 后先核查 `measurements/events.jsonl`。同一进程按 rank、pid、iteration、sequence 排序。每代在 `recovery_begin` 记录退役前现场，`groups_begin` 记录子组注册前现场，`groups_created` 每注册 8 组采一次，`groups_registered` 覆盖尾数。注册数是全局调用数，只有本 rank 参与的多卡组会进入 `groups_warming`。每次惰性初始化前记录逻辑成员和本地预热序号，`groups_ready` 记录全部完成。每代新状态装好后、恢复步开始前再取一次 `training_ready`。采样不插入集合通信或 GPU 同步，耗时照实计入。
+
+`recovery_hbm` 中的 `live_comm_count` 按本进程 RCCL 日志的地址统计 Init COMPLETE 后尚未 Abort/Destroy COMPLETE 的通信器。`pending_comm_count` 另计已开始但未完成的初始化。`live_pg_count` 是 ProcessGroupNCCL 初始化次数减进入析构次数。两者都不以 Python 注册表是否清空为依据，也不能当作驱动句柄的直接读数。原生日志可能有刷新延迟，标记缺失或对不上时对应计数为 null 并附 `count_error`。对比各代同一阶段、同一进程的计数及成员数量，不能把布局变化当成泄漏。
+
+`training_ready` 和 `groups_ready` 的外部占用超过 `external_budget_bytes` 时打印 WARNING，记录 `external_budget_exceeded=true`，训练继续。失败时优先取 `phase=recovery_error` 的快照。若 HIP 查询也失败，查看 `recovery_hbm_error` 中的剩余读数及错误。原异常继续向上传递。进程被硬终止时只能用最后一条成功快照，须报告它距失败的时差。故障包中的 `failure_excerpt.json` 优先保留 CUDA 分配失败和 IB 报错。另请保留同期宿主机内核、IB 端口计数器和 HCU 健康日志。
 
 控制器保留所有节点的 `check_idle.py` 实测结果，在优先复用上次节点和分配 rank 之前剔除指定主机，每条链重新选节点时沿用同一名单。终端的 `excluded_idle` 和 `preflight/pool.json` 内的 `probes` 记录各作业实际剔除的空闲节点，`exclude_nodes` 记录请求名单。剩余节点不足时在创建本次运行目录前停止。此选项不会启动额外容器探测未知故障。
 

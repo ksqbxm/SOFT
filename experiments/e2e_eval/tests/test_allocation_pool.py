@@ -77,26 +77,36 @@ def test_excluded_idle_node_replaced_before_ranking(fake, tmp_path, capsys):
     jobs = ["1422479", "1432465"]
     table[jobs[0]] = "1422479|RUNNING|04:00:00|16|left"
     table[jobs[1]] = "1432465|RUNNING|04:00:00|17|right"
-    nodes["left"] = [f"a12r3n{i:02}" for i in range(1, 17)]
-    nodes["right"] = ["a14r3n08"] + [f"a14r4n{i:02}" for i in range(1, 17)]
-    bad = "a14r4n15"
+    nodes["left"] = [f"a13r3n{i:02}" for i in range(1, 17)]
+    nodes["right"] = ["a14r3n08"] + [f"a15r4n{i:02}" for i in range(1, 17)]
+    bad = "a15r4n15"
     # check_idle reports all 33 hosts idle. Even a previous t0 host must be replaceable.
     original = select_pool(tmp_path / "before", jobs, 32, 75, 30)["nodes"]
     assert original[-1] == bad
     run = tmp_path / "after"
     plan = select_pool(run, jobs, 32, 75, 30, preferred=original, exclude_nodes=[bad], fresh=True)
-    assert plan["nodes"] == original[:-1] + ["a14r4n16"]
-    assert bad not in plan["by_node"] and plan["by_node"]["a14r4n16"] == jobs[1]
+    assert plan["nodes"] == original[:-1] + ["a15r4n16"]
+    assert bad not in plan["by_node"] and plan["by_node"]["a15r4n16"] == jobs[1]
     assert probes == jobs * 2
     audit = json.loads((run / "preflight/pool.json").read_text())
-    assert audit["exclude_nodes"] == [bad]
+    assert bad in audit["exclude_nodes"]
     assert audit["probes"][jobs[1]]["excluded_idle"] == [bad]
     assert f"{bad} TRUE_IDLE" in audit["probes"][jobs[1]]["stdout"]
-    assert "excluded_idle=a14r4n15" in capsys.readouterr().out
-    states["a14r4n16"] = "BUSY"
+    assert "excluded_idle=a15r4n15" in capsys.readouterr().out
+    states["a15r4n16"] = "BUSY"
     with pytest.raises(ValueError, match="insufficient"):
         select_pool(tmp_path / "short", jobs, 32, 75, 30, exclude_nodes=[bad], fresh=True)
     assert not (tmp_path / "short").exists()
+
+
+def test_quarantined_hosts_cannot_be_preferred_or_explicit(fake, tmp_path):
+    table, nodes, _, _ = fake
+    bad = ["a14r4n15", "a12r3n06", "f14r1n01", "f14r1n02"]
+    nodes["batch"] = bad + ["usable"]
+    table["11"] = "11|RUNNING|01:30:00|5|batch"
+    pool = select_pool(tmp_path, ["11"], 1, 60, 30, nodelist="batch", preferred=bad)
+    assert pool["nodes"] == ["usable"]
+    assert set(bad) <= set(pool["exclude_nodes"])
 
 
 def test_exclusion_applies_to_split_and_explicit_nodes(fake, tmp_path):

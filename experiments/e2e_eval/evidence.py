@@ -129,6 +129,7 @@ EVENTS = {
     "recovery_ddp_memory": dict(iteration=uint, phase=string, allocated=uint, reserved=uint, ddp1_grad_bytes=uint),
     "recovery_hbm": dict(iteration=uint, phase=string, pid=uint, allocated_bytes=uint, reserved_bytes=uint,
                          free_bytes=uint, capacity_bytes=uint, outside_allocator_bytes=uint),
+    "recovery_hbm_error": dict(iteration=uint, phase=string, pid=uint, hbm_error=string),
     "split_policy": dict(disabled=lambda x: x in ("0", "1"), world_bound=boolean, split_calls=uint),
     "recovery_waves": dict(iteration=uint, phase=lambda x: x in ("donor", "intra"), drained_waves=uint,
                            max_staging_bytes=uint, reused_self_bytes=uint, retire_source=boolean,
