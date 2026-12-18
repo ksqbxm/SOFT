@@ -94,9 +94,9 @@ def test_smoke_two_rebuilds_and_payload_bounds(tmp_path, monkeypatch):
         expected = max(components["old_state_bytes"], components["steady_bytes"],
                        components["transfer_peak_bytes"], components["install_peak_bytes"])
         assert row["predicted_recovery_peak_bytes"] == expected > row["predicted_peak_bytes"]
-        assert table["recovery_external_bytes"] == 7 * cp.GIB
-        assert row["recovery_headroom_bytes"] == cp.HARDWARE_BYTES - 7 * cp.GIB - expected
-        assert table["recovery_limit_bytes"] == cp.HARDWARE_BYTES - 8 * cp.GIB
+        assert table["recovery_external_bytes"] == 10 * cp.GIB
+        assert row["recovery_headroom_bytes"] == cp.HARDWARE_BYTES - 10 * cp.GIB - expected
+        assert table["recovery_limit_bytes"] == cp.HARDWARE_BYTES - 11 * cp.GIB
         assert row["hbm_layout"]["target_digest"] == cp.digest(row["layout"])
         assert row["hbm_layout"]["max_cross_node_peers"] > 0
         source = target
@@ -173,7 +173,7 @@ def test_scale_replays_one_frozen_fault_at_each_world_size(tmp_path, monkeypatch
         assert all(rep.num_microbatches == 1024 // table["dp"] for rep in source.replicas)
         row, = table["events"]
         assert table["provenance"]["dp_gradient_sync"] == "peak_bytes_ring"
-        reserved = round({64: 10, 128: 10, 256: 36.8}[world] * cp.GIB)
+        reserved = 10 * cp.GIB
         assert table["recovery_limit_bytes"] == cp.HARDWARE_BYTES - cp.GIB - reserved
         assert table["recovery_profile"]["world_size"] == world
         assert row["hbm_layout"]["reserve_bytes"] == reserved

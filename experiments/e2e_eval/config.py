@@ -15,10 +15,10 @@ from pathlib import Path
 def chain_hbm_profile(world):
     """Use the original allocation size, never the shrinking count of survivors."""
     reserve, source, observed = {
-        16: (7, "6ab1760-smoke-tp4-pp2", [6.133, 7.469]),
+        16: (10, "2a29498-smoke-tp4-pp2", [7.556640625, 6.133, 7.469]),
         64: (10, "2a29498-split64-commit", [6, 7.45703125, 28.24]),
         128: (10, "2a29498-w128-A11-faults1-11", [7.751953125, 20.96, 31.5, 32.456]),
-        256: (36.8, "20261211-world255x2-subgroups11", [36.8]),
+        256: (10, "8e4e1f3-w256-A11-faults1-17", [7.705078125, 36.8]),
     }[world]
     return dict(version="bounded-transfer-v1", world_size=world, source=source,
                 reserve_bytes=round(reserve * 2**30), historical_gib=observed,
