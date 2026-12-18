@@ -127,6 +127,7 @@ EVENTS = {
     "recovery_group_identity": dict(iteration=uint, namespace=string, logical_members=rank_list, backend_members=rank_list,
                                     pg_name=string, group_rank=uint, origin=string, pid=uint),
     "recovery_ddp_memory": dict(iteration=uint, phase=string, allocated=uint, reserved=uint, ddp1_grad_bytes=uint),
+    "hbm_preflight": dict(hostname=string, local_device=uint, external_budget_bytes=uint, blocked=boolean),
     "recovery_hbm": dict(iteration=uint, phase=string, pid=uint, allocated_bytes=uint, reserved_bytes=uint,
                          free_bytes=uint, capacity_bytes=uint, outside_allocator_bytes=uint),
     "recovery_hbm_error": dict(iteration=uint, phase=string, pid=uint, hbm_error=string),

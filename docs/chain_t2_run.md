@@ -54,6 +54,12 @@ python3 -B scripts/chain_suite.py 1 --commit HEAD_FULL --jobids J1,J2 --exclude-
 
 调度器默认排除 `a14r4n15`（Docker 启动失败）、`a12r3n06`（检测到外部负载）、`f14r1n01` 和 `f14r1n02`（第 12 次恢复故障待排查）。显式节点清单和 t0 复用均遵守此限制。用 `--exclude-nodes` 可再指定逗号分隔的确切主机名。
 
+## 启动前显存检查
+
+t0、参考链、冒烟、主链和消融在既有 check_idle 和宿主机 hy-smi 检查通过后，所有训练进程先经同一个 TCPStore 汇合。加载 Megatron 前每张卡按 capacity − reserved − free 实测一次。读数不完整或任一卡严格超过 10 GiB，整次启动停止。登录节点打印问题节点和逐卡读数。此时不会创建训练组或提交训练步。
+
+在 measurements/events.jsonl 查看 hbm_preflight。每节点本地 0 号卡附带宿主机在容器启动前采集的 KFD 进程显存或 SMI 进程表，无法采集则标为 unavailable。KFD GPU ID 不是本地卡号。启动通过后若出现新增外部负载，仍按运行期告警处理。
+
 ## 恢复建组现场
 
 生产链仍禁用 split，训练计时器和重叠保持关闭。运行 ① 后先核查 `measurements/events.jsonl`。同一进程按 rank、pid、iteration、sequence 排序。每代在 `recovery_begin` 记录退役前现场，`groups_begin` 记录子组注册前现场，`groups_created` 每注册 8 组采一次，`groups_registered` 覆盖尾数。注册数是全局调用数，只有本 rank 参与的多卡组会进入 `groups_warming`。每次惰性初始化前记录逻辑成员和本地预热序号，`groups_ready` 记录全部完成。每代新状态装好后、恢复步开始前再取一次 `training_ready`。采样不插入集合通信或 GPU 同步，耗时照实计入。
