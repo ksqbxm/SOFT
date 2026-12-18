@@ -12,6 +12,25 @@ from experiments.e2e_eval.faults.gen_sequences import FROZEN, resolve_event
 from scripts import chain_run, chain_suite, t3_fast
 
 
+@pytest.mark.parametrize("world,label", [(64, "A-11-w64"), (128, "A-11-w128"), (256, "A-11")])
+def test_t0_and_chain_container_channels(tmp_path, world, label):
+    parts = ("t0-14b",)
+    suite = chain_run.batch.Collection(NS(dry_run=True, output=tmp_path / "preview", only=parts,
+                                          world_size=world, build_missing_index=True))
+    chain_run.batch.run_matrix(suite, parts)
+    t0 = suite.plan[-1]["result"]
+    table = dict(sequence_id=label, world_size=world, gbs=4 * world, padded_vocab_size=152576,
+                 budget_gib=30.6, mtti_s=600 * (256 // world), calibration_digest=digest("library"),
+                 initial_layout=layout(dict(MODELS["14b"], pp=8), world, gbs=4 * world),
+                 events=[dict(failed_ranks=[13], offset=0.5)])
+    chain_run.measure(suite, label, table, tmp_path / "library")
+    for plan in (t0, read_json(suite.root / label / "preview.json")):
+        expected = "16" if world == 256 else None
+        assert plan["environment"].get("NCCL_MAX_NCHANNELS") == expected
+        flags = [arg for arg in plan["docker_argv"] if arg.startswith("NCCL_MAX_NCHANNELS=")]
+        assert flags == (["NCCL_MAX_NCHANNELS=16"] if world == 256 else [])
+
+
 def test_two_node_launch_preview(tmp_path, monkeypatch):
     monkeypatch.setattr(t3_fast, "checked_probe", lambda _: True)
     out = tmp_path / "paths"

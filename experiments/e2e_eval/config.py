@@ -291,7 +291,8 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
     spec = dict(schema_version=SCHEMA_VERSION, run_id=run.name, method="soft", model_name="14b",
                 model=dims, world_size=world, gbs=gbs, repeat_id=0, mode="chain", case_id=table["sequence_id"],
                 seed=1234, faults=faults, checkpoint_interval=0, train_iters=1500 if timed else 20+9*len(events),
-                recompute=True, image=IMAGE, env=dict(ENV, SOFT_CHAIN_TABLE=str(run / "table.json"),
+                recompute=True, image=IMAGE, env=dict(_mode_env("chain", world),
+                    SOFT_CHAIN_TABLE=str(run / "table.json"),
                     NCCL_DEBUG="INFO", NCCL_DEBUG_SUBSYS="INIT", TORCH_CPP_LOG_LEVEL="INFO",
                     NU_RECOVERY_WAVE_MB=str(chain_hbm_profile(world)["wave_mib"])),
                 output_dir=str(run), recovery_mtti_seconds=table["mtti_s"], recovery_calibration_root=str(library),
@@ -309,6 +310,9 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
 
 
 def _mode_env(mode: str, world: int) -> dict:
+    # Limit RCCL XDP allocations for the 256-rank chain and its matching t0.
+    if world == 256 and mode in ("t0-14b", "chain"):
+        return dict(ENV, NCCL_MAX_NCHANNELS="16")
     if mode in SPLIT_T0:
         if world != 64:
             raise ValueError("split64 needs 64 cards")
