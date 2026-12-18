@@ -109,7 +109,8 @@ def _cost(steps, wall, gbs, idle, *, timed=False):
                 aftershock_excess_s=excess, R_eq_s=0. if idle else base + sum(excess))
 
 
-def _read(path, clock, errors, gbs):
+def _read(path, clock, errors, gbs, external_budget):
+    hbm, hosts = defaultdict(list), {}
     commits, marks, phases, waits = defaultdict(dict), {}, {}, defaultdict(dict)
     capacity, clocks, t0_ready = {}, {}, False
     for line in _lines(path):
@@ -125,6 +126,16 @@ def _read(path, clock, errors, gbs):
             t0_ready = row["steps"] == T0 and row["samples"] == T0 * gbs
         elif event == "runtime":
             capacity[str(rank)] = row["memory_bytes"]
+            if row.get("hostname"):
+                hosts.setdefault(rank, row["hostname"])
+        elif event == "hbm_preflight":
+            hosts[rank] = row["hostname"]
+        elif event == "recovery_hbm":
+            outside = row["outside_allocator_bytes"]
+            # Only training_ready and groups_ready carry the explicit warning bit.
+            limit = row.get("external_budget_bytes", external_budget)
+            exceeded = row.get("external_budget_exceeded", limit is not None and outside > limit)
+            hbm[row["iteration"]].append((rank, outside, exceeded))
         elif event == "chain_fault" and rank == clock:
             _check(row["fault_index"] not in marks, "duplicate fault")
             marks[row["fault_index"]] = row
@@ -136,7 +147,7 @@ def _read(path, clock, errors, gbs):
             waits[row["iteration"]][rank] = row["gpu_wait_ms"] / 1000
         elif event == "error":
             errors.append(row)
-    return commits, marks, phases, waits, capacity, clocks, t0_ready
+    return commits, marks, phases, waits, capacity, clocks, t0_ready, hbm, hosts
 
 
 def _lines(path):
@@ -178,7 +189,8 @@ def _measure(summary, run, table, errors):
     receipt = read_json(meta / "shared_samples.json")
     clock = min(table["events"][-1]["active_ranks"])
     gbs = table["gbs"]
-    commits, marks, phases, waits, capacity, clocks, t0_ready = _read(meta / "events.jsonl", clock, errors, gbs)
+    commits, marks, phases, waits, capacity, clocks, t0_ready, hbm, hosts = _read(
+        meta / "events.jsonl", clock, errors, gbs, table.get("recovery_external_bytes"))
     summary.update(clock_rank=clock, clock_id=clocks.get(clock), capacity_bytes=capacity,
                    cache_sha256=receipt["cache_sha256"], table_sha256=digest(table))
 
@@ -191,6 +203,16 @@ def _measure(summary, run, table, errors):
             summary["steps"].append(step)
             window.append(step)
         return window
+
+    def contamination(begin, end):
+        # Include the last t0 snapshot only when the first fault immediately follows it.
+        start = T0 if begin == T0 + 1 else begin
+        readings = [row for i in range(start, end) for row in hbm.get(i, ())]
+        nodes = summary.get("placement", {}).get("nodes", [])
+        affected = {nodes[r // 8] if r // 8 < len(nodes) else hosts.get(r, f"node-{r // 8}")
+                    for r, _, exceeded in readings if exceeded}
+        return dict(contaminated=bool(affected), contaminated_nodes=sorted(affected),
+                    max_outside_allocator_bytes=max((b for _, b, _ in readings), default=None))
 
     def memory(begin, end):
         return _peaks(row for i in range(begin, end) for row in commits[i].values())
@@ -249,7 +271,7 @@ def _measure(summary, run, table, errors):
             donor_ranks=sorted(donors), donor_wait_by_rank_s=observed,
             donor_grad_wait_s=max(observed.values(), default=None), recovery_peak=memory(begin, begin+1),
             aftershock_peak=memory(begin+1, begin+3), steady_peak=memory(begin+3, end),
-            **_cost(steps, wall, gbs, idle, timed=timed)))
+            **contamination(begin, end), **_cost(steps, wall, gbs, idle, timed=timed)))
     _check(len(commits) == len(summary["steps"]) and len(marks) == len(table["events"]), "unexpected commits or faults")
     if table.get("allow_node0_idle") and 0 not in active:
         control = read_json(meta / "control_plane.json")
@@ -465,6 +487,11 @@ def verify(run: Path) -> dict:
         rebuilt = _build(run, table)
         # Early v1 summaries used the same injection protocol but omitted its label.
         report.setdefault("fault_injection", rebuilt["fault_injection"])
+        # Older archives have only the raw HBM samples. Enrich in memory without rewriting them.
+        fields = ("contaminated", "contaminated_nodes", "max_outside_allocator_bytes")
+        if not any(key in fault for fault in report["faults"] for key in fields):
+            for fault, actual in zip(report["faults"], rebuilt["faults"]):
+                fault.update({key: actual[key] for key in fields})
         _check(rebuilt == report, "summary differs from per-rank events")
     return report
 

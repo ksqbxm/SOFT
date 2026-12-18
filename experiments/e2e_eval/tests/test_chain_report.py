@@ -37,6 +37,35 @@ def test_cpu_chain(tmp_path):
         verify(run)
 
 
+def test_fault_contamination_is_local_to_window(tmp_path):
+    run = tmp_path / "chain"
+    synthetic(run)
+    table = read_json(run / "measurements/decision_table.json")
+    limit = table["recovery_external_bytes"] = 10 * 2**30
+    for rank in (0, 1, 8):
+        path = run / f"attempts/0/events/rank-{rank}.jsonl"
+        rows = list(map(json.loads, path.read_text().splitlines()))
+        rows[0]["hostname"] = f"host-{rank // 8}"
+        for i, outside in ((20, limit + 5 if rank == 8 else limit), (21, limit + 1 if rank < 8 else limit),
+                           (27, limit)):
+            rows.append(dict(event="recovery_hbm", iteration=i, rank=rank, attempt=0, clock_id=f"synthetic-{rank}",
+                             outside_allocator_bytes=outside, phase="commit" if i == 20 else "groups_ready",
+                             **({} if i == 20 else dict(external_budget_exceeded=outside > limit))))
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    report = aggregate(run, table)
+    assert report["status"] == "ok" and verify(run) == report
+    first, second = report["faults"]
+    assert first["contaminated"] and first["contaminated_nodes"] == ["host-0", "host-1"]
+    assert first["max_outside_allocator_bytes"] == limit + 5
+    assert not second["contaminated"] and second["contaminated_nodes"] == []
+    assert second["max_outside_allocator_bytes"] == limit
+    for fault in report["faults"]:
+        for key in ("contaminated", "contaminated_nodes", "max_outside_allocator_bytes"):
+            del fault[key]
+    (run / "chain_summary.json").write_text(json.dumps(report))
+    assert verify(run)["faults"][0]["contaminated"]
+
+
 def test_recovery_gate_keeps_hardware_margin(tmp_path):
     run = tmp_path / "chain"
     synthetic(run)

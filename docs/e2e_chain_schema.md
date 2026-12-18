@@ -60,6 +60,7 @@ SOFT 在 `measurements/` 下保留如下复算材料。
 - `strategy`、`layout`、`active_ranks`、`idle_ranks`、`mtti_s`、`predicted_step_s` 和 T3 原始成本项随事件保存。SOFT 按表执行。`online` 保留在线重算的 elapsed、状态、在线布局和执行布局，`online_match` 按完整布局及成员和分配逐项比较。重算失败保留差异，不改变已经执行的路径。
 - `phases` 含 `detect_s`、`abort_s`、`decide_s`、`world_rebuild_s`、`group_build_s`、`state_transfer_s`、`barrier_s`、`recovery_step_wall_s`。均取同一个幸存者，状态搬运指本卡可观测的传输。`barrier_s` 单列迁移后、恢复步前的活动组同步屏障，已含在恢复墙钟内，与注入安全点等待和恢复步内的 donor 梯度等待分开。在线重算不计入查表决策。`wall_minus_phase_sum_s` 为恢复墙钟减去这些阶段之和，可能含未标记时间或阶段重叠，保留符号。
 - `donor_wait_by_rank_s` 为各实际 donor 的梯度同步 GPU 暴露时间，`donor_grad_wait_s` 取最大值。包含同步本身的通信，属于恢复步内的诊断子区间，不另加到墙钟。没有 donor 时为 null。
+- `contaminated` 表示本次故障到下一次故障前有卡触发外部显存超限。`contaminated_nodes` 为去重排序的触发主机名，`max_outside_allocator_bytes` 为窗口内所有卡的最大分配器外占用，无读数时为 `null`。按 `recovery_hbm` 的 `external_budget_exceeded` 判定，缺少标志时按当次记录或决策表的预留值严格比较。首故障若紧接第 20 步，也计入该步的提交快照。标记仅供分析筛选，不中止训练或修改计时。
 - `capacity_bytes` 是各卡实测硬件容量。SOFT 14B 在搜索和放行时要求各事件的 `predicted_recovery_peak_bytes` 不超过 `recovery_limit_bytes`，该值取 16 卡冒烟容量下限减 `recovery_margin_bytes`（1 GiB）。训练入口和汇总还要按实际容量扣除同一余量复核，稳态预测距 30.6 GiB 至少 1 GiB。`t0.peak` 以及每次事件的 `recovery_peak`、`aftershock_peak`、`steady_peak` 分别覆盖初始窗口、事件首步、后两步和稳态。按每次提交重置分配器计数器。每窗含 `by_rank` 中所有活动卡的 allocated_bytes、reserved_bytes 以及 `max_allocated_bytes`、`allocated_rank`、`max_reserved_bytes`、`reserved_rank`。并列取最小物理 rank。
 
 ## T4 规模扫描与 T5 实时间隔
