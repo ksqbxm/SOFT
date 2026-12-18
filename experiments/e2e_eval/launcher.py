@@ -88,6 +88,10 @@ def finish(run, attempt, history, exit_code, *, exhausted=False):
     """A process exit is raw evidence; only the verified measurement decides success."""
     write_json(run / "execution.json", dict(attempt=attempt, history=history,
                exit_code=exit_code, exhausted=exhausted))
+    from hbm_preflight import report_blocked
+
+    if report_blocked(run):
+        return dict(run_dir=str(run), status="blocked", issues=["HBM preflight blocked before training"])
     if (run / "table.json").is_file():
         return dict(run_dir=str(run), status="exited" if exit_code == 0 else "failed", exit_code=exit_code)
     return outcome(run)
@@ -216,7 +220,10 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
         return result
     except (ValueError, OSError, RuntimeError) as error:
         if not dry_run and not (run / "execution.json").exists():
+            from hbm_preflight import report_blocked
+
             write_json(run / "execution.json", {"controller_error": str(error)})
+            report_blocked(run)
         raise
 
 
@@ -478,6 +485,11 @@ def main() -> None:
         attempt = read_json(args.attempt)
         node_rank = attempt["nodes"].index(os.environ["SLURMD_NODENAME"])
         command = docker_argv(args.spec, args.attempt, node_rank)
+        spec = read_json(args.spec)
+        if cyclic_samples(spec) and spec["method"] == "soft":
+            from hbm_preflight import host_processes
+
+            write_json(Path(attempt["directory"]) / f"hbm-host-{node_rank}.json", host_processes())
         cid = Path(attempt["directory"]) / f"node-{node_rank}.cid"
         run_owned_container(command, cid, Path(attempt["endpoint"]) if node_rank == 0 else None)
     for path in (Path(TOKENIZER), Path(DATA + ".bin"), Path(DATA + ".idx")):

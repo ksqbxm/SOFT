@@ -667,6 +667,14 @@ def main() -> None:
     script = ROOT / ("pretrain_gpt_nu.py" if spec["method"] == "soft" else "pretrain_gpt.py")
     sys.argv = [str(script), *train_args]
     try:
+        if cyclic_samples(spec) and spec["method"] == "soft":
+            from hbm_preflight import before_training
+
+            if not before_training(recorder, attempt):
+                # Let every agent exit cleanly so the controller can preserve all rank logs.
+                recorder.emit("error", error_type="HBMPreflight", status="blocked",
+                              message="HBM preflight blocked before model initialization")
+                return
         # Load normal imports/adaptors before choosing the actual training globals.
         namespace = runpy.run_path(str(script), run_name="e2e_bootstrap")
         from shared_samples import CACHE, SharedRows, applies
