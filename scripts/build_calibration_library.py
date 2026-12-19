@@ -15,10 +15,12 @@ from types import SimpleNamespace
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "Megatron-LM")]
 
-from experiments.e2e_eval.planner_cpu.recovery_decision.calibration import (
-    CALIBRATION_LIBRARY_VERSION, hw_digest)
+from experiments.e2e_eval.planner_cpu.recovery_decision.calibration import CALIBRATION_LIBRARY_VERSION, hw_digest
 from experiments.e2e_eval.planner_cpu.recovery_decision.stack import (
-    _apply_calibration_overrides, _cold_start_stack, _model_fingerprint)
+    _apply_calibration_overrides,
+    _cold_start_stack,
+    _model_fingerprint,
+)
 
 
 def section_comm(p2p):
@@ -81,18 +83,20 @@ def build(args):
     fit = read_json(args.e1_fit_json)
     timer = read_json(args.timer_diff_json)
     p2p = read_json(args.p2p_bw_json)
-    is_14b = fit.get("model_name") == "14b"
-    if is_14b:
+    model_name = fit.get("model_name")
+    if model_name:
         from e1_grid import IMAGE, model_dims
 
-        dims = model_dims("14b")
+        dims = model_dims(model_name + "-control")
+        grid_nodes = 3 if model_name == "32b" else 2
+        payload_mib = 2048 * dims.hidden_size * 2 // 2**20
         if (not fit.get("reduced") or fit.get("diagnostic_priors") is not None
                 or fit["num_microbatches"] != 16 or fit["overlap_grad_reduce"] is not False
                 or fit["timing_log_level"] != 2 or fit["recompute_granularity"] != "full"
                 or fit["hardware_env"] != p2p["hw_env"] or fit["image"] != IMAGE
-                or p2p["world"] != 16 or p2p.get("mbytes") != 20 or args.recovery_measurement
-                or any(row.get("model_name") != "14b" or row["steps"] != 7 for row in timer.values())):
-            raise ValueError("expected independent 14B grid with full recompute and 20 MiB P2P measurements")
+                or p2p["world"] != 16 or p2p.get("mbytes") != payload_mib or args.recovery_measurement
+                or any(row.get("model_name") != model_name or row["steps"] != 7 for row in timer.values())):
+            raise ValueError(f"expected {model_name} grid with full recompute and {payload_mib} MiB P2P measurements")
     else:
         dims = args
     if fit["hw_digest"] != hw or not timer or any(row["hw_digest"] != hw for row in timer.values()):
@@ -149,9 +153,9 @@ def build(args):
         n, seconds = next(iter(rec["recovery_step_s_by_size"].items()))
         rec.update(recovery_step_world_size=int(n), recovery_step_s=seconds)
     if fit.get("reduced"):
-        from e1_grid import REDUCED, REDUCED_14B, reduced_layout
+        from e1_grid import CHAIN_GRIDS, REDUCED, reduced_layout
 
-        grid = REDUCED_14B if is_14b else REDUCED
+        grid = CHAIN_GRIDS[model_name] if model_name else REDUCED
         expected = {f"raw/{name}/r{i}" for name in grid if name.startswith("fitting-") for i in (1, 2)}
         holdout_name, = [name for name in grid if name.startswith("holdout-")]
         holdout = timer.pop(f"raw/{holdout_name}/r1")
@@ -170,9 +174,9 @@ def build(args):
     if fit.get("reduced"):
         # Score the unseen pipeline with the actual planner and frozen training
         # residual. Training timers exclude optimizer and the commit barrier.
-        context = SimpleNamespace(**dict(vars(dims), global_batch_size=16 if is_14b else 32, bf16=True,
-                                         timing_log_level=2, overlap_grad_reduce=not is_14b))
-        cold = _cold_start_stack(context, survivors=16)
+        context = SimpleNamespace(**dict(vars(dims), global_batch_size=16 if model_name else 32, bf16=True,
+                                         timing_log_level=2, overlap_grad_reduce=not model_name))
+        cold = _cold_start_stack(context, survivors=grid_nodes * 8 if model_name else 16)
         calibrated, _ = _apply_calibration_overrides(cold, data)
         layout = reduced_layout(holdout_name)
         measured = holdout["median_wall_us"] * 1e-6
@@ -181,13 +185,13 @@ def build(args):
                     reduced_holdout=dict(layout=holdout_name, observed_profile_s=measured,
                                          cold_s=cold.qmodel.t_hat(layout), predicted_s=predicted,
                                          relative_q_error=measured / predicted - 1))
-    if is_14b:
+    if model_name:
         data.update(
-            model_name="14b", hardware_env=fit["hardware_env"], image=fit["image"],
-            workload=dict(vars(dims), nodes=2, dp=1, global_batch_size=16, bf16=True,
+            model_name=model_name, hardware_env=fit["hardware_env"], image=fit["image"],
+            workload=dict(vars(dims), nodes=grid_nodes, dp=1, global_batch_size=16, bf16=True,
                           timing_log_level=2, overlap_grad_reduce=False, sequence_parallel=False),
-            provenance=dict(compute="measured_14b", boundary_transport="measured_20_mib",
-                            pipeline_residual="fitted_14b_A_to_D", group_sizes_measured=[2, 4, 8],
+            provenance=dict(compute=f"measured_{model_name}", boundary_transport=f"measured_{payload_mib}_mib",
+                            pipeline_residual=f"fitted_{model_name}_A_to_D", group_sizes_measured=[2, 4, 8],
                             world_sizes_measured=sorted(map(int, world)), other_group_and_world_sizes="prior",
                             dp_gradient_sync="prior", cross_layout_sync="prior",
                             recovery_step="prior", abort="prior", memory="prior"),
@@ -213,7 +217,7 @@ if __name__ == "__main__":
     parser.add_argument("--world-probe-json", type=Path, action="append", default=[])
     parser.add_argument("--recovery-measurement", type=Path, action="append", default=[])
     parser.add_argument("--root", type=Path, default=REPO_ROOT / "experiments/e2e_eval/calibration")
-    # Historical grids have no model_name field. 14B uses the fit's explicit target.
+    # Historical grids have no model_name field. Chain grids use the fit's explicit target.
     parser.set_defaults(num_layers=36, hidden_size=4096, ffn_hidden_size=12288,
                         num_attention_heads=32, kv_channels=128, num_query_groups=8,
                         padded_vocab_size=152064, seq_length=2048, micro_batch_size=1, impl="local")

@@ -92,7 +92,7 @@ def validate_recovery_startup(args):
             or os.path.basename(path) != f"calibration_{data['model_fingerprint']}_{data.get('hw_digest')}.json"
             or not all(data["compute"].get(side, {}).get("theta_us_per_layer") for side in ("fwd", "bwd"))):
         raise ValueError(f"invalid calibration fingerprint or missing compute fit: {path}")
-    if data.get("model_name") == "14b":
+    if data.get("model_name") == "14b" or "sync_probe" in data:
         _validate_cross_layout_sync(data)
     args.recovery_calibration_data = data
     if getattr(args, "rank", 0) == 0:
@@ -100,16 +100,20 @@ def validate_recovery_startup(args):
 
 
 def _validate_cross_layout_sync(data):
-    """Allow original E1 priors and separately measured 32-card supplements."""
+    """Allow original E1 priors and measured, model-specific DP2 supplements."""
     source = data.get("provenance", {}).get("cross_layout_sync")
     comm = data.get("comm", {})
     if source == "prior" and "gradient_bytes_per_s" not in comm and "sync_probe" not in data:
         return
     evidence = data.get("sync_probe", {})
-    expected = dict(model="14b", nodes=4, dp=2, global_batch_size=32, fit="narrow", holdout="holdout")
+    model = data.get("model_name")
+    if model not in ("8b", "14b", "32b"):
+        raise ValueError("unknown cross-layout sync model")
+    expected = dict(model=model, nodes=8 if model == "32b" else 4, dp=2,
+                    global_batch_size=32, fit="narrow", holdout="holdout")
     observed = [evidence.get(k) for k in ("control_exposed_s", "fit_exposed_s", "holdout_exposed_s")]
     bandwidth = comm.get("gradient_bytes_per_s")
-    if (source != "measured_14b_dp2" or any(evidence.get(k) != v for k, v in expected.items())
+    if (source != f"measured_{model}_dp2" or any(evidence.get(k) != v for k, v in expected.items())
             or any(type(v) not in (int, float) or not 0 <= v < float("inf") for v in observed)
             or observed[1] <= observed[0] or type(bandwidth) not in (int, float)
             or not 0 < bandwidth < float("inf") or bandwidth != evidence.get("gradient_bytes_per_s")
@@ -182,7 +186,7 @@ def _apply_calibration_overrides(stack, lib_data, *, world_size=None, survivor_c
     if pipeline.get("delta_t_s") is not None:
         delta_t_s = float(pipeline["delta_t_s"])
         provenance["pipeline"] = "library"
-    if lib_data.get("model_name") == "14b" and "sync_probe" in lib_data:
+    if "sync_probe" in lib_data:
         _validate_cross_layout_sync(lib_data)
         # The control is exposed time already. Only the excess fits the cross-layout term.
         c_sync_s = float(lib_data["sync_probe"]["control_exposed_s"])
@@ -204,7 +208,7 @@ def _apply_calibration_overrides(stack, lib_data, *, world_size=None, survivor_c
         # A single leader P2P stream does not measure sharded all-reduce bandwidth.
         grad_bytes_per_s=comm.get("gradient_bytes_per_s", qm.grad_bytes_per_s),
     )
-    if lib_data.get("model_name") == "14b":
+    if lib_data.get("model_name") == "14b" or "sync_probe" in lib_data:
         provenance["cross_layout_sync"] = lib_data["provenance"]["cross_layout_sync"]
     bw_lb = stack.bw_lb
     transfer_track = None

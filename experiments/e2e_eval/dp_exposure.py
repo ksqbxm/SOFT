@@ -69,14 +69,15 @@ def exposure(commits, world, bandwidth=None):
     return _reduce(samples, sizes, bandwidth)
 
 
-def validate_dp_sync(record, world=None):
+def validate_dp_sync(record, world=None, *, model="14b"):
     """Recompute bandwidth from all 20 step observations and the physical per-rank sizes."""
     for field, length in (("commit", 40), ("cache_sha256", 64), ("execution_contract_digest", 64)):
         if not re.fullmatch("[0-9a-f]{%d}" % length, str(record.get(field, ""))):
             raise ValueError(f"invalid DP {field}")
     if world is None:
         world = len(record.get("rank_mapping") or ())
-    if (any(record.get(k) != v for k, v in _contract(world).items())
+    if (record.get("model", "14b") != model or (model != "14b" and world != 128)
+            or any(record.get(k) != v for k, v in _contract(world).items())
             or record.get("rank_mapping") != [[r // 32, r // 4 % 8, r % 4] for r in range(world)]):
         raise ValueError("wrong DP execution contract")
     try:
@@ -88,12 +89,14 @@ def validate_dp_sync(record, world=None):
     return record
 
 
-def calibrate_dp(commits, world, *, commit, cache_sha256, rank_mapping, execution_contract_digest):
+def calibrate_dp(commits, world, *, commit, cache_sha256, rank_mapping, execution_contract_digest, model="14b"):
     """Fit the ring bandwidth on the heaviest card at the measured world size."""
     record = dict(_contract(world), commit=commit, cache_sha256=cache_sha256, rank_mapping=rank_mapping,
                   execution_contract_digest=execution_contract_digest)
     record.update(exposure(commits, world))
-    return validate_dp_sync(record, world)
+    if model != "14b":
+        record["model"] = model
+    return validate_dp_sync(record, world, model=model)
 
 
 def calibrate_dp8(commits, **kwargs):

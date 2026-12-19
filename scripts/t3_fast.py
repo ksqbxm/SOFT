@@ -54,7 +54,7 @@ def _library_path(path):
         return path
     matches = list(path.glob("calibration_*.json"))
     if len(matches) != 1:
-        raise ValueError(f"expected exactly one sync14 library under {path}")
+        raise ValueError(f"expected exactly one sync library under {path}")
     return matches[0]
 
 
@@ -68,19 +68,23 @@ def load_path(root: Path, name: str, mtti: int, library: Path | None) -> dict:
     if (len(matches) != 1 or not matches[0]["gate_ok"] or matches[0]["digest"] != digest(table)
             or not summary["node0_verified"] or smoke != (library is None)):
         raise ValueError("blocked or altered T3 path")
-    calibration = None if smoke else digest(read_json(_library_path(library)))
+    data = None if smoke else read_json(_library_path(library))
+    calibration = None if smoke else digest(data)
+    model = table["model"]
+    if model != "14b" and (name != "A-11-w128" or data.get("model_name") != model):
+        raise ValueError("wrong model control path or calibration")
     trace, sha = _trace(name)
-    dims = CHAIN_SMOKE_MODEL if smoke else dict(MODELS["14b"], tp=4, pp=8)
+    dims = CHAIN_SMOKE_MODEL if smoke else dict(MODELS[model], tp=4, pp=8)
     gbs = 256 if smoke else 1024 if name in SCALE else 4 * trace["world_size"]
     initial = layout(dims, trace["world_size"], gbs=gbs)
-    expected = dict(model="14b", world_size=trace["world_size"], sequence_id=name, mtti_s=mtti, budget_gib=30.6, gbs=gbs,
+    expected = dict(model=model, world_size=trace["world_size"], sequence_id=name, mtti_s=mtti, budget_gib=30.6, gbs=gbs,
                     global_uniform=True, allow_node0_idle=True, padded_vocab_size=152576,
                     tp=4, pp=dims["pp"], dp=len(initial["replicas"]), layers=dims["layers"],
                     rank_mapping=rank_mapping(initial, trace["world_size"]),
                     sequence_sha256=sha, calibration_digest=calibration,
                     initial_layout=initial)
     if not smoke:
-        validate_dp_sync(table["dp_sync"], 256 if name in SCALE else trace["world_size"])
+        validate_dp_sync(table["dp_sync"], 256 if name in SCALE else trace["world_size"], model=model)
     if digest(table["dp_sync"]) != summary["dp_sync_digest"]:
         raise ValueError("wrong t0 DP calibration")
     profile = chain_hbm_profile(trace["world_size"])
@@ -126,7 +130,8 @@ def _worker(output, name, mtti, data, verified, dp_record):
                       NU_DISABLE_SPLIT_GROUP=ENV["NU_DISABLE_SPLIT_GROUP"], TORCH_COMPILE_DISABLE="1")
     trace, sha = _trace(name)
     smoke = name == "smoke"
-    path = cp.replay("14b", 2 if smoke else 8, trace, mtti, cp.BUDGET, data, smoke=smoke,
+    model = (dp_record or {}).get("model", "14b")
+    path = cp.replay(model, 2 if smoke else 8, trace, mtti, cp.BUDGET, data, smoke=smoke,
                      global_uniform=True, dp_sync=dp_record)
     path["sequence_sha256"] = sha
     file = path_file(output, name, mtti)
@@ -138,13 +143,15 @@ def _worker(output, name, mtti, data, verified, dp_record):
 
 
 def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: bool, *,
-        scale: bool = False, dp_sync: Path | None = None, world_size: int = 256) -> dict:
+        scale: bool = False, dp_sync: Path | None = None, world_size: int = 256, model: str = "14b") -> dict:
     """Run the frozen streams for one scale in parallel, using its own t0 bandwidth."""
     from experiments.e2e_eval import chain_planner as cp
 
     start = time.monotonic()
     if not checked_probe(node0_verified):
         raise ValueError("successful node0 probe required")
+    if model != "14b" and (world_size != 128 or smoke or scale):
+        raise ValueError("model controls require a 128-GPU A-11 chain")
     dp_record = None
     if smoke:
         if library or dp_sync or scale:
@@ -152,15 +159,17 @@ def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: 
         data, verified, jobs = {}, True, [("smoke", 600)]
     else:
         if not library:
-            raise ValueError("sync14 and the successful node0 probe are required")
-        data, verified = cp.load_library(_library_path(library)), True
-        if data["provenance"].get("cross_layout_sync") != "measured_14b_dp2" or "sync_probe" not in data:
-            raise ValueError("expected the fitted sync14 library")
+            raise ValueError("DP2 sync calibration and the successful node0 probe are required")
+        data, verified = cp.load_library(_library_path(library), model=model), True
+        if data["provenance"].get("cross_layout_sync") != f"measured_{model}_dp2" or "sync_probe" not in data:
+            label = "sync14" if model == "14b" else f"sync{model}"
+            raise ValueError(f"expected the fitted {label} library")
         if not dp_sync:
             raise ValueError("measured t0 DP sync required")
-        dp_record = validate_dp_sync(read_json(dp_sync), world_size)
+        dp_record = validate_dp_sync(read_json(dp_sync), world_size, model=model)
+        names = WORLD_PATHS[world_size] if model == "14b" else ("A-11-w128",)
         jobs = [(name, 600) for name in SCALE] if scale else [
-            (name, WORLD_MTTI[world_size]) for name in WORLD_PATHS[world_size]]
+            (name, WORLD_MTTI[world_size]) for name in names]
     output.mkdir(parents=True, exist_ok=False)
     (output / "paths").mkdir()
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
@@ -186,7 +195,8 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--library", type=Path)
     parser.add_argument("--node0-verified", type=Path, required=True)
-    parser.add_argument("--dp-sync", type=Path, help="t0-14b/dp_sync.json")
+    parser.add_argument("--model", choices=("8b", "14b", "32b"), default="14b")
+    parser.add_argument("--dp-sync", type=Path, help="matching t0 DP measurement")
     parser.add_argument("--world-size", type=int, choices=WORLD_PATHS, default=256)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--smoke", action="store_true")

@@ -14,9 +14,9 @@ import sys
 import time
 from pathlib import Path
 
-from config import (ATOMIC, DATA, P3_MODES, ROOT, SPLIT_T0, TOKENIZER,
-                    chain_hbm_profile, cyclic_samples, read_json,
-                    validate_train_argv, write_json)
+from config import (ATOMIC, CHAIN_NO_FAULT, DATA, P3_MODES, ROOT, SPLIT_T0,
+                    T0_MODELS, TOKENIZER, chain_hbm_profile, cyclic_samples,
+                    read_json, validate_train_argv, write_json)
 from nfs import publish_marker
 
 
@@ -192,7 +192,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
     first = True
     cyclic = cyclic_samples(spec)
     mode = spec.get("mode")
-    t0 = mode in ("t0-14b", *SPLIT_T0)
+    t0 = mode in T0_MODELS or mode in SPLIT_T0
     measure_dp = cyclic and (t0 or spec["case_id"].startswith("T4-"))
     if mode in SPLIT_T0:
         import torch.distributed as c10d
@@ -637,7 +637,7 @@ def main() -> None:
     effective_env = {k: os.environ.get(k) for k in spec["env"]}
     if effective_env != spec["env"]:
         raise ValueError("worker environment differs from spec")
-    if spec["mode"] in (ATOMIC, "chain", "t0-14b", "reference-14b", *SPLIT_T0):
+    if spec["mode"] in (ATOMIC, "chain", *CHAIN_NO_FAULT):
         if (os.getenv("NCCL_SHM_DISABLE") == "1"
                 or any(os.getenv(key) == "32" for key in ("NCCL_MIN_NCHANNELS", "NCCL_MIN_P2P_NCHANNELS"))
                 or any("expandable_segments:true" in os.getenv(k, "").replace(" ", "").lower()

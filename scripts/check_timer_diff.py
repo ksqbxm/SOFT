@@ -25,10 +25,11 @@ def audit_run(run, comm):
     transport = BoundaryTransport(comm["p2p_intra_bytes_per_s"], comm["p2p_inter_bytes_per_s"],
                                   {int(tp): us for tp, us in comm.get("boundary_broadcast_us", {}).items()},
                                   comm.get("boundary_payload_bytes", 0))
-    shape = e1_shape(context.get("model_name", "8b"))
+    model = context.get("model_name")
+    shape = e1_shape(model + "-control" if model else "8b")
     nbytes = 2048 * shape.hidden_size * 2
-    if context.get("model_name") == "14b" and comm.get("boundary_payload_bytes") != nbytes:
-        raise ValueError("14B timer audit needs 20 MiB activation broadcasts")
+    if model and comm.get("boundary_payload_bytes") != nbytes:
+        raise ValueError(f"{model} timer audit needs {nbytes // 2**20} MiB activation broadcasts")
     by_step = defaultdict(list)
     for row in records(run, context):
         if row["kind"] in ("stage_service", "step"):

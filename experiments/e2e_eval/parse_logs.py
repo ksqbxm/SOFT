@@ -9,7 +9,7 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
-from config import (ATOMIC, NO_FAULT_14B, PAPER_CKPT_INTERVAL, atomic_window,
+from config import (ATOMIC, CHAIN_NO_FAULT, PAPER_CKPT_INTERVAL, atomic_window,
                     digest, parallel_identity, parse_json, read_json,
                     surviving_ranks, validate_spec, write_json)
 from evidence import (active_after, boolean, fields, formal_window, net_pause,
@@ -262,7 +262,7 @@ def measured_stages(spec, commits, events, primary):
         ]
         window = (formal_window(rows, spec["contract"]["steady_window"]) if spec["mode"] == "formal"
                   else rows[5:10] if len(rows) >= 10 else [])
-        if spec["mode"] in NO_FAULT_14B:
+        if spec["mode"] in CHAIN_NO_FAULT:
             window = rows if [e["iteration"] for e in rows] == list(range(1, spec["train_iters"] + 1)) else []
         if spec["mode"] == ATOMIC:
             wanted = atomic_window(spec["case_id"], k)
@@ -279,7 +279,7 @@ def measured_stages(spec, commits, events, primary):
             dict(
                 stage=k,
                 t_s=(statistics.median(e["commit_interval_s"] for e in window)
-                     if spec["mode"] in NO_FAULT_14B and window else
+                     if spec["mode"] in CHAIN_NO_FAULT and window else
                      statistics.mean(e["duration_s"] for e in window) if window else None),
                 valid_steps=len(rows),
                 effective_tokens_per_sample=tokens,
@@ -408,7 +408,7 @@ def add_step_metrics(m, commits):
         if e["replay"]:
             idx = next((j + 1 for j, r in enumerate(m["recoveries"]) if r.get("restart_attempt") == e["attempt"]), idx)
         loss = losses.get((e["attempt"], e["iteration"]))
-        if m.get("mode") in NO_FAULT_14B and e.get("loss") is not None:
+        if m.get("mode") in CHAIN_NO_FAULT and e.get("loss") is not None:
             loss = dict(loss=e["loss"], source="last_stage_commit")
         if e["recovery"] and loss and loss["loss"] == 0:
             loss = None
@@ -488,7 +488,7 @@ def parse_attempts(run: Path, spec: dict):
     primary = [e for e in events if e["rank"] == 0]
     receipt = run / "shared_samples.json"
     expected = read_json(receipt)["batch_sha256"] if receipt.is_file() else None
-    layout = spec["contract"].get("initial_layout") if spec.get("mode") in NO_FAULT_14B else None
+    layout = spec["contract"].get("initial_layout") if spec.get("mode") in CHAIN_NO_FAULT else None
     by_step, commits, anchors = committed_batches(events, spec["gbs"], issues, expected, layout)
     highwater = 0
     for commit in commits:
@@ -1006,7 +1006,7 @@ def parse_run(run: Path) -> dict:
             "batch_verified", "gbs_consistent", "stage", "loss", "loss_source", "loss_missing_reason", "effective_tokens",
             "tokens_per_s", "effective_tokens_per_s", "effective_tokens_per_s_alive_gpu",
         ]
-        if spec["mode"] in NO_FAULT_14B:
+        if spec["mode"] in CHAIN_NO_FAULT:
             columns += ["interval_start_s", "interval_end_s", "learning_rate"]
         writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()

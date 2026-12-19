@@ -14,7 +14,7 @@ def validate_reduced_steps(path, rows_by_step, context):
     rank = int(path.stem.split("rank")[-1])
     stages = context["stages"]
     i, stage = next((i, s) for i, s in enumerate(stages) if rank in s["ranks"])
-    microbatches = 16 if context.get("model_name") == "14b" else 32
+    microbatches = 16 if context.get("model_name") in ("8b", "14b", "32b") else 32
     if context.get("num_microbatches", microbatches) != microbatches:
         raise ValueError(f"{path}: unexpected microbatch count")
     expected = {(phase, j) for phase in ("fwd", "bwd") for j in range(microbatches)}
@@ -99,21 +99,20 @@ def fit_grid(root):
     holdout = defaultdict(list)
     layout_paths = (root / "layouts.txt").read_text(encoding="utf-8").splitlines()
     names = [Path(p).parent.name for p in layout_paths]
-    is_14b = any("-14b-" in name for name in names)
-    reduced = is_14b or any(name.endswith(("-A", "-B", "-C", "-D")) for name in names)
+    reduced = any(name.endswith(("-A", "-B", "-C", "-D", "-E")) for name in names)
     repeats = {}
-    required_flags = {"overlap_grad_reduce": str(not is_14b), "timing_log_level": "2"}
+    model_name = None
     if reduced:
-        from e1_grid import (IMAGE, REDUCED, REDUCED_14B, model_dims,
-                             reduced_layout)
+        from e1_grid import CHAIN_GRIDS, CHAIN_MODEL, IMAGE, REDUCED, model_dims, reduced_layout
 
-        if names != list(REDUCED_14B if is_14b else REDUCED):
+        model_name = CHAIN_MODEL.get(names[0])
+        if names != list(CHAIN_GRIDS[model_name] if model_name else REDUCED):
             raise ValueError("expected the complete reduced E1 grid")
-    if is_14b:
-        from experiments.e2e_eval.planner_cpu.recovery_decision.stack import \
-            _model_fingerprint
+    required_flags = {"overlap_grad_reduce": str(not model_name), "timing_log_level": "2"}
+    if model_name:
+        from experiments.e2e_eval.planner_cpu.recovery_decision.stack import _model_fingerprint
 
-        expected_model = _model_fingerprint(model_dims("14b"))
+        expected_model = _model_fingerprint(model_dims(model_name + "-control"))
         required_flags.update(global_batch_size="16", recompute_granularity="full",
                               recompute_method="uniform", recompute_num_layers="1")
         hardware_env = None
@@ -160,12 +159,12 @@ def fit_grid(root):
             fingerprints.add(model)
             digests.add(actual_hw)
             if reduced:
-                if is_14b:
-                    if (model != expected_model or context["image"] != IMAGE or context.get("model_name") != "14b"
+                if model_name:
+                    if (model != expected_model or context["image"] != IMAGE or context.get("model_name") != model_name
                             or context.get("num_microbatches") != 16):
-                        raise ValueError(f"{marker.parent}: incompatible 14B measurement context")
+                        raise ValueError(f"{marker.parent}: incompatible {model_name} measurement context")
                     if hardware_env is not None and hardware_env != context["hardware_env"]:
-                        raise ValueError("mixed 14B hardware environments")
+                        raise ValueError("mixed E1 hardware environments")
                     hardware_env = context["hardware_env"]
                 elif ((model, actual_hw, context["image"]) !=
                       (priors["required_b7_model"], priors["required_b7_hw"], priors["image"])):
@@ -192,7 +191,7 @@ def fit_grid(root):
                 repeats[label] = {}
                 for (phase, width, role), values in services.items():
                     # Additional filler segments are checks, not fitting points.
-                    used = is_14b or dest is holdout or (width, role) not in {
+                    used = bool(model_name) or dest is holdout or (width, role) not in {
                         (4, (21, 0, 1)), (1, (3, 0, 0)), (2, (5, 0, 0))}
                     value = median(values)
                     purpose = "holdout" if dest is holdout else ("fit" if used else "check")
@@ -211,9 +210,9 @@ def fit_grid(root):
     extra = {}
     if reduced:
         extra = dict(reduced=True, diagnostic_priors=priors, repeat_services=repeats,
-                     timing_log_level=2, overlap_grad_reduce=not is_14b)
-        if is_14b:
-            extra.update(model_name="14b", hardware_env=hardware_env, recompute_granularity="full",
+                     timing_log_level=2, overlap_grad_reduce=not model_name)
+        if model_name:
+            extra.update(model_name=model_name, hardware_env=hardware_env, recompute_granularity="full",
                          image=IMAGE, num_microbatches=16)
     return dict(hw_digest=digests.pop(), model_fingerprint=fingerprints.pop(), compute=compute, **extra,
                 holdout_stage_median_relative_error=median(errors),

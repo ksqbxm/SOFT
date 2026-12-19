@@ -81,25 +81,25 @@ def initial_layout(model: str, pp: int, world_size: int = 256) -> NonuniformPara
     return NonuniformParallelLayout.from_dict(raw)
 
 
-def load_library(path: Path) -> dict:
+def load_library(path: Path, model: str = "14b") -> dict:
     """Verify the model and the measured hardware context even on a CPU-only host."""
-    args = model_args("14b", 600)
+    args = model_args(model, 600)
     if path.is_dir():
         candidates = list(path.glob(f"calibration_{engine._model_fingerprint(args)}_*.json"))
         if len(candidates) != 1:
-            raise ValueError(f"expected exactly one 14B calibration under {path}")
+            raise ValueError(f"expected exactly one {model} calibration under {path}")
         path = candidates[0]
     data = read_json(path)
     provenance = data.get("provenance", {})
     hw = data.get("hardware_env", {})
-    expected = dict(nodes=2, dp=1, global_batch_size=16, seq_length=2048, micro_batch_size=1,
+    expected = dict(nodes=3 if model == "32b" else 2, dp=1, global_batch_size=16, seq_length=2048, micro_batch_size=1,
                     overlap_grad_reduce=False, recompute_granularity="full")
-    if (data.get("model_name") != "14b" or data.get("image") != IMAGE or hw.get("TORCH_COMPILE_DISABLE") != "1"
+    if (data.get("model_name") != model or data.get("image") != IMAGE or hw.get("TORCH_COMPILE_DISABLE") != "1"
             or any(data.get("workload", {}).get(k) != v for k, v in expected.items())
             or set(data.get("comm", {}).get("boundary_broadcast_us", {})) != {"2", "4", "8"}
             or provenance.get("dp_gradient_sync") != "prior"
-            or data.get("comm", {}).get("boundary_payload_bytes") != 20 * 2**20):
-        raise ValueError("expected 14B calibration, 20 MiB activation and a DP prior")
+            or data.get("comm", {}).get("boundary_payload_bytes") != args.hidden_size * args.seq_length * 2):
+        raise ValueError(f"expected {model.upper()} calibration, matching activation and a DP prior")
     if "sync_probe" in data:
         base = dict(data, comm=dict(data["comm"]), provenance=dict(provenance, cross_layout_sync="prior"))
         probe = base.pop("sync_probe")
@@ -111,7 +111,7 @@ def load_library(path: Path) -> dict:
     with patch.dict(os.environ, {k: hw[k] for k in ("HSA_OVERRIDE_GFX_VERSION", "DTK_VERSION",
                                                    "TORCH_COMPILE_DISABLE")}):
         if Path(engine.calibration_library_path_for_args(args)) != path.resolve():
-            raise ValueError("14B library filename or hardware fingerprint mismatch")
+            raise ValueError(f"{model.upper()} library filename or hardware fingerprint mismatch")
         engine.validate_recovery_startup(args)
     if data != args.recovery_calibration_data:
         raise ValueError("calibration changed while reading")
@@ -121,7 +121,7 @@ def load_library(path: Path) -> dict:
             if (set(values) != {"1", "2", "4", "8"} or
                     any(not math.isfinite(x) or x < 0 or (key == "theta_us_per_layer" and x == 0)
                         for x in values.values())):
-                raise ValueError(f"invalid 14B compute fit: {phase}.{key}")
+                raise ValueError(f"invalid {model.upper()} compute fit: {phase}.{key}")
     return data
 
 
@@ -233,15 +233,20 @@ def minimum_copies(source, victims) -> int:
 def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, library: dict, *,
            smoke: bool = False, global_uniform: bool | None = None, dp_sync=None) -> dict:
     """Walk one sequence. A failure closes only this path. No later event is silently removed."""
+    v2 = global_uniform is not None
     if smoke:
         if model != "14b" or pp != 2 or library:
             raise ValueError("expected scaled 14B smoke without library")
+    elif v2 and model != "14b":
+        if (model not in ("8b", "32b") or sequence["sequence_id"] != "A-11-w128"
+                or sequence["world_size"] != 128 or library.get("model_name") != model
+                or not dp_sync or dp_sync.get("model") != model):
+            raise ValueError("128-GPU controls require same-model calibration and DP evidence")
     elif (model == "14b") != bool(library):
         raise ValueError("14B requires a library, 32B uses only priors")
-    v2 = global_uniform is not None
     args = model_args(model, mtti, smoke=smoke and v2)
     if v2:
-        if model != "14b" or pp != (2 if smoke else 8):
+        if pp != (2 if smoke else 8):
             raise ValueError("TP4 chain topology mismatch")
         args.global_batch_size = (256 if smoke else 1024 if sequence["sequence_id"].startswith("T4-")
                                   else 4 * sequence["world_size"])
@@ -262,12 +267,12 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
     path = dict(model=model, world_size=sequence["world_size"], tp=4 if smoke or v2 else 8, pp=pp, dp=len(source.replicas), layers=args.num_layers,
                 gbs=gbs, mtti_s=mtti, budget_gib=budget, hardware_bytes=HARDWARE_BYTES,
                 sequence_id=sequence["sequence_id"], initial_layout=source.to_dict(), events=events,
-                calibration="14b_e1" if library else "uncalibrated_prior",
+                calibration=f"{model}_e1" if library else "uncalibrated_prior",
                 calibration_digest=digest(library) if library else None,
                 provenance=library.get("provenance", {"all_costs": "prior"}),
                 model_fingerprint=engine._model_fingerprint(args), param_schema_digest=param_schema_digest(schema),
                 offline_evaluation_cap=engine.DEFAULT_MAX_EVALUATIONS, offline_deadline_ms=None)
-    if model == "32b":
+    if model == "32b" and not v2:
         path["prediction_reliability"] = "unreliable_uncalibrated_32b"
         path["hardware_bytes"] = P3_HARDWARE_BYTES
     else:

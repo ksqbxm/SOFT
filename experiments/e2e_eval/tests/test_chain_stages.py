@@ -51,6 +51,35 @@ def test_controller_matrix(tmp_path):
             config.validate_train_argv(spec, args + ["--timing-log-level", "2"])
 
 
+@pytest.mark.parametrize("model,tp,dp", [("8b", 4, 4), ("32b", 4, 4)])
+def test_w128_model_controls(tmp_path, model, tp, dp):
+    from experiments.e2e_eval import shared_samples
+
+    part = "t0-" + model
+    suite = cluster.Collection(SimpleNamespace(dry_run=True, output=tmp_path / part, only=(part,),
+                                               world_size=128, build_missing_index=True))
+    cluster.dataset_preflight(suite, (part,))
+    cluster.run_matrix(suite, (part,))
+    preflight, run = suite.plan
+    assert len(suite.nodes) == 16 and preflight["argv"][-1].endswith("dataset_helpers.py")
+    path = Path(run["spec"])
+    spec = config.read_json(path)
+    args = run["result"]["training_argv"]
+    assert spec["model"] == dict(config.MODELS[model], tp=tp, pp=8)
+    assert spec["model_name"] == model and spec["gbs"] == 512 and spec["train_iters"] == 20
+    assert shared_samples.applies(spec) and spec["env"] == config.ENV
+    assert not spec["faults"] and not spec["checkpoint_interval"] and "--save" not in args
+    replicas = config.read_json(path.with_name("layout.json"))["replicas"]
+    assert len(replicas) == dp and all(r["num_microbatches"] == 512 // dp for r in replicas)
+    assert replicas[0]["stages"][-1]["layers"][1] == config.MODELS[model]["layers"]
+    for key, value in (("make-vocab-size-divisible-by", str(1024 // tp)), ("lr-decay-iters", "164"),
+                       ("nonuniform-overlap-grad-reduce", "off"), ("recompute-granularity", "full")):
+        assert args[args.index("--" + key) + 1] == value
+    for change in (dict(world_size=256), dict(model_name="14b"), dict(recompute=False)):
+        with pytest.raises(ValueError):
+            config.validate_spec(dict(spec, **change))
+
+
 def test_t0_14b_plan(tmp_path):
     parts = ("t0-14b",)
     suite = cluster.Collection(SimpleNamespace(dry_run=True, output=tmp_path / "preview", only=parts,
@@ -83,15 +112,17 @@ def test_t0_14b_plan(tmp_path):
             config.validate_spec(dict(spec, **override))
 
 
-@pytest.mark.parametrize("mode", ["p3-pp8", "t0-14b"])
+@pytest.mark.parametrize("mode", ["p3-pp8", *config.T0_MODELS])
 def test_p3_memory_requires_all_ranks_and_steps(tmp_path, mode):
     folder = tmp_path / "measurements"
-    t0 = mode == "t0-14b"
-    gbs = 1024 if t0 else 128
-    spec = dict(mode=mode, gbs=gbs, config_id="p3", world_size=256, train_iters=20)
+    t0 = mode in config.T0_MODELS
+    model = config.T0_MODELS.get(mode, "32b")
+    world = 128 if mode in ("t0-8b", "t0-32b") else 256
+    gbs = 4 * world if t0 else 128
+    spec = dict(mode=mode, gbs=gbs, config_id="p3", world_size=world, train_iters=20)
     if t0:
-        raw = config.layout(config.model_preset("14b", 256, mode), 256, gbs=gbs)
-        contract = dict(padded_vocab_size=152576, rank_mapping=config.rank_mapping(raw, 256), initial_layout=raw)
+        raw = config.layout(config.model_preset(model, world, mode), world, gbs=gbs)
+        contract = dict(padded_vocab_size=152576, rank_mapping=config.rank_mapping(raw, world), initial_layout=raw)
         spec.update(contract=contract, execution_contract_digest=config.digest(contract), workload_id="b" * 64)
         config.write_json(tmp_path / "provenance.json", dict(source=dict(commit="a"*40, dirty=False)))
         batches = [[[i, 2048, "sample"] for i in range(start, start + 128)] for start in range(0, gbs * 20, 128)]
@@ -100,7 +131,7 @@ def test_p3_memory_requires_all_ranks_and_steps(tmp_path, mode):
     config.write_json(tmp_path / "spec.json", spec)
     config.write_json(folder / "measurements.json", dict(status="ok", config_id="p3", overlap_grad_reduce=False))
     with (folder / "events.jsonl").open("w") as stream:
-        for rank in range(256):
+        for rank in range(world):
             def emit(kind, **kw):
                 print(json.dumps(dict(event=kind, attempt=0, rank=rank, **kw)), file=stream)
             emit("runtime", memory_bytes=64*GIB, hostname=str(rank//8), physical_rank=rank, local_device=rank%8)
@@ -112,15 +143,15 @@ def test_p3_memory_requires_all_ranks_and_steps(tmp_path, mode):
                                 grad_bytes=2048 if rank == 0 else 1024)
                     extra.update(rank_location=contract["rank_mapping"][rank], padded_vocab_size=152576,
                                  dp_sync=sync, learning_rate=1e-5, loss=2.5 if rank % 32 >= 28 else None,
-                                 samples=batches[8 * (step - 1) + rank // 32] if rank % 32 == 0 else [])
-                heavy = rank == 244 and (not t0 or step == 1)
+                                 samples=batches[(world // 32) * (step - 1) + rank // 32] if rank % 32 == 0 else [])
+                heavy = rank == world - 12 and (not t0 or step == 1)
                 emit("commit", iteration=step, skipped=False, recovery=False, consumed_samples=gbs*step,
                      interval_start_s=step*(step-1)//2, interval_end_s=step*(step+1)//2, commit_interval_s=step,
                      wall_ns=step*2000000000, peak_allocated_bytes=(31 if heavy else 24)*GIB,
                      peak_reserved_bytes=36*GIB, **extra)
     result = memory_report(tmp_path)
     if t0:
-        assert result["model"] == "14b" and result["median_s"] == 12 and result["cv"] > 0
+        assert result["model"] == model and result["median_s"] == 12 and result["cv"] > 0
         assert len(result["intervals"]) == 20 and (folder / "t0.json").is_file()
         assert result["cards"][0]["reserved_headroom_36_gib"] == 0
         assert result["windows"]["from_2"]["peak"]["max_allocated_bytes"] == 24*GIB
@@ -134,20 +165,26 @@ def test_p3_memory_requires_all_ranks_and_steps(tmp_path, mode):
         for line in (tmp_path / "SHA256SUMS").read_text().splitlines():
             checksum, name = line.split()
             assert checksum == hashlib.sha256((tmp_path / name).read_bytes()).hexdigest()
-        record = validate_dp_sync(config.read_json(tmp_path / "dp_sync.json"))
-        assert record["max_grad_bytes"] == 2048 and record["mean_grad_bytes"] == 1028
-        assert record["exposed_s"] == .25 and record["bandwidth_bytes_per_s"] == 2048*1.75/.25
-        assert result["sync14_dp2_check"]["predicted_s"] == 3694469120 / record["bandwidth_bytes_per_s"]
+        record = validate_dp_sync(config.read_json(tmp_path / "dp_sync.json"), world, model=model)
+        assert record["max_grad_bytes"] == 2048 and record["mean_grad_bytes"] == 1024 + 1024 / world
+        dp = world // 32
+        assert record["exposed_s"] == .25 and record["bandwidth_bytes_per_s"] == 2048 * 2 * (dp - 1) / dp / .25
+        if model == "14b":
+            assert result["sync14_dp2_check"]["predicted_s"] == 3694469120 / record["bandwidth_bytes_per_s"]
+        else:
+            assert "sync14_dp2_check" not in result
+            with pytest.raises(ValueError, match="execution contract"):
+                validate_dp_sync(record, model="14b")
         for override in [dict(samples=record["samples"][1:]), dict(bandwidth_bytes_per_s=1),
                          dict(padded_vocab_size=152064), dict(commit=""), dict(rank_mapping=[])]:
             with pytest.raises(ValueError):
-                validate_dp_sync(dict(record, **override))
-    assert len(result["cards"]) == 256 and result["peak_rank"] == 244
+                validate_dp_sync(dict(record, **override), model=model)
+    assert len(result["cards"]) == world and result["peak_rank"] == world - 12
     assert result["headroom_30_6_gib"] == pytest.approx(-.4)
     assert result["headroom_36_gib"] == 5 and result["samples"] == 20 * gbs
     path = folder / "events.jsonl"
     path.write_text("\n".join(path.read_text().splitlines()[:-1]))
-    with pytest.raises(ValueError, match="rank 255"):
+    with pytest.raises(ValueError, match=f"rank {world - 1}"):
         memory_report(tmp_path)
 
 

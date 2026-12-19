@@ -1,4 +1,4 @@
-"""Paired DP2 probe for the 14B cross-layout gradient synchronization model."""
+"""Paired DP2 probe for the Qwen3 cross-layout gradient synchronization model."""
 
 import hashlib
 import math
@@ -19,16 +19,34 @@ SHAPES = {
     "narrow": ((8, 20), (4, 9), (1, 3), (1, 3), (2, 5)),
     "holdout": ((4, 9), (2, 5), (1, 3), (1, 3), (8, 20)),
 }
+MODEL_SHAPES = {
+    "14b": SHAPES,
+    "8b": {
+        "control": ((4, 9),) * 4,
+        "narrow": ((8, 18), (4, 9), (1, 2), (1, 2), (2, 5)),
+        "holdout": ((4, 9), (2, 5), (1, 2), (1, 2), (8, 18)),
+    },
+    "32b": {
+        "control": ((4, 8),) * 8,
+        "narrow": ((4, 8), (4, 8), (8, 16), (4, 8), (1, 2), (1, 2), (2, 4), (4, 8), (4, 8)),
+        "holdout": ((4, 8), (2, 4), (1, 2), (1, 2), (4, 8), (4, 8), (4, 8), (4, 8), (8, 16)),
+    },
+}
 RUNS = [(name, repeat) for repeat in (1, 2) for name in (SHAPES if repeat == 1 else reversed(SHAPES))]
 ITERS = 10
 REUSE = (("control", 1), ("narrow", 1))
 
 
-def layout(name: str) -> dict:
+def _world(model: str) -> int:
+    return 2 * sum(tp for tp, _ in MODEL_SHAPES[model]["control"])
+
+
+def layout(name: str, model: str = "14b") -> dict:
     """Keep the first replica and sample allocation unchanged in all runs."""
     replicas = []
-    for rid, shape in enumerate((CONTROL, SHAPES[name])):
-        rank, lo = 16 * rid, 0
+    shapes = MODEL_SHAPES[model]
+    for rid, shape in enumerate((shapes["control"], shapes[name])):
+        rank, lo = _world(model) // 2 * rid, 0
         stages = []
         for width, layers in shape:
             stages.append(dict(layers=[lo, lo + layers], ranks=list(range(rank, rank + width)), tp_size=width))
@@ -89,21 +107,24 @@ def overlap_baseline(source: Path, library: Path) -> dict:
     return comparison
 
 
-def collect(suite) -> None:
+def collect(suite, model: str = "14b") -> None:
     """Use the same allocation, index preflight, agent and cleanup as E1."""
     from scripts.chain_stages import CPU_ENV
 
-    out = suite.root / "sync14"
+    out = suite.root / ("sync14" if model == "14b" else f"sync{model}")
+    extra = () if model == "14b" else (model,)
     resume = getattr(suite, "resume_sync14", None)
+    control = getattr(suite, "overlap_control", None)
+    if model != "14b" and (resume is not None or control is not None):
+        raise ValueError("resume and overlap apply only to sync14")
     if resume is not None:
         reuse_pair(resume, out, suite.library)
-    control = getattr(suite, "overlap_control", None)
     overlap = control is not None
     if overlap:
         comparison = overlap_baseline(control, suite.library)
     program = "scripts/sync14_probe.py"
-    suite.step(1, out / "check.log", program, "check", suite.library, env=CPU_ENV)
-    spec = dict(model=dict(MODELS["14b"], tp=1, pp=1), gbs=32, recompute=True, method="soft",
+    suite.step(1, out / "check.log", program, "check", suite.library, *extra, env=CPU_ENV)
+    spec = dict(model=dict(MODELS[model], tp=1, pp=1), gbs=32, recompute=True, method="soft",
                 mode="smoke" if overlap else "formal", seed=1234, faults=[], train_iters=ITERS,
                 overlap_grad_reduce=overlap,
                 recovery_calibration_mode="require", recovery_calibration_root=suite.library,
@@ -112,16 +133,20 @@ def collect(suite) -> None:
         if resume is not None and (name, repeat) in REUSE:
             continue
         run = out / "raw" / name / f"r{repeat}"
-        write_json(run / "layout.json", layout(name))
+        write_json(run / "layout.json", layout(name, model))
         argv = train_argv(spec, run, run)
+        if model != "14b":
+            # Match the E1 and main-chain vocab even when control has only TP4.
+            tp = max(width for width, _ in MODEL_SHAPES[model][name])
+            argv += ["--make-vocab-size-divisible-by", str(1024 // tp)]
         if overlap:
             # As in S15, omitting the SOFT "off" override enables the nonuniform hooks.
             argv.append("--overlap-grad-reduce")
             validate_train_argv(spec, argv)
-        suite.step(4, run / "train.log", "torchrun", program, "worker", run, *argv,
+        suite.step(_world(model) // 8, run / "train.log", "torchrun", program, "worker", run, *argv,
                    env={"SOFT_INDEX_CACHE_POLICY": suite.index_cache_policy})
         if not suite.dry:
-            result = summarize(run, name, overlap=overlap)
+            result = summarize(run, name, model, overlap=overlap)
             if overlap:
                 if result["base_digest"] != comparison["base_digest"]:
                     raise ValueError(f"{run}: different E1 base library")
@@ -137,11 +162,11 @@ def collect(suite) -> None:
         if not suite.dry:
             write_json(out / "report.json", comparison, fsync=True)
         return  # This A/B probe must never publish a calibration.
-    suite.step(1, out / "fit.log", program, "fit", out, suite.library, env=CPU_ENV)
+    suite.step(1, out / "fit.log", program, "fit", out, suite.library, *extra, env=CPU_ENV)
     if not suite.dry:
         report = read_json(out / "report.json")
         if report["status"] != "ok" or not any((out / "library").glob("calibration_*.json")):
-            raise ValueError("sync14 missing calibration")
+            raise ValueError(f"{out.name} missing calibration")
 
 
 def worker(run: Path, argv: list[str]) -> None:
@@ -171,8 +196,8 @@ def worker(run: Path, argv: list[str]) -> None:
         if (cfg.curr_iteration != len(rows) or cfg.global_batch_size != 32 or cfg.micro_batch_size != 1
                 or cfg.overlap_grad_reduce != overlap or cfg.nonuniform_overlap_grad_reduce != ("on" if overlap else "off")
                 or cfg.timing_log_level or cfg.recompute_granularity != "full"
-                or cfg.sequence_parallel or torch.distributed.get_world_size() != 32):
-            raise ValueError("unexpected sync14 training context")
+                or cfg.sequence_parallel or torch.distributed.get_world_size() != world or cfg.padded_vocab_size != 152576):
+            raise ValueError("unexpected DP2 training context")
         marks.clear()
         for key in ("start", "ready", "done"):
             marks[key] = torch.cuda.Event(enable_timing=True)
@@ -220,19 +245,21 @@ def worker(run: Path, argv: list[str]) -> None:
                        layout=runtime_layout, steps=rows, overlap_grad_reduce=get_args().overlap_grad_reduce), fsync=True)
         return result
 
-    runtime_layout = digest(read_json(run / "layout.json"))
+    raw = read_json(run / "layout.json")
+    world = sum(stage["tp_size"] for replica in raw["replicas"] for stage in replica["stages"])
+    runtime_layout = digest(raw)
     runtime.finalize_model_grads = finalize
     runtime._finish_ready_sync_plans = finish
     training_nu.train_step, training_nu.training_log = step, log
     runpy.run_path(script, run_name="__main__")
 
 
-def summarize(run: Path, name: str, *, overlap: bool = False) -> dict:
+def summarize(run: Path, name: str, model: str = "14b", *, overlap: bool = False) -> dict:
     """Take the last synchronized device finish minus the last device ready, per step."""
-    expected = layout(name)
+    expected = layout(name, model)
     if read_json(run / "layout.json") != expected:
         raise ValueError(f"{run}: changed layout")
-    ranks = [read_json(run / f"rank-{r}.json") for r in range(32)]
+    ranks = [read_json(run / f"rank-{r}.json") for r in range(_world(model))]
     base = ranks[0]["base_digest"]
     for r, rank in enumerate(ranks):
         if (rank["rank"] != r or rank["layout"] != digest(expected) or rank["base_digest"] != base
@@ -254,8 +281,8 @@ def summarize(run: Path, name: str, *, overlap: bool = False) -> dict:
         end = max(e["done_s"] for e in events)
         samples.append(dict(step=i, step_s=max(e["step_s"] for e in events), exposed_s=end - start,
                             slowest_local_s=max(e["done_s"] - e["ready_s"] for e in events),
-                            last_ready_rank=max(range(32), key=lambda r: events[r]["ready_s"]),
-                            last_done_rank=max(range(32), key=lambda r: events[r]["done_s"])))
+                            last_ready_rank=max(range(len(ranks)), key=lambda r: events[r]["ready_s"]),
+                            last_done_rank=max(range(len(ranks)), key=lambda r: events[r]["done_s"])))
         if overlap:
             samples[-1]["ranks_dispatching_early"] = sum(e["windows_before_finalize"] > 0 for e in events)
     return dict(base_digest=base, steps=samples,
@@ -271,38 +298,38 @@ def cpu_modules():
     return chain_planner, hw_digest
 
 
-def base_data(library: Path) -> dict:
+def base_data(library: Path, model: str = "14b") -> dict:
     """Check the E1 source before consuming a GPU allocation or publishing a fit."""
     cp, hw_digest = cpu_modules()
-    data = cp.load_library(library)
+    data = cp.load_library(library, model=model)
     if (data["provenance"]["cross_layout_sync"] != "prior"
             or data["hw_digest"] != hw_digest(seq_length=2048, micro_batch_size=1)):
-        raise ValueError("sync14 requires an unmodified 14B E1 library for this hardware")
+        raise ValueError(f"sync probe requires an unmodified {model} E1 library for this hardware")
     return data
 
 
-def fit(out: Path, library: Path) -> None:
+def fit(out: Path, library: Path, model: str = "14b") -> None:
     """Invert the planner's monotone critical path for the measured extra exposed seconds."""
     cp, _ = cpu_modules()
-    data = base_data(library)
+    data = base_data(library, model)
     identity = digest(data)
     runs = {}
     for name, repeat in RUNS:
-        result = summarize(out / "raw" / name / f"r{repeat}", name)
+        result = summarize(out / "raw" / name / f"r{repeat}", name, model)
         if result["base_digest"] != identity:
-            raise ValueError("sync14 base library differs between training and fitting")
+            raise ValueError("DP2 base library differs between training and fitting")
         runs.setdefault(name, []).append(result)
     summary = {name: {k: statistics.median(r[k] for r in repeats) for k in ("step_s", "exposed_s")}
                for name, repeats in runs.items()}
-    args = cp.model_args("14b", 600)
+    args = cp.model_args(model, 600)
     args.global_batch_size = 32
-    cold = cp.engine._cold_start_stack(args, survivors=32)
-    model = cp.engine._apply_calibration_overrides(cold, data)[0].qmodel
-    layouts = {name: cp.NonuniformParallelLayout.from_dict(layout(name)) for name in SHAPES}
+    cold = cp.engine._cold_start_stack(args, survivors=_world(model))
+    qmodel = cp.engine._apply_calibration_overrides(cold, data)[0].qmodel
+    layouts = {name: cp.NonuniformParallelLayout.from_dict(layout(name, model)) for name in SHAPES}
     for name, row in summary.items():
         row.update(step_delta_s=row["step_s"] - summary["control"]["step_s"],
                    exposed_delta_s=row["exposed_s"] - summary["control"]["exposed_s"],
-                   prior=model.step_components(layouts[name]))
+                   prior=qmodel.step_components(layouts[name]))
     target = summary["narrow"]["exposed_delta_s"]
     report = dict(status="unfitted", base_digest=identity, summary=summary, runs=runs,
                   window=[4, 5, 6, 7, 8, 9, 10], unit="seconds")
@@ -319,8 +346,8 @@ def fit(out: Path, library: Path) -> None:
     write_json(out / "report.json", report)
 
     def predict(bandwidth):
-        model.grad_bytes_per_s = bandwidth
-        return model.step_components(layouts["narrow"])["cross_layout_sync_s"]
+        qmodel.grad_bytes_per_s = bandwidth
+        return qmodel.step_components(layouts["narrow"])["cross_layout_sync_s"]
 
     lo, hi = 1e6, 1e15
     if not predict(hi) < target < predict(lo):
@@ -331,18 +358,18 @@ def fit(out: Path, library: Path) -> None:
             lo = mid
         else:
             hi = mid
-    model.grad_bytes_per_s = hi
-    model.c_sync_s, model.rho_sync = observed, 1.0
+    qmodel.grad_bytes_per_s = hi
+    qmodel.c_sync_s, qmodel.rho_sync = observed, 1.0
     for name, row in summary.items():
-        components = model.step_components(layouts[name])
+        components = qmodel.step_components(layouts[name])
         row.update(fitted=components, predicted_step_s=sum(components.values()),
                    exposed_delta_error_s=components["cross_layout_sync_s"] - row["exposed_delta_s"])
     for row in summary.values():
         prediction = row["predicted_step_s"] - summary["control"]["predicted_step_s"]
         row.update(predicted_step_delta_s=prediction, step_delta_error_s=prediction - row["step_delta_s"])
     data["comm"]["gradient_bytes_per_s"] = hi
-    data["provenance"]["cross_layout_sync"] = "measured_14b_dp2"
-    data["sync_probe"] = dict(model="14b", nodes=4, dp=2, global_batch_size=32,
+    data["provenance"]["cross_layout_sync"] = f"measured_{model}_dp2"
+    data["sync_probe"] = dict(model=model, nodes=_world(model) // 8, dp=2, global_batch_size=32,
                               fit="narrow", holdout="holdout", base_digest=identity,
                               gradient_bytes_per_s=hi, control_exposed_s=summary["control"]["exposed_s"],
                               fit_exposed_s=summary["narrow"]["exposed_s"],
@@ -352,7 +379,8 @@ def fit(out: Path, library: Path) -> None:
     file = dest / f"calibration_{data['model_fingerprint']}_{data['hw_digest']}.json"
     write_json(file, data, fsync=True)
     file.chmod(0o644)
-    if cp.load_library(dest) != data:
+    published = cp.load_library(dest, model=model)
+    if published != data:
         raise ValueError("published calibration readback failed")
     report.update(status="ok", gradient_bytes_per_s=hi, library_digest=digest(data))
     write_json(out / "report.json", report, fsync=True)
@@ -362,8 +390,8 @@ if __name__ == "__main__":
     if sys.argv[1] == "worker":
         worker(Path(sys.argv[2]), sys.argv[3:])
     elif sys.argv[1] == "check":
-        base_data(Path(sys.argv[2]))
+        base_data(Path(sys.argv[2]), *sys.argv[3:])
     elif sys.argv[1] == "fit":
-        fit(Path(sys.argv[2]), Path(sys.argv[3]))
+        fit(Path(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:])
     else:
         raise SystemExit("expected check, worker or fit")

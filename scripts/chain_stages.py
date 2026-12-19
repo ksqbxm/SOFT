@@ -7,7 +7,8 @@ from collections import defaultdict, deque
 from pathlib import Path
 
 from experiments.e2e_eval.chain_report import _peaks, _step, _windows
-from experiments.e2e_eval.config import (NO_FAULT_14B, P3_MODES, ROOT, digest,
+from experiments.e2e_eval.config import (CHAIN_NO_FAULT, P3_MODES, ROOT,
+                                         T0_MODELS, chain_model, digest,
                                          generate, read_json, run_window,
                                          write_json)
 from experiments.e2e_eval.dp_exposure import calibrate_dp
@@ -52,16 +53,20 @@ def _no_fault_report(run, spec, report, steps):
         card["reserved_headroom_36_gib"] = 36 - card["peak_reserved_bytes"] / GIB
     if spec["mode"] == "reference-14b":
         return
-    sync = calibrate_dp(commits, world, commit=source["commit"], cache_sha256=receipt["cache_sha256"],
+    sync = calibrate_dp(commits, world, model=report["model"], commit=source["commit"],
+                        cache_sha256=receipt["cache_sha256"],
                         rank_mapping=contract["rank_mapping"], execution_contract_digest=digest(contract))
+    report["dp_sync"] = sync
+    print("T0 seconds 2..20", windows["from_2"]["median_s"], "4..20", steady["median_s"],
+          "steady CV percent", 100 * steady["cv"], f"DP{sync['dp']} exposed seconds", sync["exposed_s"], flush=True)
+    if report["model"] != "14b":
+        return
     # sync14's homogeneous DP2 control has different shard sizes and is a check only.
     old_predicted = 3694469120 / sync["bandwidth_bytes_per_s"]
     old_observed = 0.27553723144531284
-    report.update(dp_sync=sync, sync14_dp2_check=dict(
+    report.update(sync14_dp2_check=dict(
         max_grad_bytes=3694469120, predicted_s=old_predicted, observed_s=old_observed,
         relative_error=old_predicted / old_observed - 1))
-    print("T0 seconds 2..20", windows["from_2"]["median_s"], "4..20", steady["median_s"],
-          "steady CV percent", 100 * steady["cv"], f"DP{sync['dp']} exposed seconds", sync["exposed_s"], flush=True)
 
 
 def _publish_t0(out, spec, report):
@@ -92,9 +97,10 @@ def memory_report(run: Path) -> dict:
     result = read_json(folder / "measurements.json")
     spec = read_json(run / "spec.json")
     pp = P3_MODES[spec["mode"]]
-    shared = spec["mode"] in NO_FAULT_14B
+    shared = spec["mode"] in CHAIN_NO_FAULT
     world, count = spec["world_size"], spec["train_iters"]
-    tp, gbs = (4, 4 * world) if shared else (8, 128)
+    model = T0_MODELS.get(spec["mode"], "14b" if shared else "32b")
+    tp, gbs = (chain_model(model, world)["tp"], 4 * world) if shared else (8, 128)
     dp = world // (tp * pp)
     _, expected_count, _ = run_window(spec["mode"], "no_fault", world)
     if spec["gbs"] != gbs or count != expected_count:
@@ -156,7 +162,7 @@ def memory_report(run: Path) -> dict:
             capacity_minus_reserved_bytes=capacity - reserved,
         ))
     peak = max(cards, key=lambda c: c["peak_allocated_bytes"])
-    report = dict(status="ok", model="14b" if shared else "32b", tp=tp, pp=pp, dp=dp, gbs=gbs,
+    report = dict(status="ok", model=model, tp=tp, pp=pp, dp=dp, gbs=gbs,
                   microbatches=gbs // dp, world_size=world, steps=count, samples=count * gbs, config_id=spec["config_id"],
                   peak_rank=peak["rank"], peak_allocated_bytes=peak["peak_allocated_bytes"],
                   peak_reserved_bytes=max(c["peak_reserved_bytes"] for c in cards),
@@ -227,8 +233,8 @@ def collect(suite, part: str) -> None:
     elif part in P3_MODES:
         import launcher
 
-        model = "14b" if part in NO_FAULT_14B else "32b"
-        world = suite.world_size if model == "14b" else 256
+        model = T0_MODELS.get(part, "14b" if part in CHAIN_NO_FAULT else "32b")
+        world = suite.world_size if part in CHAIN_NO_FAULT else 256
         manifest = generate(out, world, 1, part, models=(model,), methods=("soft",), cases=("no_fault",),
                             calibration_mode="build", reference_mtti_s=600, index_cache_policy=suite.index_cache_policy)
         path, = map(Path, read_json(manifest)["runs"])
@@ -239,7 +245,7 @@ def collect(suite, part: str) -> None:
             if result["status"] != "ok":
                 raise ValueError(str(result))
             summary = memory_report(Path(result["run_dir"]))
-            if part == "t0-14b":
+            if part in T0_MODELS:
                 _publish_t0(out, read_json(path), summary)
             elif part == "reference-14b":
                 _publish(out, {"reference.json": summary})

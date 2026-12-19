@@ -30,8 +30,9 @@ ATOMIC = "atomic256"
 ATOMIC_VERSION = 4
 # Independent, uncalibrated 64-card t0 pair. No override for production modes.
 SPLIT_T0 = {"split64-1": "1", "split64-0": "0"}
-NO_FAULT_14B = ("t0-14b", "reference-14b", *SPLIT_T0)
-P3_MODES = {"p3-pp4": 4, "p3-pp8": 8, **dict.fromkeys(NO_FAULT_14B, 8)}
+T0_MODELS = {"t0-14b": "14b", "t0-8b": "8b", "t0-32b": "32b"}
+CHAIN_NO_FAULT = (*T0_MODELS, "reference-14b", *SPLIT_T0)
+P3_MODES = {"p3-pp4": 4, "p3-pp8": 8, **dict.fromkeys(CHAIN_NO_FAULT, 8)}
 # Same horizon for t0, reference and both fault families at a given scale.
 LR_DECAY_ITERS = {64: 92, 128: 164, 256: 308}
 PAPER_CKPT_INTERVAL = 20
@@ -69,7 +70,7 @@ RECOVERY_PROBE_ENV = ("NU_DISABLE_GRAD_OVERLAP", "NU_B7_REPLAY_RANK13", "NU_RECO
 
 def cyclic_samples(spec: dict) -> bool:
     """Use the shared 14B cache in blocks of 128 rows per initial replica."""
-    return spec.get("mode") in ("chain", *NO_FAULT_14B) and spec.get("gbs") in (256, 512, 1024)
+    return spec.get("mode") in ("chain", *CHAIN_NO_FAULT) and spec.get("gbs") in (256, 512, 1024)
 
 
 def actual_intervals(world):
@@ -219,13 +220,20 @@ def snapshot_dir(spec):
     return Path(spec["output_dir"]).parent / f"ckpt_restart-{spec['model_name']}-no_fault-r0" / "checkpoints"
 
 
+def chain_model(name: str, world: int) -> dict:
+    """Keep the 14B scale series unchanged. The other models are 128-GPU controls."""
+    if world not in LR_DECAY_ITERS or (name != "14b" and world != 128):
+        raise ValueError("wrong no-fault model or device count")
+    return dict(MODELS[name], tp=4, pp=8)
+
+
 def model_preset(name: str, world: int, mode="formal") -> dict:
     model = MODELS[name]
     if mode in P3_MODES:
-        if mode in NO_FAULT_14B:
-            if name != "14b" or world not in LR_DECAY_ITERS or (mode == "reference-14b" and world == 256):
+        if mode in CHAIN_NO_FAULT:
+            if name != T0_MODELS.get(mode, "14b") or (mode == "reference-14b" and world == 256):
                 raise ValueError("wrong no-fault model or device count")
-            return dict(model, tp=4, pp=8)
+            return chain_model(name, world)
         if name != "32b" or world != 256:
             raise ValueError("wrong no-fault model or device count")
         return dict(model, tp=8, pp=P3_MODES[mode])
@@ -268,11 +276,14 @@ def _fingerprints(contract):
 def chain_spec(run: Path, table: dict, library: Path) -> dict:
     """Derive an elastic schedule. Iterations here are lower bounds before CV extensions."""
     smoke = table["sequence_id"] == "smoke"
-    dims = dict(CHAIN_SMOKE_MODEL) if smoke else dict(MODELS["14b"], tp=4, pp=8)
     name = table["sequence_id"]
+    model = table.get("model", "14b")
+    if model != "14b" and (model not in ("8b", "32b") or name != "A-11-w128"):
+        raise ValueError("model controls require A-11-w128")
     scale = {f"T4-{n}": n for n in LR_DECAY_ITERS}
     multi = {f"{family}-11-w{n}": n for n in (64, 128) for family in ("A", "B")}
     world = 16 if smoke else scale.get(name, multi.get(name, 256))
+    dims = dict(CHAIN_SMOKE_MODEL) if smoke else chain_model(model, world)
     gbs = 256 if smoke else 1024 if name in scale else 4 * world
     mtti = 600 * (256 // world) if name in multi else 600
     timed = name == "A-11-short"
@@ -288,7 +299,7 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
     events = table["events"]
     faults = [dict(event_id=i, iteration=20+6*i, kill_ranks=e["failed_ranks"], offset=e["offset"])
               for i, e in enumerate(events)]
-    spec = dict(schema_version=SCHEMA_VERSION, run_id=run.name, method="soft", model_name="14b",
+    spec = dict(schema_version=SCHEMA_VERSION, run_id=run.name, method="soft", model_name=model,
                 model=dims, world_size=world, gbs=gbs, repeat_id=0, mode="chain", case_id=table["sequence_id"],
                 seed=1234, faults=faults, checkpoint_interval=0, train_iters=1500 if timed else 20+9*len(events),
                 recompute=True, image=IMAGE, env=dict(_mode_env("chain", world),
@@ -401,18 +412,19 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
     tp, pp = m["tp"], m["pp"]
     if any(x % tp for x in (m["heads"], m["groups"], m["hidden"], m["ffn"])):
         raise ValueError("model dimensions must divide TP")
-    gbs = 4 * world if spec["mode"] in NO_FAULT_14B else 128 if feasibility else 16 * world // (tp * pp)
-    if m["layers"] % pp or world % (tp * pp) or spec["gbs"] != gbs:
+    gbs = 4 * world if spec["mode"] in CHAIN_NO_FAULT else 128 if feasibility else 16 * world // (tp * pp)
+    # The explicit 36-layer SOFT layout uses seven 5-layer stages and a 1-layer output stage.
+    if (m["layers"] % pp and spec["mode"] != "t0-8b") or world % (tp * pp) or spec["gbs"] != gbs:
         raise ValueError("invalid initial layout / batch")
     _, end, interval = run_window(spec["mode"], spec["case_id"], world)
     if spec["train_iters"] != end or spec["checkpoint_interval"] != interval:
         raise ValueError("configuration differs from experiment window")
-    if spec["recompute"] is not (spec["model_name"] in ("14b", "32b")):
+    if spec["recompute"] is not (spec["model_name"] in ("14b", "32b") or spec["mode"] == "t0-8b"):
         raise ValueError("configuration differs from required recompute policy")
     if atomic and (spec.get("workload_id") != digest(spec.get("contract")) or spec["fault_seed"] != 1234):
         raise ValueError("atomic workload fingerprint or shared fault seed differs")
     expected = contract(spec)
-    if spec["mode"] in NO_FAULT_14B and any(spec.get(k) != v for k, v in _fingerprints(expected).items()):
+    if spec["mode"] in CHAIN_NO_FAULT and any(spec.get(k) != v for k, v in _fingerprints(expected).items()):
         raise ValueError("invalid no-fault execution contract")
     if atomic and spec["contract"].get("mtbf_s") == list(INTERVALS):
         # Small-scale manifests from 3033b3a signed the six reference intervals.
@@ -445,7 +457,7 @@ def contract(spec: dict) -> dict:
                         continuous_trace=fault_trace(spec["model"], spec["world_size"], "continuous4", ATOMIC, spec["fault_seed"]),
                         projection_checkpoint_interval=PAPER_CKPT_INTERVAL, mtbf_s=list(actual_intervals(spec["world_size"])),
                         steady_window=[atomic_window(spec["case_id"], i) for i in range(len(spec["faults"]) + 1)])
-    if spec["mode"] in ("chain", *NO_FAULT_14B):
+    if spec["mode"] in ("chain", *CHAIN_NO_FAULT):
         special = spec["case_id"] in ("smoke", "A-11-short") or spec["case_id"].startswith("T4-")
         workload["lr_decay_iters"] = spec["train_iters"] if special else LR_DECAY_ITERS[spec["world_size"]]
         raw = layout(spec["model"], spec["world_size"], ranges=spec["initial_layer_ranges"], gbs=spec["gbs"])
@@ -512,10 +524,10 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                     faults = fault_trace(m, world, case, mode, fault_seed)
                     spec = dict(schema_version=version, run_id=run_id, method=method, model_name=name,
                                 model=m, world_size=world,
-                                gbs=4 * world if mode in NO_FAULT_14B else 128 if mode in P3_MODES else 16 * world // (m["tp"] * m["pp"]),
+                                gbs=4 * world if mode in CHAIN_NO_FAULT else 128 if mode in P3_MODES else 16 * world // (m["tp"] * m["pp"]),
                                 repeat_id=repeat, mode=mode, case_id=case, seed=seed, faults=faults,
                                 fault_seed=fault_seed, checkpoint_interval=interval, train_iters=end,
-                                recompute=name in ("14b", "32b"),
+                                recompute=name in ("14b", "32b") or mode == "t0-8b",
                                 image=IMAGE, env=env, output_dir=str(output / run_id),
                                 reference_mtti_s=reference_mtti_s, recovery_mtti_seconds=reference_mtti_s * (256 // world),
                                 recovery_calibration_mode=calibration_mode, diagnostic=diagnostic,
@@ -533,7 +545,7 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                         spec["s15_overlap"] = s15_overlap
                     spec["initial_layer_ranges"] = spec_ranges(spec)
                     spec["contract"] = contract(spec)
-                    if mode in NO_FAULT_14B:
+                    if mode in CHAIN_NO_FAULT:
                         spec.update(_fingerprints(spec["contract"]))
                     if mode == ATOMIC:
                         spec["workload_id"] = digest(spec["contract"])
@@ -578,7 +590,7 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
         args += [f"--{key}", str(value)]
     if spec["recompute"]:
         args += ["--recompute-granularity", "full", "--recompute-method", "uniform", "--recompute-num-layers", "1"]
-    if spec["mode"] in ("chain", *NO_FAULT_14B):
+    if spec["mode"] in ("chain", *CHAIN_NO_FAULT):
         args += ["--make-vocab-size-divisible-by", "256", "--lr-decay-iters", str(spec["contract"]["lr_decay_iters"])]
     if spec["mode"] == ATOMIC:
         args += ["--lr-decay-iters", "18"]
@@ -626,7 +638,7 @@ def validate_train_argv(spec: dict, args: list[str]) -> None:
         if len(cache) != 1 or args[cache[0]:cache[0]+2] != ["--data-cache-path", INDEX_CACHE]:
             raise ValueError("evaluation requires the shared GPTDataset index cache")
     options = [token.partition("=")[0] for token in args]
-    if spec["mode"] in ("chain", *NO_FAULT_14B):
+    if spec["mode"] in ("chain", *CHAIN_NO_FAULT):
         if spec["checkpoint_interval"] or "--save" in options or "--load" in options:
             raise ValueError("SOFT chains and no-fault measurements must not use checkpoints")
         decay = "--lr-decay-iters"

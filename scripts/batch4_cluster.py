@@ -18,7 +18,7 @@ sys.path[:0] = [str(ROOT / "experiments/e2e_eval"), str(ROOT)]
 import allocation_pool
 import launcher
 import preflight
-from config import (ATOMIC, ENV, IMAGE, MODELS, NO_FAULT_14B,
+from config import (ATOMIC, CHAIN_NO_FAULT, ENV, IMAGE, MODELS,
                     RECOVERY_PROBE_ENV, external_dir, generate, layout,
                     read_json, source_identity, write_json)
 
@@ -50,8 +50,10 @@ CONSTRUCTION = ("serial-all", "parallel-all", "serial-used", "parallel-used", "t
 ABORT = ("control", "parallel-abort", "defer-abort", "parallel-defer-abort")
 PHASE_A = ("groups", "c5", "s15", "b7")
 COMPARISONS = {"baseline32": 4, "prod32": 4, "prod64": 8, "pin-resihp": 4, "pin-top1": 4}
-CHAIN_PARTS = {"cal14": 2, "sync14": 4, "node0-check": 2, "t3-14b": 1, "p3-cpu": 1, "p3-pp4": 32, "p3-pp8": 32,
-               "t0-14b": 32, "reference-14b": 16, "split64": 8}
+CONTROL_CAL = {"cal8b": 2, "cal32b": 3}
+CONTROL_SYNC = {"sync8b": 4, "sync32b": 8}
+CHAIN_PARTS = {**CONTROL_CAL, **CONTROL_SYNC, "cal14": 2, "sync14": 4, "node0-check": 2, "t3-14b": 1, "p3-cpu": 1, "p3-pp4": 32, "p3-pp8": 32,
+               "t0-14b": 32, "t0-8b": 16, "t0-32b": 16, "reference-14b": 16, "split64": 8}
 NODE_COUNTS = dict(groups=8, c5=8, s15=4, b7=4, calibration=2, **COMPARISONS, **CHAIN_PARTS)
 
 
@@ -155,7 +157,7 @@ class Collection:
         name = "cal14" if self.chain else "calibration"
         self.library = (getattr(args, "calibration_root", None) or self.root / name / "library").resolve()
         self.node0 = (getattr(args, "node0_verified", None) or self.root / "node0-check/verified.json").resolve()
-        count = max(self.world_size // 8 if part in NO_FAULT_14B else NODE_COUNTS[part]
+        count = max(self.world_size // 8 if part in CHAIN_NO_FAULT else NODE_COUNTS[part]
                     for part in args.only)
         if not self.dry:
             for path in (ROOT, self.root):
@@ -255,7 +257,7 @@ class Collection:
                                             endpoint, child.returncode == 0)
 
     def calibration_repeat(self, path, run):
-        nodes = 2 if "-2n-" in path.parent.name else 1
+        nodes = 3 if "-3n-" in path.parent.name else 2 if "-2n-" in path.parent.name else 1
         base = run.parents[2]
         for attempt in (1, 2):
             trial = run if attempt == 1 else base / "retry" / path.parent.name / run.name
@@ -282,12 +284,16 @@ class Collection:
             return
 
     def calibration(self, part="calibration"):
-        large = part == "cal14"
+        large = part == "cal14" or part in CONTROL_CAL
+        model = part[3:] if part in CONTROL_CAL else "14b"
+        grid_model = f"{model}-control" if part in CONTROL_CAL else model
+        prefix = f"{NODE_COUNTS[part]}n-{model}"
         out = self.root / part
         grid = "scripts/e1_grid.py"
-        self.step(1, out / "generate.log", grid, "generate", out / "grid", "--hbm-gib", 36, "--reduced",
-                  *(("--model", "14b") if large else ()), env=CPU_ENV)
-        names = ([f"fitting-2n-14b-{suffix}" for suffix in "ABCD"] + ["holdout-2n-14b-E"] if large else
+        self.step(1, out / "generate.log", grid, "generate", out / "grid",
+                  "--hbm-gib", 30.6 if part in CONTROL_CAL else 36, "--reduced",
+                  *(("--model", grid_model) if large else ()), env=CPU_ENV)
+        names = ([f"fitting-{prefix}-{suffix}" for suffix in "ABCD"] + [f"holdout-{prefix}-E"] if large else
                  ["fitting-1n-A", "fitting-2n-B", "fitting-2n-C", "holdout-2n-D"])
         paths = [out / "grid" / name / "layout.json" for name in names]
         if not self.dry and list(map(Path, (out / "layouts.txt").read_text().splitlines())) != paths:
@@ -299,8 +305,9 @@ class Collection:
         self.step(1, out / "fit.log", "scripts/e1_fit.py", "--root", out, env=CPU_ENV)
         probes = out / "probes"
         bw, pg = probes / "p2p_bw.json", probes / "pg_cost.log"
+        hidden = MODELS[model]["hidden"]
         self.step(2, probes / "bw.log", "torchrun", "multi/check_nodes/probe_p2p_bw.py", "--output", bw,
-                  *(("--hidden-size", 5120, "--mbytes", 20) if large else ()))
+                  *(("--hidden-size", hidden, "--mbytes", 2048 * hidden * 2 // 2**20) if large else ()))
         self.step(2, pg, "torchrun", "multi/check_nodes/probe_pg_cost.py")
         self.step(1, out / "timer.log", "scripts/check_timer_diff.py", "--root", out, "--p2p-bw-json", bw, env=CPU_ENV)
         self.step(1, out / "build.log", "scripts/build_calibration_library.py",
@@ -469,7 +476,7 @@ def main():
                         help="ordered comma-separated stages, default groups,c5,s15,b7")
     parser.add_argument("--soft-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--world-size", type=int, choices=(64, 128, 256), default=256,
-                        help="card count for t0-14b or reference-14b")
+                        help="card count for t0 or reference-14b")
     parser.add_argument("--donor-report", action="store_true", help="measure donor gradient waits for prod32")
     parser.add_argument("--calibration-root", type=Path, help="existing successful calibration/library for standalone runs")
     sync = parser.add_mutually_exclusive_group()
@@ -487,17 +494,26 @@ def main():
     args = parser.parse_args()
     if "split64" in args.only and (args.only != ("split64",) or args.world_size != 64 or args.calibration_root):
         parser.error("run --only split64 --world-size 64 alone without a calibration library")
-    if args.only in (("t0-14b",), ("reference-14b",), ("split64",)):
+    scaled = len(args.only) == 1 and args.only[0] in (*CHAIN_NO_FAULT, "split64")
+    if set(args.only).intersection(("t0-8b", "t0-32b")) and args.world_size != 128:
+        parser.error("8B and 32B controls require --world-size 128")
+    control = set(args.only).intersection((*CONTROL_CAL, *CONTROL_SYNC))
+    if control and (len(args.only) != 1 or (args.only[0] in CONTROL_SYNC) != bool(args.calibration_root)):
+        parser.error("run one model calibration at a time, with --calibration-root only for sync")
+    if scaled or control:
         args.jobs = allocation_pool.requested_jobs(args, dry=args.dry_run)
         args.jobid = args.jobs[0]
         if args.estimate_minutes is None:
-            args.estimate_minutes = {"t0-14b": 12, "split64": 25}.get(args.only[0], 30 if args.world_size == 64 else 45)
+            args.estimate_minutes = {
+                "cal8b": 45, "cal32b": 65, "sync8b": 25, "sync32b": 35,
+                "t0-14b": 12, "t0-8b": 12, "t0-32b": 25, "split64": 25,
+            }.get(args.only[0], 30 if args.world_size == 64 else 45)
     elif args.jobids is not None or args.t0_source or args.exclude_nodes:
-        parser.error("--jobids, --exclude-nodes and --t0-source require t0-14b, reference-14b or split64")
+        parser.error("--jobids, --exclude-nodes and --t0-source require t0, reference-14b, split64 or model calibration")
     else:
         args.jobid = args.jobid or os.getenv("SLURM_JOB_ID")
-    if args.world_size != 256 and args.only not in (("t0-14b",), ("reference-14b",), ("split64",)):
-        parser.error("--world-size selects one t0-14b or reference-14b run")
+    if args.world_size != 256 and not scaled:
+        parser.error("--world-size selects one t0 or reference-14b run")
     if "reference-14b" in args.only and args.world_size == 256:
         parser.error("reference-14b requires --world-size 64 or 128")
     for key, source in (("--resume-sync14", args.resume_sync14), ("--overlap-control", args.overlap_control)):
@@ -510,8 +526,8 @@ def main():
             parser.error("use the new stage outputs or explicit prior inputs, not both")
         if not args.dry_run and source_identity()["dirty"]:
             parser.error("a clean checkout is required")
-        if set(NO_FAULT_14B).intersection(args.only) and (len(args.only) != 1 or args.calibration_root):
-            parser.error("run t0-14b or reference-14b alone without a calibration library")
+        if set(CHAIN_NO_FAULT).intersection(args.only) and (len(args.only) != 1 or args.calibration_root):
+            parser.error("run t0 or reference-14b alone without a calibration library")
         if "sync14" in args.only and (args.only != ("sync14",) or not args.calibration_root):
             parser.error("run sync14 alone with --calibration-root pointing to the 14B E1 library")
         if "t3-14b" in args.only:
@@ -568,13 +584,15 @@ def dataset_preflight(suite, parts):
     e1 = ("e1_grid", "e1_fit", "check_timer_diff", "build_calibration_library")
     imports = {"samples14": ("samples14",), "cal14": e1, "calibration": e1, "sync14": ("sync14-check", "sync14-fit"),
                "t3-14b": ("t3-14b",), "p3-cpu": ("p3-cpu",), "node0-check": ("node0-check",)}
+    imports.update(dict.fromkeys(CONTROL_CAL, e1))
+    imports.update(dict.fromkeys(CONTROL_SYNC, imports["sync14"]))
     for part in parts:
         for entry in imports.get(part, ()):
             log = suite.root / "preflight" / f"import-{entry}.log"
             print("Checking CPU imports", entry, log, flush=True)
             suite.step(1, log, "scripts/cpu_import_smoke.py", entry, env=CPU_ENV, timeout=300)
     if {"c5", "b7", "s15", "calibration", "cal14", "sync14", "p3-pp4", "p3-pp8",
-        "split64", *NO_FAULT_14B, *COMPARISONS}.intersection(parts):
+        "split64", *CONTROL_CAL, *CONTROL_SYNC, *CHAIN_NO_FAULT, *COMPARISONS}.intersection(parts):
         log = suite.root / "preflight" / "helpers.log"
         print("Checking dataset helpers in the training image", log, flush=True)
         suite.step(1, log, "experiments/e2e_eval/dataset_helpers.py")
@@ -605,16 +623,16 @@ def run_matrix(suite, parts):
 def run_part(suite, part):
     if part == "calibration":
         suite.collect("calibration", suite.calibration)
-    elif part == "cal14":
+    elif part == "cal14" or part in CONTROL_CAL:
         suite.collect(part, suite.calibration, part)
     elif part == "split64":
         from scripts.split64 import collect
 
         suite.collect(part, collect, suite)
-    elif part == "sync14":
+    elif part == "sync14" or part in CONTROL_SYNC:
         from scripts.sync14_probe import collect
 
-        suite.collect(part, collect, suite)
+        suite.collect(part, collect, suite, part[4:] if part in CONTROL_SYNC else "14b")
     elif part in CHAIN_PARTS:
         from scripts.chain_stages import collect
 

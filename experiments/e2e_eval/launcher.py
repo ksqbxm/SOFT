@@ -13,7 +13,7 @@ from pathlib import Path
 
 import preflight
 import slurm_steps
-from config import (ATOMIC, DATA, NO_FAULT_14B, ROOT, TOKENIZER,
+from config import (ATOMIC, CHAIN_NO_FAULT, DATA, ROOT, TOKENIZER,
                     cyclic_samples, digest, external_dir, layout, read_json,
                     source_identity, surviving_ranks, train_argv,
                     validate_spec, write_json)
@@ -160,7 +160,7 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
     probe = []
     try:
         if pool:
-            if spec["mode"] not in ("chain", *NO_FAULT_14B) or spec["method"] != "soft":
+            if spec["mode"] not in ("chain", *CHAIN_NO_FAULT) or spec["method"] != "soft":
                 raise ValueError("multi-job steps require a SOFT chain or its no-fault reference")
             nodes = nodelist.split(",")
             if len(nodes) != count or nodes != pool["nodes"][:count]:
