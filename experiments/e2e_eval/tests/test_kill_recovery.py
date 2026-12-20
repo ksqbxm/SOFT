@@ -96,6 +96,70 @@ def test_interrupt_before_update(prefix, verdict):
     assert p.killer.verdict == verdict
 
 
+def test_collective_returning_after_abort_never_feeds_loss(prefix, monkeypatch):
+    def aborted_reduce(tensor):
+        prefix.killer._abort(1, kr.time.perf_counter())
+        tensor.fill_(-torch.inf)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", aborted_reduce)
+
+    def schedule(**kwargs):
+        torch.distributed.all_reduce(torch.ones(1))
+        pytest.fail("consumed the aborted collective's output")
+
+    assert prefix.run(schedule) == "recover"
+    assert torch.distributed.all_reduce is aborted_reduce
+    assert prefix.killer.drain["state_verified"]
+
+
+_INF_LOSS = ("Rank 13, node a12r1n14, device 5, iteration 21: "
+             "Unexpected result -inf (message='found Inf in local forward loss calculation')")
+
+
+@pytest.mark.parametrize("error", [
+    RuntimeError(_INF_LOSS),
+    RuntimeError("Unexpected result nan (message='found NaN in local forward loss calculation')"),
+    RuntimeError("Unexpected result inf (message='found Inf in local grad norm for bucket #0 "
+                 "in backward pass before data-parallel communication collective')"),
+    torch.distributed.DistBackendError("communicator was aborted"),
+    torch.distributed.DistNetworkError("connection closed by peer"),
+    ConnectionResetError("connection reset by peer"),
+    RuntimeError("connection closed by peer"),
+])
+def test_secondary_failure_discards_interrupted_step(prefix, error):
+    def schedule(**kwargs):
+        prefix.param.grad = torch.ones(1)
+        prefix.bucket.grad_reduce_handle = object()
+        prefix.killer._abort(1, kr.time.perf_counter())
+        raise error
+
+    assert prefix.run(schedule) == "recover"
+    prefix.control.seal.assert_called_once_with(1)
+    prefix.optimizer.step.assert_not_called()
+    drain = prefix.obs.rec.emit.call_args.kwargs["kill_drain"]
+    assert drain["interruption"] == repr(error)
+    assert drain["state_verified"] and prefix.calls[-1] == "discarded"
+
+
+def test_nonfinite_loss_before_notification_is_fatal(prefix):
+    with pytest.raises(RuntimeError, match="Unexpected result -inf"):
+        prefix.run(Mock(side_effect=RuntimeError(_INF_LOSS)))
+    prefix.control.seal.assert_not_called()
+    prefix.obs.rec.emit.assert_not_called()
+
+
+def test_notification_without_completed_abort_cannot_recover(prefix):
+    def schedule(**kwargs):
+        prefix.killer.drain["notified_s"] = kr.time.perf_counter()
+        raise RuntimeError(_INF_LOSS)
+
+    with pytest.raises(RuntimeError, match="incomplete abort evidence"):
+        prefix.run(schedule)
+    prefix.control.seal.assert_called_once_with(1)
+    prefix.old.shutdown.assert_not_called()
+    prefix.obs.rec.emit.assert_not_called()
+
+
 def test_miss_does_not_trigger_safe_point_fault(prefix):
     prefix.control.seal.return_value = "miss"
     assert prefix.run(lambda **kw: None) is None

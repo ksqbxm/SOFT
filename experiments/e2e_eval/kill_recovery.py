@@ -10,17 +10,47 @@ class _Interrupted(RuntimeError):
     """The old generation is closing. No further submissions on its groups."""
 
 
+def _interruption_error(exc, torch, notified):
+    message = str(exc).lower()
+    if isinstance(exc, torch.OutOfMemoryError) or "out of memory" in message or "outofmemory" in message:
+        return False
+    # A backend error can race ahead of the listener. seal() must still
+    # confirm the kill and a completed abort for this generation.
+    dist = torch.distributed
+    if isinstance(exc, (dist.DistBackendError, dist.DistNetworkError)):
+        return True
+    if any(s in message for s in ("nccl", "rccl", "communicator was aborted")):
+        return True
+    if not notified:
+        return False
+    if (isinstance(exc, ConnectionError) or "connection reset by peer" in message
+            or "connection closed by peer" in message):
+        return True
+    # Work may have returned before notification. Only accept Megatron's
+    # nonfinite loss/gradient checks on this already discarded schedule.
+    return "unexpected result" in message and any(
+        f"found {value} in local {field}" in message
+        for value in ("inf", "nan") for field in ("forward loss calculation", "grad norm for bucket")
+    )
+
+
 @contextmanager
-def _stop_submissions(dist, drain):
+def _stop_submissions(torch, drain):
     # Install below the target/peer observation hooks. A peer which reaches its
     # matching send after notification can testify without issuing more work.
+    dist = torch.distributed
     saved = {}
+
+    def check_generation():
+        if "notified_s" in drain:
+            raise _Interrupted("old communication generation interrupted")
 
     def guarded(fn):
         def call(*args, **kwargs):
-            if "notified_s" in drain:
-                raise _Interrupted("old communication generation interrupted")
-            return fn(*args, **kwargs)
+            check_generation()
+            result = fn(*args, **kwargs)
+            check_generation()  # Never consume outputs returned across an abort.
+            return result
 
         return call
 
@@ -30,6 +60,10 @@ def _stop_submissions(dist, drain):
             saved[name] = getattr(dist, name)
             setattr(dist, name, guarded(saved[name]))
         yield
+    except (RuntimeError, ConnectionError) as exc:
+        if not _interruption_error(exc, torch, "notified_s" in drain):
+            raise
+        raise _Interrupted("old communication generation interrupted") from exc
     finally:
         for name, original in saved.items():
             setattr(dist, name, original)
@@ -113,16 +147,10 @@ class KillRecovery:
                               start_ticks=int(Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]))
         self.control.arm(index)
         try:
-            with _stop_submissions(dist, d), kill_windows.watch(event, self.rank):
+            with _stop_submissions(torch, d), kill_windows.watch(event, self.rank):
                 yield
-        except RuntimeError as exc:
-            # Surface OOM, assertions and application failures even if the
-            # injection happens concurrently. Record the interrupted call.
-            if (isinstance(exc, torch.OutOfMemoryError) or "out of memory" in str(exc).lower()
-                    or not isinstance(exc, (_Interrupted, dist.DistBackendError, dist.DistNetworkError))
-                    and not any(s in str(exc).lower() for s in ("nccl", "rccl", "communicator was aborted"))):
-                raise
-            d.update(interruption=repr(exc), interruption_s=time.perf_counter())
+        except _Interrupted as exc:
+            d.update(interruption=repr(exc.__cause__ or exc), interruption_s=time.perf_counter())
         self.verdict = self.control.seal(index)  # joins the abort listener
         if self.verdict == "miss":
             if "interruption" in d or "notified_s" in d:
