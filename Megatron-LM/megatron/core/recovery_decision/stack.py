@@ -10,8 +10,8 @@ DEFAULT_MTTI_SECONDS = 3600.0
 # Optimistic per-GPU p2p capacity for the L1 transfer cut; refined by E5.
 DEFAULT_P2P_SPEC_BYTES_PER_S = 25.6e9
 # Budget for the coordinator's online search, in milliseconds.
-DEFAULT_BUDGET_MS = 100.0
-MULTI_FAULT_BUDGET_MS = 450.0
+DEFAULT_BUDGET_MS = 5000.0
+MULTI_FAULT_BUDGET_MS = DEFAULT_BUDGET_MS
 DEFAULT_MAX_EVALUATIONS = 256
 
 # Calibration library (design §8): the offline profiling seed lands here
