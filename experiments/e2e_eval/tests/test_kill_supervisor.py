@@ -47,6 +47,27 @@ def test_proof_needs_same_operation_and_causal_clock():
     assert not ks._witness(record, {2: peer}, 0.)
 
 
+def test_tp_smoke_signal_window():
+    # 81c0750, 16 GPUs, fault 1 on rank 7. Times in the target host's monotonic clock.
+    op = ks._op(1, [4, 5, 6, 7], "all_reduce", 1, 20971520)
+    event = dict(target=7, operation=op, pending_s=1984788.642227425, signal_s=1984788.642427157,
+                 after_signal_s=1984788.642598728, reaped_s=1984788.957171467, returncode=-9)
+    starts = (1984788.641873193, 1984788.642118825, 1984788.642334266)
+    notices = (1984788.643232413, 1984788.643474485, 1984788.643025502)
+    peers = {r: dict(entries=[dict(operation=op, entry_s=s)], notification_s=n)
+             for r, (s, n) in enumerate(zip(starts, notices), 4)}
+    query = 1984788.642591828
+    assert ks._witness(event, peers, query) is None  # Historical verdict is unchanged.
+    event["witness_version"] = 2
+    assert ks._witness(event, peers, query) == dict(kind="target_pending_at_trigger", before_query_s=query)
+    assert ks._witness(event, peers, event["after_signal_s"] + .000001)["kind"] == "target_work_incomplete"
+    assert ks._witness(dict(event, returncode=0), peers, query) is None
+    for peer in peers.values():
+        peer["entries"][0]["work_status"] = "pending"
+    for t in (0., event["signal_s"] - .000001, event["signal_s"], event["reaped_s"] + .000001):
+        assert ks._witness(event, peers, t) is None
+
+
 class Store(dict):
     def set(self, key, value):
         self[key] = value.encode()
@@ -71,10 +92,30 @@ def attempt(monkeypatch, tmp_path):
     store.set("commit/21/0", "1")
     store.set("commit/24/0", "1")
 
-    def run():
-        return ks._dispatch(child, store, event, msg, {0, 1}, bytearray(8), tmp_path)
+    last = bytearray(8)
 
-    return NS(run=run, msg=msg, child=child, store=store, event=event, path=tmp_path / "event-1.json")
+    def run():
+        return ks._dispatch(child, store, event, msg, {0, 1}, last, tmp_path)
+
+    return NS(run=run, msg=msg, last=last, child=child, store=store, event=event, path=tmp_path / "event-1.json")
+
+
+def test_trigger_hit_requires_steady_receipt(attempt, monkeypatch):
+    clock = NS(now=100.)
+    monkeypatch.setattr(ks, "_clock", lambda: clock.now)
+
+    def issue(*args):
+        ks.c_uint64.from_buffer(attempt.last).value = 100_000_050_000
+        clock.now = 100.0001
+
+    ks.os.kill.side_effect = issue
+    attempt.store.set("1/peer/0", json.dumps(dict(entries=[], notification_s=100.1)))
+    del attempt.store["commit/24/0"]
+    with pytest.raises(TimeoutError):
+        attempt.run()
+    record = read_json(attempt.path)
+    assert record["witness"]["kind"] == "target_pending_at_trigger"
+    assert record["hit_status"] == "hit" and record["status"] == "failed"
 
 
 def test_authorized_signal_and_both_deadlines(attempt):
@@ -138,6 +179,26 @@ def test_terminal_decision_waits_for_acknowledged_exits(attempt, tmp_path):
     assert decision["status"] == "passed" and decision["all_exits_verified"]
 
 
+@pytest.mark.parametrize("status", ["pending", "completed", "query_error", "not_sampled"])
+def test_peer_observation_does_not_block_or_infer_abort(monkeypatch, status):
+    state = NS(entries=[], peer_work=[], notification=None)
+    monkeypatch.setattr(ks, "_worker", state)
+    work = Mock()
+    work.is_completed.return_value = status == "completed"
+    if status == "query_error":
+        work.is_completed.side_effect = RuntimeError("RCCL transport failed")
+    entry = ks.entered(1, [0, 1], "all_reduce", 1, 64)
+    if status == "not_sampled":
+        state.notification = ks._clock()
+    ks.submitted(entry, work, coalesced=False)
+    state.notification = ks._clock()
+    ks.sample_peer_work()
+    assert entry["work_status"] == status
+    assert ("query_error" in entry) == (status == "query_error")
+    assert work.is_completed.call_count == int(status != "not_sampled")
+    work.wait.assert_not_called()
+
+
 def test_child_control_path_no_process_group(monkeypatch):
     import torch.distributed as dist
     # Connect through the same kernel-selected port and static bootstrap as store_launch.
@@ -155,16 +216,24 @@ def test_child_control_path_no_process_group(monkeypatch):
     monkeypatch.setenv("MASTER_ADDR", endpoint.master_addr)
     monkeypatch.setenv("MASTER_PORT", str(endpoint.master_port))
     owner, client = [ks._control(dict(run_id="attempt1")) for _ in range(2)]
-    notify = Mock()
+    notify = Mock(side_effect=lambda *_: ks.sample_peer_work())
     monkeypatch.setattr(ks, "_worker", NS(store=client, on_kill=notify, channel=Mock(), verdict=None))
     monkeypatch.setenv("RANK", "2")
     ks.arm(1)
-    ks.entered(1, [2, 9], "all_reduce", 1, 128)
+    entry = ks.entered(1, [2, 9], "all_reduce", 1, 128)
+    work = Mock()
+    work.is_completed.return_value = False
+    ks.submitted(entry, work, coalesced=False)
     owner.set("1/signal", "kill")
     owner.set("1/status", "hit")
     assert ks.seal(1) == "hit"
     peer = json.loads(owner.get("1/peer/2"))
     assert peer["entries"][0]["operation"]["members"] == [2, 9]
+    assert peer["entries"][0]["work_status"] == "pending"
+    assert entry["entry_s"] <= entry["submitted_s"] <= peer["notification_s"] <= entry["query_start_s"]
+    assert entry["query_start_s"] <= entry["query_end_s"]
+    work.is_completed.assert_called_once_with()
+    assert not ks._worker.peer_work
     notify.assert_called_once_with(1, peer["notification_s"])
     assert ks.commit(21) == "hit"
     ks.done()

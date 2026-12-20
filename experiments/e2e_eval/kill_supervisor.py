@@ -51,6 +51,7 @@ def arm(index):
     w = _worker
     _send("arm", index=index)
     w.index, w.entries, w.notification, w.error = index, [], None, None
+    w.peer_work = []
     watch = w.store.clone()
 
     def listen():
@@ -72,10 +73,31 @@ def _op(index, members, op, ordinal, nbytes):
     return dict(index=index, members=sorted(members), op=op, ordinal=ordinal, nbytes=nbytes)
 
 
-def entered(index, members, op, ordinal, nbytes):
+def entered(index, members, op, ordinal, nbytes) -> dict:
     """Observe peer API entry. No store access or injected wait on the peer's critical path."""
     at = _clock()
-    _worker.entries.append(dict(entry_s=at, operation=_op(index, members, op, ordinal, nbytes)))
+    entry = dict(entry_s=at, operation=_op(index, members, op, ordinal, nbytes))
+    _worker.entries.append(entry)
+    return entry
+
+
+def submitted(entry: dict, work, *, coalesced: bool) -> None:
+    """Hold only the first matching native Work per group, until the listener joins."""
+    entry.update(submitted_s=_clock(), coalesced=coalesced, work_status="not_sampled")
+    if _worker.notification is None:
+        _worker.peer_work.append((entry, work))
+
+
+def sample_peer_work() -> None:
+    """Query once on the local device after notification and before any local abort."""
+    for entry, work in tuple(_worker.peer_work):
+        entry["query_start_s"] = _clock()
+        try:
+            entry["work_status"] = "completed" if work.is_completed() else "pending"
+        except RuntimeError as exc:
+            # Transport failure is not proof of a pending operation. Still abort the old groups.
+            entry.update(work_status="query_error", query_error=repr(exc))
+        entry["query_end_s"] = _clock()
 
 
 def pending(index, members, op, ordinal, nbytes, work=None):
@@ -86,8 +108,8 @@ def pending(index, members, op, ordinal, nbytes, work=None):
         before = time.perf_counter_ns()
         if work.is_completed():
             break
-        # A query started AFTER kill(2) returned proves this Work was still pending
-        # at issue. The timestamp must precede the query, not the shared write.
+        # Timestamp the START of each negative query. Writing the timestamp
+        # after the query instead could turn a pre-trigger poll into a hit.
         c_uint64.from_buffer(_worker.last).value = before
     time.sleep(max(0., deadline - _clock()))
     raise TimeoutError("target survived an authorized SIGKILL request")
@@ -104,6 +126,7 @@ def seal(index):
     w.listener.join(timeout=120)
     if w.listener.is_alive() or w.error:
         raise RuntimeError("kill notification failed") from w.error
+    w.peer_work.clear()
     w.store.set(f"{index}/peer/{os.environ['RANK']}", json.dumps(
         dict(entries=w.entries, notification_s=w.notification, pid=os.getpid())))
     w.verdict = w.store.get(f"{index}/status").decode()
@@ -138,6 +161,14 @@ def _witness(event, peers, last_pending):
             if bound is not None and entry["entry_s"] > bound:
                 return dict(kind="late_peer", rank=rank, same_host=same_host, **entry,
                             notification_s=proof["notification_s"])
+    # signal_s is the supervisor's injection trigger, also used for the deadlines.
+    # A target killed inside kill(2) may never poll again after the caller returns.
+    # Preserve the stronger proofs above and never infer local progress from a
+    # peer's Work, an abort, a successful replay or an arbitrary time tolerance.
+    if (event.get("witness_version") == 2 and event["returncode"] == -9
+            and event["pending_s"] <= event["signal_s"] < last_pending
+            <= event["after_signal_s"] <= event["reaped_s"]):
+        return dict(kind="target_pending_at_trigger", before_query_s=last_pending)
     return None
 
 
@@ -192,11 +223,13 @@ def _dispatch(child, store, event, request, active, last, path):
             # Preserve negative as well as positive evidence for independent review.
             proof = {r: json.loads(store.get(k)) for r, k in keys.items() if r in request["operation"]["members"]}
             last_pending = c_uint64.from_buffer(last).value / 1e9
-            record.update(peer_evidence=proof, last_pending_start_s=last_pending or None)
+            record.update(witness_version=2, peer_evidence=proof, last_pending_start_s=last_pending or None)
             record["witness"] = _witness(record, proof, last_pending)
             record["status"] = "hit" if record["witness"] else "uncertain"
             record["reason"] = ("confirmed outstanding work" if record["witness"]
                                 else "no causal witness at signal")
+            if record["witness"] and record["witness"]["kind"] == "target_pending_at_trigger":
+                record["reason"] = "target pending at kill request; no post-return proof"
         else:
             record["status"] = "miss"
         record["hit_status"] = record["status"]

@@ -74,9 +74,7 @@ def _watch(event, rank, runtime, dist, logical, control):
         key = (index, groups[id(group)], "recv_send" if domain == "pp" else "all_reduce",
                1, int(tensor.nbytes))
         if rank != target:
-            control.entered(*key)
-            return submit(*args, **kwargs)
-
+            entry = control.entered(*key)
         result = submit(*args, **kwargs)
         work = result
         if domain == "pp":
@@ -85,6 +83,9 @@ def _watch(event, rank, runtime, dist, logical, control):
             if len(result) not in (1, len(ops)):
                 raise RuntimeError("cannot identify the native P2P Work")
             work = result[0 if len(result) == 1 else slot]
+        if rank != target:
+            control.submitted(entry, work, coalesced=domain == "pp" and len(result) == 1 and len(ops) > 1)
+            return result
         if work.is_completed():
             control.miss(index, f"{domain} already complete on first query")
         else:

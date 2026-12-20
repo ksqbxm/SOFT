@@ -78,6 +78,30 @@ def _fixture(run):
     return table
 
 
+@pytest.mark.parametrize("change", ["none", "early", "raw", "version", "strength", "peer", "post_abort"])
+def test_trigger_witness_replays_from_raw_evidence(tmp_path, change):
+    table = _fixture(tmp_path)
+    path = tmp_path / "measurements/kill/event-1.json"
+    event = read_json(path)
+    query = event["signal_s"] if change == "early" else 50.415
+    event.update(witness_version=1 if change == "version" else 2,
+                 last_pending_start_s=50.413 if change == "raw" else query,
+                 witness=dict(kind="target_work_incomplete" if change == "strength" else "target_pending_at_trigger",
+                              before_query_s=query))
+    entry = dict(operation=event["operation"], entry_s=50.2, submitted_s=50.3,
+                 query_start_s=50.502, query_end_s=50.7 if change == "post_abort" else 50.503, work_status="pending")
+    event["peer_evidence"] = {str(r): dict(pid=r+100, notification_s=50.5, entries=[entry]) for r in (4, 5, 6)}
+    if change == "peer":
+        event["peer_evidence"]["4"]["pid"] = 123456
+    write_json(path, event)
+    report = aggregate(tmp_path, table)
+    if change == "none":
+        assert report["status"] == "ok", report.get("failure_reason")
+        assert verify(tmp_path) == report
+    else:
+        assert report["status"] == "failed"
+
+
 def test_kill_summary(tmp_path):
     table = _fixture(tmp_path)
     result = aggregate(tmp_path, table)

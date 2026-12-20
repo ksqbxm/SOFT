@@ -240,9 +240,28 @@ def _check_kill(report, event, active, window):
            and (domain != "pp" or len(op["members"]) == 2)
            and sup["pending_s"] <= sup["signal_s"] <= sup["after_signal_s"] <= sup["reaped_s"]
            <= sup["recovery_ack_s"] <= sup["steady_ack_s"] and proof, f"bad kill evidence at fault {k}")
-    if proof["kind"] == "target_work_incomplete":
-        _check(sup["after_signal_s"] < proof["before_query_s"] <= sup["reaped_s"],
-               "completion query does not prove signal-time overlap")
+    version = sup.get("witness_version", 1)
+    _check(version in (1, 2), "unknown kill witness protocol")
+    if version == 2:
+        raw = sup["peer_evidence"]
+        _check(set(raw) == {str(r) for r in op["members"] if r != target}, "missing peer receipts")
+        for r, receipt in raw.items():
+            notified = drains[r]["notified_s"]
+            _check(receipt["pid"] == workers[r]["pid"] and receipt["notification_s"] == notified,
+                   "wrong peer identity or notification")
+            for entry in receipt["entries"]:
+                if entry.get("work_status") in ("completed", "pending", "query_error"):
+                    _check(entry["entry_s"] <= entry["submitted_s"] <= notified <= entry["query_start_s"]
+                           <= entry["query_end_s"] <= drains[r]["abort_start_s"],
+                           "peer Work observation outside pre-abort window")
+    if proof["kind"] in ("target_work_incomplete", "target_pending_at_trigger"):
+        query = proof["before_query_s"]
+        _check(query == sup["last_pending_start_s"], "unsubstantiated target query")
+        if proof["kind"] == "target_work_incomplete":
+            _check(sup["after_signal_s"] < query <= sup["reaped_s"], "missing post-return proof")
+        else:
+            _check(version == 2 and sup["signal_s"] < query <= sup["after_signal_s"],
+                   "missing target proof at the kill trigger")
     else:
         rank = proof["rank"]
         same = rank // 8 == target // 8
@@ -251,6 +270,9 @@ def _check_kill(report, event, active, window):
                and proof["notification_s"] == drains[str(rank)]["notified_s"]
                and proof["entry_s"] > (sup["after_signal_s"] if same else proof["notification_s"]),
                "peer did not witness outstanding operation")
+        if version == 2:
+            _check(any(entry["operation"] == op and entry["entry_s"] == proof["entry_s"]
+                       for entry in raw[str(rank)]["entries"]), "unsubstantiated peer entry")
     for r, d in drains.items():
         _check(d["domain"] == domain and d["pid"] == workers[r]["pid"]
                and d["start_ticks"] == workers[r]["start_ticks"] and d["state_verified"] is True

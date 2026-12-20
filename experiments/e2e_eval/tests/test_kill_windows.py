@@ -41,6 +41,7 @@ def test_async_gradient_group_only(case, domain, target, peer):
     members = [8, 9, 10, 11] if domain == "tp" else [15, 39]
     control.pending.assert_called_once_with(2, members, "all_reduce", 1, 3, work=work)
     control.entered.assert_called_once_with(2, members, "all_reduce", 1, 3)
+    control.submitted.assert_called_once_with(control.entered.return_value, work, coalesced=False)
     control.miss.assert_not_called()
     assert original.call_count == 8
 
@@ -59,6 +60,7 @@ def test_pp_duplex_matches_first_receive_with_correct_sender(case, coalesced):
             dist.batch_isend_irecv([op(offsets[0], 100), op(offsets[1], 20)])
     control.pending.assert_called_once_with(2, [32, 36], "recv_send", 1, 20, work=work)
     control.entered.assert_called_once_with(2, [32, 36], "recv_send", 1, 20)
+    control.submitted.assert_called_once_with(control.entered.return_value, work, coalesced=coalesced)
 
 
 @pytest.mark.parametrize("submitted", [True, False])

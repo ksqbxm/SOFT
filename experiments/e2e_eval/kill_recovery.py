@@ -84,6 +84,7 @@ class KillRecovery:
             raise RuntimeError("notification from wrong generation")
         self.drain["notified_s"] = notified
         torch.cuda.set_device(self.device)
+        self.control.sample_peer_work()
         self.drain["abort_start_s"] = time.perf_counter()
         self.nu._retire_process_groups(self.registered, abort_only=True)
         self.drain["abort_end_s"] = time.perf_counter()

@@ -34,6 +34,7 @@ def prefix(monkeypatch):
     monkeypatch.setitem(sys.modules, "megatron.core.tensor_parallel.random", tracker)
     control = Mock()
     control.seal.return_value = "hit"
+    control.sample_peer_work.side_effect = lambda: calls.append("probe")
     monkeypatch.setitem(sys.modules, "kill_supervisor", control)
     monkeypatch.setitem(sys.modules, "kill_windows", NS(watch=lambda *a: nullcontext()))
     killer = kr.KillRecovery(dict(events=[dict(index=1, step=21, domain="dp", target=1)]), 0)
@@ -88,7 +89,8 @@ def test_interrupt_before_update(prefix, verdict):
     assert p.run(interrupted) == "recover"
     assert torch.distributed.all_reduce is original
     assert torch.equal(rng, torch.get_rng_state()) and random.getstate() == py_rng
-    assert p.calls == [("device", 2), ("abort", p.old, True), "shutdown", "sync", "reset", "sync", "discarded"]
+    assert p.calls == [("device", 2), "probe", ("abort", p.old, True), "shutdown",
+                       "sync", "reset", "sync", "discarded"]
     p.optimizer.step.assert_not_called()
     assert p.obs.rec.emit.call_args.kwargs["kill_drain"]["state_verified"]
     assert p.killer.verdict == verdict
