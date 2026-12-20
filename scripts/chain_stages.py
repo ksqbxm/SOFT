@@ -51,7 +51,7 @@ def _no_fault_report(run, spec, report, steps):
     for card in report["cards"]:
         card["reserved_headroom_30_6_gib"] = 30.6 - card["peak_reserved_bytes"] / GIB
         card["reserved_headroom_36_gib"] = 36 - card["peak_reserved_bytes"] / GIB
-    if spec["mode"] == "reference-14b":
+    if spec["mode"] in ("reference-14b", "loss116-14b"):
         return
     sync = calibrate_dp(commits, world, model=report["model"], commit=source["commit"],
                         cache_sha256=receipt["cache_sha256"],
@@ -170,7 +170,7 @@ def memory_report(run: Path) -> dict:
                   cards=cards)
     if shared:
         _no_fault_report(run, spec, report, steps)
-    filename = "reference.json" if spec["mode"] == "reference-14b" else "t0.json" if shared else "p3_memory.json"
+    filename = "reference.json" if spec["mode"] in ("reference-14b", "loss116-14b") else "t0.json" if shared else "p3_memory.json"
     write_json(folder / filename, report)
     return report
 
@@ -247,7 +247,7 @@ def collect(suite, part: str) -> None:
             summary = memory_report(Path(result["run_dir"]))
             if part in T0_MODELS:
                 _publish_t0(out, read_json(path), summary)
-            elif part == "reference-14b":
+            elif part in ("reference-14b", "loss116-14b"):
                 _publish(out, {"reference.json": summary})
             print(part, "peak rank", summary["peak_rank"], "GiB", summary["peak_allocated_bytes"] / GIB)
     else:

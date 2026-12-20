@@ -53,7 +53,7 @@ COMPARISONS = {"baseline32": 4, "prod32": 4, "prod64": 8, "pin-resihp": 4, "pin-
 CONTROL_CAL = {"cal8b": 2, "cal32b": 3}
 CONTROL_SYNC = {"sync8b": 4, "sync32b": 8}
 CHAIN_PARTS = {**CONTROL_CAL, **CONTROL_SYNC, "cal14": 2, "sync14": 4, "node0-check": 2, "t3-14b": 1, "p3-cpu": 1, "p3-pp4": 32, "p3-pp8": 32,
-               "t0-14b": 32, "t0-8b": 16, "t0-32b": 16, "reference-14b": 16, "split64": 8}
+               "t0-14b": 32, "t0-8b": 16, "t0-32b": 16, "reference-14b": 16, "loss116-14b": 16, "split64": 8}
 NODE_COUNTS = dict(groups=8, c5=8, s15=4, b7=4, calibration=2, **COMPARISONS, **CHAIN_PARTS)
 
 
@@ -506,7 +506,7 @@ def main():
         if args.estimate_minutes is None:
             args.estimate_minutes = {
                 "cal8b": 45, "cal32b": 65, "sync8b": 25, "sync32b": 35,
-                "t0-14b": 12, "t0-8b": 12, "t0-32b": 25, "split64": 25,
+                "t0-14b": 12, "t0-8b": 12, "t0-32b": 25, "loss116-14b": 30, "split64": 25,
             }.get(args.only[0], 30 if args.world_size == 64 else 45)
     elif args.jobids is not None or args.t0_source or args.exclude_nodes:
         parser.error("--jobids, --exclude-nodes and --t0-source require t0, reference-14b, split64 or model calibration")
@@ -514,6 +514,8 @@ def main():
         args.jobid = args.jobid or os.getenv("SLURM_JOB_ID")
     if args.world_size != 256 and not scaled:
         parser.error("--world-size selects one t0 or reference-14b run")
+    if "loss116-14b" in args.only and args.world_size != 128:
+        parser.error("loss116-14b requires --world-size 128")
     if "reference-14b" in args.only and args.world_size == 256:
         parser.error("reference-14b requires --world-size 64 or 128")
     for key, source in (("--resume-sync14", args.resume_sync14), ("--overlap-control", args.overlap_control)):

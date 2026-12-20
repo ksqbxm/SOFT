@@ -31,7 +31,7 @@ ATOMIC_VERSION = 4
 # Independent, uncalibrated 64-card t0 pair. No override for production modes.
 SPLIT_T0 = {"split64-1": "1", "split64-0": "0"}
 T0_MODELS = {"t0-14b": "14b", "t0-8b": "8b", "t0-32b": "32b"}
-CHAIN_NO_FAULT = (*T0_MODELS, "reference-14b", *SPLIT_T0)
+CHAIN_NO_FAULT = (*T0_MODELS, "reference-14b", "loss116-14b", *SPLIT_T0)
 P3_MODES = {"p3-pp4": 4, "p3-pp8": 8, **dict.fromkeys(CHAIN_NO_FAULT, 8)}
 # Same horizon for t0, reference and both fault families at a given scale.
 LR_DECAY_ITERS = {64: 92, 128: 164, 256: 308}
@@ -139,6 +139,10 @@ def external_dir(value: str | Path) -> Path:
 
 
 def run_window(mode, case, world=None):
+    if mode == "loss116-14b" and case == "no_fault":
+        if world != 128:
+            raise ValueError("loss116-14b requires 128 cards")
+        return [], 116, 0
     if mode == "reference-14b" and case == "no_fault":
         return [], LR_DECAY_ITERS[world], 0
     if mode in P3_MODES and case == "no_fault":
