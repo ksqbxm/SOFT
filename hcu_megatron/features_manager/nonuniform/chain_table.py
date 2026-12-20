@@ -133,6 +133,12 @@ def _release_controller():
     if not _parking or sys.exc_info()[0] is not None:
         return
     path, index, coordinator, expected = _parking
+    if os.environ.get("SOFT_KILL_PLAN"):
+        # A certified miss may stop before parking, or after a checked prefix.
+        # A successful chain still validates all events in the host report.
+        if _last_fault < index:
+            return
+        expected = _last_fault
     _control.wait(["parked", "released"], timedelta(seconds=20))
     pid = int(_control.get("parked"))
     if int(_control.get("released")) != pid or _last_fault != expected:

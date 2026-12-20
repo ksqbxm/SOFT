@@ -277,6 +277,32 @@ def _fingerprints(contract):
     return dict(workload_id=digest(base), execution_contract_digest=digest(contract))
 
 
+def _kill_plan(run, table):
+    """Freeze a prefix of the admitted table. Validate targets against the pre-fault layout."""
+    smoke = table["sequence_id"] == "smoke"
+    domains = ("tp",) if smoke else ("tp", "pp", "dp")
+    if (table["sequence_id"] not in ("smoke", "A-11-w64") or table["fault_stream_version"] != 2
+            or len(table["events"]) != len(domains) or table["world_size"] != (16 if smoke else 64)):
+        raise ValueError("unexpected communication kill schedule")
+    layout = table["initial_layout"]
+    events = []
+    for i, (domain, event) in enumerate(zip(domains, table["events"]), 1):
+        target, = event["active_victims"]
+        owners = [(r, s) for r in layout["replicas"] for s in r["stages"] if target in s["ranks"]]
+        if (not target or len(owners) != 1 or event["failed_ranks"] != [target]
+                or event["fault_index"] != i or target in event["active_ranks"]):
+            raise ValueError(f"invalid kill target at event {i}")
+        replica, stage = owners[0]
+        if ((domain == "tp" and len(stage["ranks"]) < 2)
+                or (domain == "pp" and (stage["ranks"][0] != target or len(replica["stages"]) < 2))
+                or (domain == "dp" and len(layout["replicas"]) < 2)):
+            raise ValueError(f"rank {target} cannot participate in {domain} at event {i}")
+        events.append(dict(index=i, domain=domain, step=21+6*(i-1), target=target, survivors=event["active_ranks"]))
+        layout = event["layout"]
+    return dict(run_id=digest([str(run), digest(table)]), directory=str(run / "measurements/kill"),
+                world_size=table["world_size"], events=events)
+
+
 def chain_spec(run: Path, table: dict, library: Path) -> dict:
     """Derive an elastic schedule. Iterations here are lower bounds before CV extensions."""
     smoke = table["sequence_id"] == "smoke"
@@ -314,6 +340,11 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
                 recovery_calibration_mode="build" if smoke else "require", overlap_grad_reduce=False,
                 diagnostic=False, index_cache_policy="build", table_digest=digest(table),
                 initial_layer_ranges=initial_layer_ranges(dims))
+    if table.get("kill_windows"):
+        # The independent per-rank supervisor owns the deadlines. An automatic
+        # abort of the whole worker would defeat the in-process recovery test.
+        spec["env"].update(SOFT_KILL_PLAN=json.dumps(_kill_plan(run, table), separators=(",", ":")),
+                           TORCH_NCCL_ASYNC_ERROR_HANDLING="0")
     if smoke:
         spec["env"]["SOFT_EXCHANGE_TIMEOUT_S"] = "10"
     spec["env"]["SOFT_CHAIN_NODE0_RECEIPT"] = str(

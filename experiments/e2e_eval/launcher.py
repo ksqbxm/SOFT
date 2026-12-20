@@ -60,7 +60,12 @@ def torch_argv(spec_path: Path, attempt_path: Path, node_rank: int) -> list[str]
 
 def torch_command(spec, attempt, spec_path, attempt_path, node_rank, executable):
     run = Path(spec["output_dir"])
-    training = [str(Path(__file__).with_name("entrypoint.py")), "--spec", str(spec_path),
+    entry = "entrypoint.py"
+    if spec["env"].get("SOFT_KILL_PLAN"):
+        if spec["method"] != "soft" or spec["mode"] != "chain" or attempt["attempt"]:
+            raise ValueError("the kill supervisor is only available on a fresh SOFT chain")
+        entry = "kill_supervisor.py"
+    training = [str(Path(__file__).with_name(entry)), "--spec", str(spec_path),
                 "--attempt", str(attempt_path),
                 *train_argv(spec, spec_path.parent, run, load=attempt["attempt"] > 0)]
     return agent_command(executable, attempt["endpoint"], attempt["nodes"][0],
@@ -149,6 +154,8 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
         if spec["mode"] == "chain":
             (run / "measurements/online").mkdir(parents=True)
             (run / "online").mkdir()
+            if "SOFT_KILL_PLAN" in spec["env"]:
+                (run / "measurements/kill").mkdir()
         elif spec.get("diagnostic"):
             (run / "measurements").mkdir()
         write_json(run / "spec.json", spec)

@@ -84,11 +84,13 @@ def _maxima(by_rank):
     return result
 
 
-def _cost(steps, wall, gbs, idle, *, timed=False):
+def _cost(steps, wall, gbs, idle, *, timed=False, kill_ack=None):
     # A long T5 interval continues ordinary training after the same CV cut as a short chain.
     # GBS128 recordings predate the shorter 3..6 steady window.
     minimum, maximum = (8, 13) if gbs == GBS else (6, 9)
     _check(len(steps) >= minimum, f"expected 1 event step, 2 aftershocks and {minimum-3}..{maximum-3} steady steps")
+    if kill_ack is not None:
+        maximum = minimum  # Three steady commits per registered kill, even at high CV.
     stop = minimum
     while stop < maximum and _stats([s["duration_s"] for s in steps[3:stop]], gbs)["cv"] > .03:
         stop += 1
@@ -103,13 +105,20 @@ def _cost(steps, wall, gbs, idle, *, timed=False):
     q_post = gbs / tk
     base = max(0., wall - credit / q_post)
     excess = [max(0., t - tk) for t in raw[1:3]]
-    return dict(windows=windows, t_k=raw[3:], observed_step_s=tk, cv_extended=len(raw) > minimum, high_cv=cv > .03,
-                **({"extra_steps": len(steps) - stop} if timed else {}),
-                G_rec=credit, Q_post=q_post, R_wall_s=wall, R_eq_base_s=base, aftershock_s=raw[1:3],
-                aftershock_excess_s=excess, R_eq_s=0. if idle else base + sum(excess))
+    result = dict(windows=windows, t_k=raw[3:], observed_step_s=tk, cv_extended=len(raw) > minimum, high_cv=cv > .03,
+                  **({"extra_steps": len(steps) - stop} if timed else {}),
+                  G_rec=credit, Q_post=q_post, R_wall_s=wall, R_eq_base_s=base, aftershock_s=raw[1:3],
+                  aftershock_excess_s=excess, R_eq_s=0. if idle else base + sum(excess))
+    if kill_ack is not None:
+        # A target supervisor and the surviving clock rank have different clock origins.
+        # Notification follows kill(2). The last receipt follows the clock rank's commit.
+        result.update(R_wall_s=None, R_eq_base_s=None, R_eq_s=None,
+                      R_wall_bounds_s=[wall, kill_ack],
+                      R_eq_bounds_s=[base + sum(excess), max(0., kill_ack - credit / q_post) + sum(excess)])
+    return result
 
 
-def _read(path, clock, errors, gbs, external_budget):
+def _read(path, clock, errors, gbs, external_budget, drains):
     hbm, hosts = defaultdict(list), {}
     commits, marks, phases, waits = defaultdict(dict), {}, {}, defaultdict(dict)
     capacity, clocks, t0_ready = {}, {}, False
@@ -136,9 +145,14 @@ def _read(path, clock, errors, gbs, external_budget):
             limit = row.get("external_budget_bytes", external_budget)
             exceeded = row.get("external_budget_exceeded", limit is not None and outside > limit)
             hbm[row["iteration"]].append((rank, outside, exceeded))
-        elif event == "chain_fault" and rank == clock:
-            _check(row["fault_index"] not in marks, "duplicate fault")
-            marks[row["fault_index"]] = row
+        elif event == "chain_fault":
+            index = row["fault_index"]
+            if "kill_drain" in row:
+                _check(str(rank) not in drains[index], "duplicate drain")
+                drains[index][str(rank)] = row["kill_drain"]
+            if rank == clock:
+                _check(index not in marks, "duplicate fault")
+                marks[index] = row
         elif event == "chain_recovery" and rank == clock:
             _check(row["fault_index"] not in phases, "duplicate recovery timing")
             phases[row["fault_index"]] = row
@@ -184,13 +198,91 @@ def _step(i, rows, active, gbs, expected, clock, layout):
                 loss_by_rank=losses, loss_agrees=len(set(losses.values())) == 1)
 
 
+def _kill_receipts(folder, plans, clocks):
+    """Verify every training PID against its direct supervisor, including retiring ranks."""
+    decision = read_json(folder / "decision.json")
+    _check(decision["status"] == "passed" and decision["index"] == len(plans)
+           and decision["all_exits_verified"] and not any(folder.glob("failure-*.json")),
+           "incomplete kill supervision")
+    workers = {}
+    for r, clock in clocks.items():
+        child = read_json(folder / f"supervisor-{r}.json")
+        stop = next((p for p in plans if r not in p["active_ranks"]), None)
+        killed = bool(stop and r in stop["active_victims"])
+        last = T0 + 6 * (stop["fault_index"] - 1 if stop else len(plans))
+        _check(child["rank"] == r and clock == f"{child['hostname']}:{child['pid']}"
+               and child["pid"] != child["supervisor_pid"] and child["start_ticks"] > 0
+               and child["exit_kind"] == ("target" if killed else "controlled")
+               and child["returncode"] == (-9 if killed else 0) and child["last_commit"] == last
+               and child["index"] == (stop["fault_index"] if stop else len(plans)),
+               f"identity, exit or commit mismatch on rank {r}")
+        workers[str(r)] = child
+    _check(len({c["run_id"] for c in workers.values()}) == 1, "mixed supervision attempts")
+    return workers
+
+
+def _check_kill(report, event, active, window):
+    k, i = event["fault_index"], event["iteration"]
+    _check(i == T0 + 1 + 6*(k-1) and len(window) == 6, f"wrong kill schedule for fault {k}")
+    workers, detail = report["training_processes"], event["kill"]
+    domain = ("tp", "pp", "dp")[k-1]
+    sup, drains = detail["supervisor"], detail["drain_by_rank"]
+    target, = event["active_victims"]
+    peers = active - {target}
+    _check(sup["status"] == "hit" and sup["domain"] == domain and sup["index"] == k and sup["step"] == i
+           and sup["target"] == target != 0 and sup["survivors"] == event["active_ranks"]
+           and sup["returncode"] == -9 and sup["pid"] == workers[str(target)]["pid"]
+           and set(drains) == set(map(str, peers)), f"wrong kill target or incomplete evidence at fault {k}")
+    op, proof = sup["operation"], sup["witness"]
+    _check(op["index"] == k and op["op"] == ("recv_send" if domain == "pp" else "all_reduce")
+           and op["ordinal"] == 1 and op["nbytes"] > 0 and target in op["members"]
+           and len(op["members"]) == len(set(op["members"])) > 1 and set(op["members"]) <= active
+           and (domain != "pp" or len(op["members"]) == 2)
+           and sup["pending_s"] <= sup["signal_s"] <= sup["after_signal_s"] <= sup["reaped_s"]
+           <= sup["recovery_ack_s"] <= sup["steady_ack_s"] and proof, f"bad kill evidence at fault {k}")
+    if proof["kind"] == "target_work_incomplete":
+        _check(sup["after_signal_s"] < proof["before_query_s"] <= sup["reaped_s"],
+               "completion query does not prove signal-time overlap")
+    else:
+        rank = proof["rank"]
+        same = rank // 8 == target // 8
+        _check(proof["kind"] == "late_peer" and proof["operation"] == op and rank != target
+               and rank in op["members"] and proof["same_host"] == same
+               and proof["notification_s"] == drains[str(rank)]["notified_s"]
+               and proof["entry_s"] > (sup["after_signal_s"] if same else proof["notification_s"]),
+               "peer did not witness outstanding operation")
+    for r, d in drains.items():
+        _check(d["domain"] == domain and d["pid"] == workers[r]["pid"]
+               and d["start_ticks"] == workers[r]["start_ticks"] and d["state_verified"] is True
+               and d["pre_step"] == i - 1 and d["consumed_samples"] == (i-1)*report["gbs"]
+               and d["planned_microbatches"] > 0
+               and 0 < d["notified_s"] <= d["abort_start_s"] <= d["abort_end_s"]
+               <= d["shutdown_start_s"] <= d["shutdown_end_s"] <= d["drained_s"],
+               f"invalid RCCL drain or rollback for rank {r} at fault {k}")
+    local = drains[str(report["clock_rank"])]
+    _check(event["injection_s"] == local["notified_s"] and local["drained_s"] <= event["exit_ready_s"],
+           "incorrect notification timestamp")
+    split = detail["receipt_phases_s"]
+    _check(all(t >= -1e-6 for t in split.values()) and math.isclose(
+        sum(split.values()), sum(event["phases"].values()), abs_tol=1e-6), "overlapping drain phases")
+    for stage, offset, limit in (("recovery", 0, 120), ("steady", 3, 180)):
+        elapsed = sup[f"{stage}_elapsed_s"]
+        _check(elapsed == sup[f"{stage}_ack_s"] - sup["signal_s"] and 0 < elapsed <= limit
+               and 0 < window[offset]["end_s"] - local["notified_s"] <= elapsed + 1e-6,
+               f"{stage} deadline or receipt mismatch at fault {k}")
+
+
 def _measure(summary, run, table, errors):
     meta = run / "measurements"
     receipt = read_json(meta / "shared_samples.json")
     clock = min(table["events"][-1]["active_ranks"])
     gbs = table["gbs"]
+    kill = table.get("kill_windows", False)
+    drains = defaultdict(dict)
     commits, marks, phases, waits, capacity, clocks, t0_ready, hbm, hosts = _read(
-        meta / "events.jsonl", clock, errors, gbs, table.get("recovery_external_bytes"))
+        meta / "events.jsonl", clock, errors, gbs, table.get("recovery_external_bytes"), drains)
+    if kill:
+        summary["training_processes"] = _kill_receipts(meta / "kill", table["events"], clocks)
     summary.update(clock_rank=clock, clock_id=clocks.get(clock), capacity_bytes=capacity,
                    cache_sha256=receipt["cache_sha256"], table_sha256=digest(table))
 
@@ -244,7 +336,7 @@ def _measure(summary, run, table, errors):
         steps = collect(begin, end, active, plan["layout"], plan["cumulative_lost"])
         _check(steps, f"no committed step at fault {k}")
         idle = plan["status"] == "idle_only"
-        _check(mark["requested_offset"] == plan["offset"] and (k in phases) != idle,
+        _check(mark["requested_offset"] == (None if kill else plan["offset"]) and (k in phases) != idle,
                f"wrong frozen offset or missing recovery timing at fault {k}")
         _check(all(r["recovery"] == (i == begin and not idle) for i in range(begin, end)
                    for r in commits[i].values()), f"unexpected recovery step at fault {k}")
@@ -263,6 +355,30 @@ def _measure(summary, run, table, errors):
         else:
             online = read_json(meta / "online" / f"{k}.json")
             match = online["online_match"]
+        ack = None
+        if kill:
+            sup = read_json(meta / "kill" / f"event-{k}.json")
+            ack = sup["recovery_elapsed_s"]
+            local = drains[k][str(clock)]
+            # Split the original detect_s span. The later abort_s is registry retirement.
+            split = dict(spans)
+            split.pop("detect_s")
+            split.update(notify_to_abort_s=local["abort_start_s"]-local["notified_s"],
+                         rccl_abort_s=local["abort_end_s"]-local["abort_start_s"],
+                         abort_to_shutdown_s=local["shutdown_start_s"]-local["abort_end_s"],
+                         shutdown_s=local["shutdown_end_s"]-local["shutdown_start_s"],
+                         device_drain_s=local["drained_s"]-local["shutdown_end_s"],
+                         drain_to_decision_s=phases[k]["timings_ns"]["decision_start_ns"]/1e9-local["drained_s"])
+            # Per-host monotonic clocks are shared by the local supervisor and workers.
+            delays = {r: d["notified_s"]-sup["signal_s"] for r, d in drains[k].items()
+                      if int(r) // 8 == sup["target"] // 8}
+            _check(all(t >= 0 for t in delays.values()), "notification predates signal on target host")
+            timing["kill"] = dict(supervisor=sup, drain_by_rank=drains[k], timings_ns=phases[k]["timings_ns"],
+                                  signal_to_notification_local_s=delays,
+                                  receipt_phases_s=split, receipt_to_commit_s=wall,
+                                  signal_to_reaped_s=sup["reaped_s"]-sup["signal_s"],
+                                  notification_plus_ack_s=ack-wall,
+                                  receipt_to_first_steady_s=steps[3]["end_s"]-local["notified_s"])
         summary["faults"].append(dict(
             plan, iteration=begin, injection_s=mark["injection_s"], reference_step_s=mark["reference_step_s"],
             actual_offset_s=mark["actual_offset_s"], prefix_microbatches=mark["prefix_microbatches"],
@@ -271,7 +387,7 @@ def _measure(summary, run, table, errors):
             donor_ranks=sorted(donors), donor_wait_by_rank_s=observed,
             donor_grad_wait_s=max(observed.values(), default=None), recovery_peak=memory(begin, begin+1),
             aftershock_peak=memory(begin+1, begin+3), steady_peak=memory(begin+3, end),
-            **contamination(begin, end), **_cost(steps, wall, gbs, idle, timed=timed)))
+            **contamination(begin, end), **_cost(steps, wall, gbs, idle, timed=timed, kill_ack=ack)))
     _check(len(commits) == len(summary["steps"]) and len(marks) == len(table["events"]), "unexpected commits or faults")
     if table.get("allow_node0_idle") and 0 not in active:
         control = read_json(meta / "control_plane.json")
@@ -323,9 +439,16 @@ def validate(report: dict) -> None:
     check_peak(report["t0"]["peak"])
     alive = active.copy()
     stream = None
+    kill = report.get("fault_injection", {}).get("mid_collective_kill", False)
+    if kill:
+        _check(not timed and report.get("fault_stream_version") == 2
+               and (report["world_size"], report["sequence_id"], len(faults))
+               in ((16, "smoke", 1), (64, "A-11-w64", 3)), "summary differs from the registered kill stream")
     if report.get("fault_stream_version") == 2:
         path = V2 / (report["sequence_id"] + ".json")
         stream = read_sequence(path)["events"]
+        if kill:
+            stream = stream[:len(faults)]
         _check(len(stream) == len(faults) and hashlib.sha256(path.read_bytes()).hexdigest() == report["sequence_sha256"],
                "wrong frozen stream")
     for k, event in enumerate(faults, 1):
@@ -361,7 +484,7 @@ def validate(report: dict) -> None:
                and report["clock_rank"] in target and event["mtti_s"] == report["mtti_s"]
                and event["predicted_step_s"] > 0 and math.isclose(event["Q"]*event["predicted_step_s"], gbs),
                f"bad T3 path at fault {k}")
-        active = target
+        previous_active, active = active, target
         online = event["online"]
         if timed:
             origin = steps[T0-1]["end_s"]
@@ -386,11 +509,15 @@ def validate(report: dict) -> None:
         _check(math.isclose(event["reference_step_s"], previous, abs_tol=1e-6)
                and first["start_s"] <= event["injection_s"] <= first["end_s"] and 0 <= event["offset"] < 1
                and event["actual_offset_s"] >= 0 and event["reference_step_s"] > 0
-               and (event["prefix_microbatches"] == 0 if idle else event["prefix_microbatches"] > 0)
+               and (event["prefix_microbatches"] == 0 if idle or kill else event["prefix_microbatches"] > 0)
                and event["exit_ready_s"] >= event["injection_s"],
                f"invalid injection timestamp at fault {k}")
         wall = 0. if idle else first["end_s"] - event["injection_s"]
-        derived = _cost(window, wall, gbs, idle, timed=timed)
+        if kill:
+            _check(not idle, "cannot kill idle rank")
+            _check_kill(report, event, previous_active, window)
+        ack = event["kill"]["supervisor"]["recovery_elapsed_s"] if kill else None
+        derived = _cost(window, wall, gbs, idle, timed=timed, kill_ack=ack)
         _check(all(event[key] == value for key, value in derived.items()), f"bad recovery loss or windows at fault {k}")
         phases, waits = event["phases"], event["donor_wait_by_rank_s"]
         _check(all(0 <= phases[p] <= wall + 1e-6 for p in PHASES)
@@ -411,6 +538,11 @@ def _build(run, table, failure=None):
                   mtti_s=table["mtti_s"], calibration_digest=table.get("calibration_digest"),
                   sequence_sha256=table.get("sequence_sha256"), planned_faults=len(table["events"]),
                   status="ok", failed_fault_index=None, errors=[], steps=[], faults=[])
+    if table.get("kill_windows"):
+        report["fault_injection"] = dict(active="supervised_sigkill", mid_collective_kill=True,
+                                         synthetic=False, backend="torchrun", supervision="one_child_per_rank",
+                                         injection_clock="survivor_notification", deadlines_clock="target_supervisor",
+                                         offset_used=False, prefix_microbatches_known=False)
     provenance = run / "provenance.json"
     if provenance.is_file():
         location = read_json(provenance).get("placement")

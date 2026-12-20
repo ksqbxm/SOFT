@@ -240,7 +240,9 @@ def _detach_all_process_groups_from_registry() -> list:
     return detached
 
 
-def _retire_process_groups(retired: list, *, timeout_seconds: float = 25.0) -> None:
+def _retire_process_groups(
+    retired: list, *, timeout_seconds: float = 25.0, abort_only: bool = False
+) -> None:
     """Join every abort, then synchronously shut down the old backends on the caller."""
     if not retired:
         return
@@ -269,6 +271,10 @@ def _retire_process_groups(retired: list, *, timeout_seconds: float = 25.0) -> N
             raise RuntimeError(f"retired process group abort exceeded {timeout_seconds:g}s before rebuild")
     if errors:
         raise RuntimeError("retired process group abort failed before rebuild") from errors[0]
+    if abort_only:
+        # The mid-collective probe can only shut down after the interrupted
+        # schedule unwinds on the main thread. Never mutate c10d here.
+        return
     # abort() waits for the communicator abort but does not join the watchdog.
     # The old model may still own Python wrappers, so never rely on their GC.
     for group in reversed(retired):

@@ -3114,6 +3114,9 @@ def train(
                     config, forward_step_func, train_data_iterator, forward_backward_func,
                     pg_collection, p2p_communicator, args,
                 )
+                if chain.done:
+                    # An uninjured miss ends this attempt without an optimizer step.
+                    break
                 if nonuniform_parallel_fault_event is not None:
                     nonuniform_parallel_fault_event = dataclasses.replace(
                         nonuniform_parallel_fault_event, kill_ranks=tuple(chain.current["active_victims"])
@@ -3174,6 +3177,8 @@ def train(
             model_pg_collection = recovery_result.model_pg_collection
             recovery_step_state = recovery_result.recovery_step_state
             if not recovery_result.rank_active:
+                if chain and getattr(chain, "killer", None):
+                    chain.killer.done()
                 if chain and args.rank == 0:
                     from hcu_megatron.features_manager.nonuniform.chain_table import \
                         park_chain_controller

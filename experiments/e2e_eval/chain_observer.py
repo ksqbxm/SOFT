@@ -71,6 +71,8 @@ class ChainObserver:
         if digest(self.table) != spec["table_digest"]:
             raise ValueError("decision table changed after validation")
         self.events = self.table["events"]
+        self.kill_plan = json.loads(spec["env"]["SOFT_KILL_PLAN"]) if self.table.get("kill_windows") else None
+        self.killer = None
         self.gbs = spec.get("gbs", GBS)
         self.train_iters = spec.get("train_iters")
         self.leader = min(self.events[-1]["active_ranks"])
@@ -103,6 +105,10 @@ class ChainObserver:
             raise ValueError("effective chain settings differ from the measured workload")
         if self.table.get("calibration_digest") and digest(args.recovery_calibration_data) != self.table["calibration_digest"]:
             raise ValueError("runtime calibration does not match the path")
+        if self.kill_plan:
+            from kill_recovery import KillRecovery
+
+            self.killer = KillRecovery(self.kill_plan, self.rec.rank)
         self.store = torch.distributed.PrefixStore(
             "chain-window", torch.distributed.distributed_c10d._get_default_store())
         torch.cuda.reset_peak_memory_stats()
@@ -185,15 +191,19 @@ class ChainObserver:
         self.next_iteration = None
         self.durations.clear()
         self.idle = not self.current["active_victims"]
-        self._start_timer()
+        if self.killer:
+            self.started = time.perf_counter()
+        else:
+            self._start_timer()
         if self.idle:
             # No training process owns a failed device. Time the signal in the ordinary step.
             return None
-        # Drain a bounded 1F1B prefix before exiting any rank. A hard exit inside
-        # an RCCL call would strand its peers. Measure drain from the real timer
-        # signal, including overshoot, and replay the uncommitted batch after migration.
+        # The default chain drains a bounded 1F1B prefix. In the opt-in
+        # experiment run the real schedule until the supervisor intervenes.
         rng = _get_all_rng_states()
-        n = max(1, int(self.space["get_num_microbatches"]() * self.current["offset"]))
+        n = self.space["get_num_microbatches"]()
+        if not self.killer:
+            n = max(1, int(n * self.current["offset"]))
         runtime = self.space["get_active_nonuniform_parallel_runtime"]()
         runtime.assert_grad_sync_idle()
         runtime.advance_membership_epoch(step=iteration)
@@ -211,23 +221,40 @@ class ChainObserver:
             machine.large_value_counts, machine.max_values = counts.copy(), maxima.copy()
             # Hold DDP.no_sync across *all* microbatches. A nested schedule-level
             # no_sync would re-enable the overlap hooks on its last backward.
-            config.no_sync_func = config.grad_sync_func = config.finalize_model_grads_func = None
+            config.no_sync_func = config.grad_sync_func = None
+            if not self.killer:
+                config.finalize_model_grads_func = None
             with ExitStack() as prefix:
                 for chunk in model:
                     prefix.enter_context(chunk.recovery_prefix(iteration))
                 optimizer.zero_grad()
+                if self.killer:
+                    prefix.enter_context(self.killer.observe(
+                        self.number, iteration, runtime, optimizer, model, args, n))
                 schedule(forward_step_func=forward, data_iterator=iterator, model=model, num_microbatches=n,
                          seq_length=args.seq_length, micro_batch_size=1, decoder_seq_length=args.decoder_seq_length,
                          forward_only=False, adjust_tensor_shapes_fn=None, force_all_reduce=False,
                          p2p_communicator=p2p, pg_collection=groups)
-                torch.cuda.synchronize()
-                runtime.assert_grad_sync_idle()
+                if not self.killer:
+                    torch.cuda.synchronize()
+                    runtime.assert_grad_sync_idle()
         finally:
             machine.large_value_counts, machine.max_values = counts, maxima
             machine.set_mode(mode)
             config.no_sync_func, config.grad_sync_func = no_sync, grad_sync
             config.finalize_model_grads_func = finalize
             _set_all_rng_states(*rng)
+        if self.killer:
+            if self.killer.verdict == "miss":
+                self.done = True
+                self.killer.done()
+                return None
+            self.injection = self.killer.drain["notified_s"]
+            self.rec.emit("chain_fault", iteration=self.last_injected, fault_index=self.number,
+                          reference_step_s=self.reference, injection_s=self.injection,
+                          actual_offset_s=self.injection-self.started, prefix_microbatches=0,
+                          exit_ready_s=time.perf_counter(), requested_offset=None, kill_drain=self.killer.drain)
+            return scheduled
         self.timer.join()
         torch.distributed.barrier(device_ids=[torch.cuda.current_device()])
         self._publish_signal(n)
@@ -260,6 +287,7 @@ class ChainObserver:
         i = step["iteration"]
         if step["skipped"]:
             raise RuntimeError(f"skipped chain step {i}")
+        verdict = self.killer.control.commit(i) if self.killer else None
         if i <= 20:
             self.initial.append(step["samples"])
             self.durations.append(end-start)
@@ -279,7 +307,14 @@ class ChainObserver:
         elif self.deadline is None and i >= self.last_injected + 3:
             self.durations.append(end-start)
             if len(self.durations) >= 3:
-                self._boundary(i, next_window(self.durations, self.number == len(self.events)))
+                final = self.number == len(self.events)
+                if self.killer:
+                    self._boundary(i, -1. if final else statistics.median(self.durations))
+                else:
+                    self._boundary(i, next_window(self.durations, final))
+        if self.killer and (self.done or verdict == "uncertain"):
+            self.done = True
+            self.killer.done()
         if self.deadline is not None:
             self._schedule_timed_step(i)
         if self.interval_s and not self.done and self.train_iters and i >= self.train_iters:
