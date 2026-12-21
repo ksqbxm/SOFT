@@ -60,6 +60,7 @@ def test_second_event_miss_then_new_attempt(study, monkeypatch):
     kc._series(suite, table, None, "fixed")
     result = read_json(suite.root / "attempts.json")
     assert result["status"] == "passed" and seen[0] == seen[1]
+    assert [e.get("min_nbytes") for e in seen[0]] == [None, None, 20 * 1024**2]
     assert result["complete_chain_passes"] == 1
     assert [a["directory"] for a in result["attempts"]] == ["attempt-1", "attempt-2"]
     assert result["by_domain"]["tp"]["hits"] == 2

@@ -119,6 +119,7 @@ def test_kill_summary(tmp_path):
 
 
 @pytest.mark.parametrize("file,change", [
+    ("event-1", dict(min_nbytes=33)),
     ("event-1", dict(status="uncertain")), ("event-1", dict(recovery_elapsed_s=121, recovery_ack_s=171.41)),
     ("event-1", dict(steady_elapsed_s=181, steady_ack_s=231.41)), ("event-1", dict(returncode=0)),
     ("event-1", dict(witness=dict(kind="target_work_incomplete", before_query_s=50.4))),

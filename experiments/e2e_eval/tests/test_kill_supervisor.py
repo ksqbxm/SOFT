@@ -143,6 +143,13 @@ def test_fail_closed(attempt, case):
         ks.os.kill.assert_not_called()
 
 
+def test_dp_below_planned_size_cannot_trigger_signal(attempt):
+    attempt.event.update(domain="dp", min_nbytes=20 * 1024**2)
+    with pytest.raises(ValueError, match="unexpected target"):
+        attempt.run()
+    ks.os.kill.assert_not_called()
+
+
 def test_miss_and_uncertain_have_distinct_exit_points(attempt):
     attempt.store.set("1/peer/0", json.dumps(dict(entries=[])))
     assert attempt.run() == "uncertain"

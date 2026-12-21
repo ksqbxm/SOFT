@@ -38,6 +38,8 @@ python3 -B scripts/kill_chain.py main --commit FULL_SHA
 2. prepare 只在同提交同缓存的强杀探针通过后执行。沿用原 64 卡 DP2 证据的 SHA 白名单及共享缓存校验。若 5358fc6 的证据仍在，复用后只跑 CPU T3，预计 5–15 分钟。无可用文件时先采 64 卡 t0，另需约 10–12 分钟。已有文件未通过校验则停止。标定库沿用 soft_chain_sync14_8cbd981/sync14/library。表在 soft_chain_w64_短SHA_t3/report。
 3. main 用 8 节点，预计每次 12–20 分钟，最多三次。按 60 + 30 分钟选节点。只用该版本离线表的 A-11-w64 前三个事件，保持 14B、TP4×PP8×DP2、GBS256、梯度重叠关闭。先跑 20 步，随后在第 21、27、33 步分别观察第一笔匹配的 TP 异步 AllReduce、PP 组内接收和 DP 梯度 AllReduce。保留原始流的 u 和偏移供核对，强杀触发由算子决定，不按偏移定时。每次确认命中后提交恢复步、两步余波及三个稳态步。即使 CV 偏高也按预注册六步节奏，保留 CV 标记。最后提交第 38 步。不开激活分片，无 AllGather 覆盖声明。
 
+第 33 步只匹配 DP 同步组中首笔至少 20 MiB（20,971,520 字节）的异步梯度 AllReduce。目标和对端照常提交小张量，不把它们计入匹配序号。计划中的 `min_nbytes` 为门槛，回执中的 `operation.nbytes` 为实际选中的字节数，`ordinal=1` 表示第一笔符合门槛的通信。未找到合格通信或首次查询时已完成均记为 miss，不在同一步改选下一笔。命中仍须满足下文的证人判据。
+
 目录为 soft_chain_kill16_短SHA 和 soft_chain_kill64_短SHA，各自同级有 .tar.gz 及 .tar.gz.sha256。回传两包及校验文件。保留 attempts.json、每次 attempt-N/run 中的 measurements/kill、chain_summary.json（成功链）、原始事件、T3 表和失败摘要。异常时先看 failure-*.json、event-*.json 和 failure_excerpt.json。所有尝试均计数，未执行的域单列。
 
 ### 监督与论文中应披露的限制

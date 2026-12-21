@@ -21,8 +21,10 @@ def case():
 def arm(case, domain, target, rank):
     runtime, dist, control, _ = case
     # c10d ranks shrink after the first death, physical IDs stay stable.
-    return _watch(dict(index=2, domain=domain, target=target), rank, runtime, dist,
-                  lambda compact=None: rank if compact is None else compact + 1, control)
+    event = dict(index=2, domain=domain, target=target)
+    if domain == "dp":
+        event["min_nbytes"] = 20 * 1024**2
+    return _watch(event, rank, runtime, dist, lambda compact=None: rank if compact is None else compact + 1, control)
 
 
 @pytest.mark.parametrize("domain,target,peer", [("tp", 9, 10), ("dp", 39, 15)])
@@ -31,19 +33,40 @@ def test_async_gradient_group_only(case, domain, target, peer):
     tp, dp = runtime.tp_group, runtime.process_groups.sync_interval_groups[0][0]
     chosen, other = (tp, dp) if domain == "tp" else (dp, tp)
     original = dist.all_reduce
+    size = 20 * 1024**2 if domain == "dp" else 3
     for rank in (target, peer):
         with arm(case, domain, target, rank):
-            dist.all_reduce(NS(nbytes=1), group=chosen)
-            dist.all_reduce(NS(nbytes=2), group=other, async_op=True)
-            assert dist.all_reduce(NS(nbytes=3), group=chosen, async_op=True) is work
-            dist.all_reduce(NS(nbytes=4), group=chosen, async_op=True)
+            dist.all_reduce(NS(nbytes=size), group=chosen)
+            dist.all_reduce(NS(nbytes=size), group=other, async_op=True)
+            if domain == "dp":
+                dist.all_reduce(NS(nbytes=20 * 1024), group=chosen, async_op=True)
+                dist.all_reduce(NS(nbytes=size - 1), group=chosen, async_op=True)
+            assert dist.all_reduce(NS(nbytes=size), group=chosen, async_op=True) is work
+            dist.all_reduce(NS(nbytes=size + 1), group=chosen, async_op=True)
         assert dist.all_reduce is original
     members = [8, 9, 10, 11] if domain == "tp" else [15, 39]
-    control.pending.assert_called_once_with(2, members, "all_reduce", 1, 3, work=work)
-    control.entered.assert_called_once_with(2, members, "all_reduce", 1, 3)
+    control.pending.assert_called_once_with(2, members, "all_reduce", 1, size, work=work)
+    control.entered.assert_called_once_with(2, members, "all_reduce", 1, size)
     control.submitted.assert_called_once_with(control.entered.return_value, work, coalesced=False)
     control.miss.assert_not_called()
-    assert original.call_count == 8
+    assert original.call_count == (12 if domain == "dp" else 8)
+    work.is_completed.assert_called_once_with()
+
+
+@pytest.mark.parametrize("large", [False, True])
+def test_dp_never_retargets_after_a_miss(case, large):
+    runtime, dist, control, work = case
+    dp = runtime.process_groups.sync_interval_groups[0][0]
+    work.is_completed.return_value = True
+    with arm(case, "dp", 39, 39):
+        dist.all_reduce(NS(nbytes=20 * 1024), group=dp, async_op=True)
+        if large:
+            dist.all_reduce(NS(nbytes=680 * 1024**2), group=dp, async_op=True)
+            dist.all_reduce(NS(nbytes=340 * 1024**2), group=dp, async_op=True)
+    assert work.is_completed.call_count == int(large)
+    control.pending.assert_not_called()
+    control.miss.assert_called_once()
+    assert str((680 if large else 20) * 1024**2) in control.miss.call_args.args[1]
 
 
 @pytest.mark.parametrize("coalesced", [True, False])

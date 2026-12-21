@@ -235,7 +235,7 @@ def _check_kill(report, event, active, window):
            and set(drains) == set(map(str, peers)), f"wrong kill target or incomplete evidence at fault {k}")
     op, proof = sup["operation"], sup["witness"]
     _check(op["index"] == k and op["op"] == ("recv_send" if domain == "pp" else "all_reduce")
-           and op["ordinal"] == 1 and op["nbytes"] > 0 and target in op["members"]
+           and op["ordinal"] == 1 and op["nbytes"] >= sup.get("min_nbytes", 1) and target in op["members"]
            and len(op["members"]) == len(set(op["members"])) > 1 and set(op["members"]) <= active
            and (domain != "pp" or len(op["members"]) == 2)
            and sup["pending_s"] <= sup["signal_s"] <= sup["after_signal_s"] <= sup["reaped_s"]

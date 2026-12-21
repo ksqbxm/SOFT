@@ -298,6 +298,8 @@ def _kill_plan(run, table):
                 or (domain == "dp" and len(layout["replicas"]) < 2)):
             raise ValueError(f"rank {target} cannot participate in {domain} at event {i}")
         events.append(dict(index=i, domain=domain, step=21+6*(i-1), target=target, survivors=event["active_ranks"]))
+        if domain == "dp":
+            events[-1]["min_nbytes"] = 20 * 1024**2
         layout = event["layout"]
     return dict(run_id=digest([str(run), digest(table)]), directory=str(run / "measurements/kill"),
                 world_size=table["world_size"], events=events)

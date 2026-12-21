@@ -190,7 +190,8 @@ def _authorize(event, rank, operation, active):
             or operation["op"] != ("recv_send" if pp else "all_reduce")
             or rank not in members or not set(members) <= active
             or len(members) != len(set(members)) or len(members) < 2
-            or (pp and len(members) != 2) or operation["nbytes"] <= 0 or operation["ordinal"] != 1):
+            or (pp and len(members) != 2) or operation["ordinal"] != 1
+            or operation["nbytes"] < event.get("min_nbytes", 1)):
         raise ValueError("unexpected target, communication or generation")
 
 

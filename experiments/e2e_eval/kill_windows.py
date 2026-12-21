@@ -68,6 +68,9 @@ def _watch(event, rank, runtime, dist, logical, control):
             if not kwargs.get("async_op") or id(group) not in groups:
                 return submit(*args, **kwargs)
             tensor = args[0]
+            # Both ends skip small gradients before claiming the first qualifying Work.
+            if domain == "dp" and tensor.nbytes < event["min_nbytes"]:
+                return submit(*args, **kwargs)
         if id(group) in seen or (rank == target and seen):
             return submit(*args, **kwargs)
         seen.add(id(group))
@@ -87,7 +90,8 @@ def _watch(event, rank, runtime, dist, logical, control):
             control.submitted(entry, work, coalesced=domain == "pp" and len(result) == 1 and len(ops) > 1)
             return result
         if work.is_completed():
-            control.miss(index, f"{domain} already complete on first query")
+            size = f" (nbytes={tensor.nbytes})" if domain == "dp" else ""
+            control.miss(index, f"{domain} already complete on first query{size}")
         else:
             control.pending(*key, work=work)
         return result
@@ -96,6 +100,7 @@ def _watch(event, rank, runtime, dist, logical, control):
     try:
         yield
         if rank == target and not seen:
-            control.miss(index, f"no matching {domain} operation enqueued")
+            limit = f" (min_nbytes={event['min_nbytes']})" if domain == "dp" else ""
+            control.miss(index, f"no matching {domain} operation enqueued{limit}")
     finally:
         setattr(dist, name, submit)
