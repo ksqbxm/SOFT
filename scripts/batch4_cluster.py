@@ -475,8 +475,8 @@ def main():
     parser.add_argument("--only", type=parse_parts, default=PHASE_A,
                         help="ordered comma-separated stages, default groups,c5,s15,b7")
     parser.add_argument("--soft-only", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--world-size", type=int, choices=(64, 128, 256), default=256,
-                        help="card count for t0 or reference-14b")
+    parser.add_argument("--world-size", type=int, choices=(64, 128, 256),
+                        help="card count for t0 or reference-14b, required for 8B/32B t0")
     parser.add_argument("--donor-report", action="store_true", help="measure donor gradient waits for prod32")
     parser.add_argument("--calibration-root", type=Path, help="existing successful calibration/library for standalone runs")
     sync = parser.add_mutually_exclusive_group()
@@ -492,11 +492,13 @@ def main():
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--checked-run", action="store_true")
     args = parser.parse_args()
+    if set(args.only).intersection(("t0-8b", "t0-32b")) and args.world_size not in (128, 256):
+        parser.error("8B and 32B t0 require explicit --world-size 128 or 256")
+    if args.world_size is None:
+        args.world_size = 256
     if "split64" in args.only and (args.only != ("split64",) or args.world_size != 64 or args.calibration_root):
         parser.error("run --only split64 --world-size 64 alone without a calibration library")
     scaled = len(args.only) == 1 and args.only[0] in (*CHAIN_NO_FAULT, "split64")
-    if set(args.only).intersection(("t0-8b", "t0-32b")) and args.world_size != 128:
-        parser.error("8B and 32B controls require --world-size 128")
     control = set(args.only).intersection((*CONTROL_CAL, *CONTROL_SYNC))
     if control and (len(args.only) != 1 or (args.only[0] in CONTROL_SYNC) != bool(args.calibration_root)):
         parser.error("run one model calibration at a time, with --calibration-root only for sync")

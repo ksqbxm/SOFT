@@ -225,8 +225,8 @@ def snapshot_dir(spec):
 
 
 def chain_model(name: str, world: int) -> dict:
-    """Keep the 14B scale series unchanged. The other models are 128-GPU controls."""
-    if world not in LR_DECAY_ITERS or (name != "14b" and world != 128):
+    """TP4 × PP8, with model controls at 128 and 256 GPUs. chain_spec restricts fault runs."""
+    if world not in LR_DECAY_ITERS or (name != "14b" and world not in (128, 256)):
         raise ValueError("wrong no-fault model or device count")
     return dict(MODELS[name], tp=4, pp=8)
 
@@ -359,7 +359,7 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
 
 def _mode_env(mode: str, world: int) -> dict:
     # Limit RCCL XDP allocations for the 256-rank chain and its matching t0.
-    if world == 256 and mode in ("t0-14b", "chain"):
+    if world == 256 and (mode in T0_MODELS or mode == "chain"):
         return dict(ENV, NCCL_MAX_NCHANNELS="16")
     if mode in SPLIT_T0:
         if world != 64:

@@ -76,7 +76,8 @@ def validate_dp_sync(record, world=None, *, model="14b"):
             raise ValueError(f"invalid DP {field}")
     if world is None:
         world = len(record.get("rank_mapping") or ())
-    if (record.get("model", "14b") != model or (model != "14b" and world != 128)
+    if (record.get("model", "14b") != model or model not in ("8b", "14b", "32b")
+            or (model != "14b" and world not in (128, 256))
             or any(record.get(k) != v for k, v in _contract(world).items())
             or record.get("rank_mapping") != [[r // 32, r // 4 % 8, r % 4] for r in range(world)]):
         raise ValueError("wrong DP execution contract")

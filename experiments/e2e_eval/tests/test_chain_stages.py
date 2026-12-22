@@ -51,31 +51,40 @@ def test_controller_matrix(tmp_path):
             config.validate_train_argv(spec, args + ["--timing-log-level", "2"])
 
 
-@pytest.mark.parametrize("model,tp,dp", [("8b", 4, 4), ("32b", 4, 4)])
-def test_w128_model_controls(tmp_path, model, tp, dp):
+@pytest.mark.parametrize("model", ["8b", "32b"])
+@pytest.mark.parametrize("world", [128, 256])
+def test_t0_model_controls(tmp_path, model, world):
     from experiments.e2e_eval import shared_samples
 
     part = "t0-" + model
+    tp, dp = 4, world // 32
     suite = cluster.Collection(SimpleNamespace(dry_run=True, output=tmp_path / part, only=(part,),
-                                               world_size=128, build_missing_index=True))
+                                               world_size=world, build_missing_index=True))
     cluster.dataset_preflight(suite, (part,))
     cluster.run_matrix(suite, (part,))
     preflight, run = suite.plan
-    assert len(suite.nodes) == 16 and preflight["argv"][-1].endswith("dataset_helpers.py")
+    assert len(suite.nodes) == world // 8 and preflight["argv"][-1].endswith("dataset_helpers.py")
     path = Path(run["spec"])
     spec = config.read_json(path)
     args = run["result"]["training_argv"]
     assert spec["model"] == dict(config.MODELS[model], tp=tp, pp=8)
-    assert spec["model_name"] == model and spec["gbs"] == 512 and spec["train_iters"] == 20
-    assert shared_samples.applies(spec) and spec["env"] == config.ENV
+    assert spec["model_name"] == model and spec["gbs"] == 4 * world and spec["train_iters"] == 20
+    assert shared_samples.applies(spec)
+    assert not shared_samples.applies(dict(spec, gbs=4 * world + 1))
+    assert shared_samples.applies(dict(spec, mode="chain")) == (world == 128)
+    expected_env = dict(config.ENV, NCCL_MAX_NCHANNELS="16") if world == 256 else config.ENV
+    assert spec["env"] == expected_env
+    assert run["result"]["environment"].get("NCCL_MAX_NCHANNELS") == expected_env.get("NCCL_MAX_NCHANNELS")
+    assert spec["contract"]["padded_vocab_size"] == 152576
+    assert not any("profil" in x or "timing" in x or "elastic-config" in x for x in args)
     assert not spec["faults"] and not spec["checkpoint_interval"] and "--save" not in args
     replicas = config.read_json(path.with_name("layout.json"))["replicas"]
-    assert len(replicas) == dp and all(r["num_microbatches"] == 512 // dp for r in replicas)
+    assert len(replicas) == dp and all(r["num_microbatches"] == 128 for r in replicas)
     assert replicas[0]["stages"][-1]["layers"][1] == config.MODELS[model]["layers"]
-    for key, value in (("make-vocab-size-divisible-by", str(1024 // tp)), ("lr-decay-iters", "164"),
+    for key, value in (("make-vocab-size-divisible-by", str(1024 // tp)), ("lr-decay-iters", "164" if world == 128 else "308"),
                        ("nonuniform-overlap-grad-reduce", "off"), ("recompute-granularity", "full")):
         assert args[args.index("--" + key) + 1] == value
-    for change in (dict(world_size=256), dict(model_name="14b"), dict(recompute=False)):
+    for change in (dict(world_size=64), dict(model_name="14b"), dict(recompute=False), dict(faults=[1])):
         with pytest.raises(ValueError):
             config.validate_spec(dict(spec, **change))
 
@@ -112,12 +121,13 @@ def test_t0_14b_plan(tmp_path):
             config.validate_spec(dict(spec, **override))
 
 
-@pytest.mark.parametrize("mode", ["p3-pp8", *config.T0_MODELS])
-def test_p3_memory_requires_all_ranks_and_steps(tmp_path, mode):
+@pytest.mark.parametrize("mode,world", [
+    ("p3-pp8", 256), ("t0-14b", 256), ("t0-8b", 128), ("t0-32b", 128), ("t0-8b", 256), ("t0-32b", 256),
+])
+def test_p3_memory_requires_all_ranks_and_steps(tmp_path, mode, world):
     folder = tmp_path / "measurements"
     t0 = mode in config.T0_MODELS
     model = config.T0_MODELS.get(mode, "32b")
-    world = 128 if mode in ("t0-8b", "t0-32b") else 256
     gbs = 4 * world if t0 else 128
     spec = dict(mode=mode, gbs=gbs, config_id="p3", world_size=world, train_iters=20)
     if t0:
@@ -168,6 +178,7 @@ def test_p3_memory_requires_all_ranks_and_steps(tmp_path, mode):
         record = validate_dp_sync(config.read_json(tmp_path / "dp_sync.json"), world, model=model)
         assert record["max_grad_bytes"] == 2048 and record["mean_grad_bytes"] == 1024 + 1024 / world
         dp = world // 32
+        assert record["dp"] == dp and record["gbs"] == gbs
         assert record["exposed_s"] == .25 and record["bandwidth_bytes_per_s"] == 2048 * 2 * (dp - 1) / dp / .25
         if model == "14b":
             assert result["sync14_dp2_check"]["predicted_s"] == 3694469120 / record["bandwidth_bytes_per_s"]

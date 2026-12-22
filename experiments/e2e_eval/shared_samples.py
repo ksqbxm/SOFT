@@ -15,12 +15,14 @@ TOKENIZER_SHA256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492
 
 
 def applies(spec):
-    """The 128-GPU controls use the same immutable Qwen3 token rows as 14B."""
+    """Model controls use the same immutable Qwen3 token rows as 14B."""
     if spec["method"] != "soft":
         return False
     if spec["model_name"] != "14b":
-        return (spec["model_name"] in ("8b", "32b") and spec.get("world_size") == 128
-                and spec["gbs"] == 512 and spec.get("mode") in ("chain", "t0-" + spec["model_name"]))
+        world, mode = spec.get("world_size"), spec.get("mode")
+        return (spec["model_name"] in ("8b", "32b") and world in (128, 256)
+                and spec["gbs"] == 4 * world
+                and (mode == "t0-" + spec["model_name"] or (world == 128 and mode == "chain")))
     mode = spec.get("mode")
     if spec["gbs"] == GBS:
         return mode == "chain" or (spec["model"]["tp"], spec["model"]["pp"]) == (8, 4)
