@@ -9,8 +9,9 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from experiments.e2e_eval.config import (chain_spec, digest, read_json,
-                                         source_identity, write_json)
+from experiments.e2e_eval.config import (CONTROL_PATH, chain_spec, digest,
+                                         read_json, source_identity,
+                                         write_json)
 from experiments.e2e_eval.dp_exposure import validate_dp_sync
 from experiments.e2e_eval.faults.gen_sequences import V2, read_sequence
 from experiments.e2e_eval.shared_samples import CACHE, sha
@@ -141,7 +142,7 @@ def fast_paths(suite, library, smoke, *, scale=False, dp_sync=None, world_size=2
         extra += ("--world-size", str(world_size))
     if model != "14b":
         extra += ("--model", model)
-    expected_paths, expected_events = ((1, 16) if model != "14b" else (3, 3) if scale else (1, 2) if smoke else
+    expected_paths, expected_events = ((1, world_size // 8) if model != "14b" else (3, 3) if scale else (1, 2) if smoke else
                                        (len(WORLD_PATHS[world_size]), {64: 13, 128: 25, 256: 114}[world_size]))
     suite.step(1, suite.root / "t3.log", "scripts/t3_fast.py", "--output", out, *extra,
                cpus=None if smoke else expected_paths, env=CPU_ENV, timeout=3600)
@@ -152,7 +153,7 @@ def fast_paths(suite, library, smoke, *, scale=False, dp_sync=None, world_size=2
                 or summary["path_count"] != expected_paths):
             raise ValueError(f"incomplete or blocked paths: {out}")
         if not smoke and not scale:
-            for name in (WORLD_PATHS[world_size] if model == "14b" else ("A-11-w128",)):
+            for name in (WORLD_PATHS[world_size] if model == "14b" else (CONTROL_PATH[world_size],)):
                 load_path(out, name, WORLD_MTTI[world_size], library)
             package(suite.root, ["report", "source.json", "inputs.json", "steps.json"])
             print("T3", out, "seconds", summary.get("elapsed_s"), flush=True)
@@ -232,16 +233,16 @@ def main():
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--only", choices=sum(WORLD_PATHS.values(), ()))
     selection.add_argument("--group", type=int, choices=(1, 2), help="256-card group 1 (A-11/B-11) or 2 (A-22/A-33)")
-    parser.add_argument("--model", choices=("8b", "14b", "32b"), default="14b")
+    parser.add_argument("--model", choices=("8b", "14b", "27b", "32b"), default="14b")
     parser.add_argument("--dp-sync", type=Path, help="measured DP evidence from matching t0")
     parser.add_argument("--resume-from", type=Path, action="append", default=[], help="previous main output root")
     batch.allocation_pool.add_options(parser)
     parser.add_argument("--split-smoke", action="store_true", help="force one node from each of two jobs")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    if args.model != "14b" and (args.world_size != 128 or args.phase not in ("t3", "main")
-                                or (args.phase == "main" and args.only != "A-11-w128")):
-        parser.error("model controls require 128-card T3 or main --only A-11-w128")
+    if args.model != "14b" and (args.phase not in ("t3", "main")
+                                or (args.phase == "main" and args.only != CONTROL_PATH[args.world_size])):
+        parser.error("model controls require T3 or main --only with the matching A-11 name")
     if args.world_size != 256 and args.phase not in ("t3", "main"):
         parser.error("--world-size is only for t3 and main")
     if args.group and (args.phase != "main" or args.world_size != 256):
@@ -307,7 +308,7 @@ def main():
     count = {"t3": 1, "smoke": 2}.get(args.phase, args.world_size // 8)
     batch.NODE_COUNTS["chain"] = batch.CHAIN_PARTS["chain"] = count
     minutes = {"smoke": 17 if len(jobs) > 1 else 15, "t3": 15, "t4": 45, "t5": 55, "main": {64: 30, 128: 45, 256: 75}[args.world_size]}
-    if args.model == "32b":
+    if args.model in ("27b", "32b"):
         minutes["main"] = 110
     t0_source = args.dp_sync.parent.parent / "source.json" if args.phase in ("main", "t5") else None
     suite = batch.Collection(SimpleNamespace(

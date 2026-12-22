@@ -30,11 +30,12 @@ ATOMIC = "atomic256"
 ATOMIC_VERSION = 4
 # Independent, uncalibrated 64-card t0 pair. No override for production modes.
 SPLIT_T0 = {"split64-1": "1", "split64-0": "0"}
-T0_MODELS = {"t0-14b": "14b", "t0-8b": "8b", "t0-32b": "32b"}
+T0_MODELS = {"t0-14b": "14b", "t0-8b": "8b", "t0-32b": "32b", "t0-27b": "27b"}
 CHAIN_NO_FAULT = (*T0_MODELS, "reference-14b", "loss116-14b", *SPLIT_T0)
 P3_MODES = {"p3-pp4": 4, "p3-pp8": 8, **dict.fromkeys(CHAIN_NO_FAULT, 8)}
 # Same horizon for t0, reference and both fault families at a given scale.
 LR_DECAY_ITERS = {64: 92, 128: 164, 256: 308}
+CONTROL_PATH = {64: "A-11-w64", 128: "A-11-w128", 256: "A-11"}
 PAPER_CKPT_INTERVAL = 20
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146"
@@ -46,6 +47,8 @@ MODELS = {
     "14b": dict(layers=40, hidden=5120, ffn=17408, heads=40, groups=8, kv=128, tp=4, pp=4),
     "32b": dict(layers=64, hidden=5120, ffn=25600, heads=64, groups=8, kv=128, tp=8, pp=4),
 }
+# Custom FFN-width control, never part of the original model matrix.
+CHAIN_MODELS = {**MODELS, "27b": dict(MODELS["32b"], ffn=20480)}
 CHAIN_SMOKE_MODEL = dict(MODELS["14b"], layers=8, tp=4, pp=2)
 WORLD_SIZES = (32, 64, 128, 256)
 TOPOLOGY_256 = {"8b": (8, 4), "14b": (4, 8), "32b": (8, 8)}
@@ -225,14 +228,14 @@ def snapshot_dir(spec):
 
 
 def chain_model(name: str, world: int) -> dict:
-    """TP4 × PP8, with model controls at 128 and 256 GPUs. chain_spec restricts fault runs."""
-    if world not in LR_DECAY_ITERS or (name != "14b" and world not in (128, 256)):
+    """Use TP4 × PP8 for all chain models. chain_spec restricts fault runs."""
+    if world not in LR_DECAY_ITERS or name not in CHAIN_MODELS:
         raise ValueError("wrong no-fault model or device count")
-    return dict(MODELS[name], tp=4, pp=8)
+    return dict(CHAIN_MODELS[name], tp=4, pp=8)
 
 
 def model_preset(name: str, world: int, mode="formal") -> dict:
-    model = MODELS[name]
+    model = CHAIN_MODELS[name] if mode in CHAIN_NO_FAULT else MODELS[name]
     if mode in P3_MODES:
         if mode in CHAIN_NO_FAULT:
             if name != T0_MODELS.get(mode, "14b") or (mode == "reference-14b" and world == 256):
@@ -310,8 +313,8 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
     smoke = table["sequence_id"] == "smoke"
     name = table["sequence_id"]
     model = table.get("model", "14b")
-    if model != "14b" and (model not in ("8b", "32b") or name != "A-11-w128"):
-        raise ValueError("model controls require A-11-w128")
+    if model != "14b" and (model not in ("8b", "27b", "32b") or name != CONTROL_PATH.get(table.get("world_size"))):
+        raise ValueError("model controls require the matching A-11 sequence")
     scale = {f"T4-{n}": n for n in LR_DECAY_ITERS}
     multi = {f"{family}-11-w{n}": n for n in (64, 128) for family in ("A", "B")}
     world = 16 if smoke else scale.get(name, multi.get(name, 256))
@@ -456,7 +459,7 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
     _, end, interval = run_window(spec["mode"], spec["case_id"], world)
     if spec["train_iters"] != end or spec["checkpoint_interval"] != interval:
         raise ValueError("configuration differs from experiment window")
-    if spec["recompute"] is not (spec["model_name"] in ("14b", "32b") or spec["mode"] == "t0-8b"):
+    if spec["recompute"] is not (spec["model_name"] in ("14b", "27b", "32b") or spec["mode"] == "t0-8b"):
         raise ValueError("configuration differs from required recompute policy")
     if atomic and (spec.get("workload_id") != digest(spec.get("contract")) or spec["fault_seed"] != 1234):
         raise ValueError("atomic workload fingerprint or shared fault seed differs")
@@ -564,7 +567,7 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                                 gbs=4 * world if mode in CHAIN_NO_FAULT else 128 if mode in P3_MODES else 16 * world // (m["tp"] * m["pp"]),
                                 repeat_id=repeat, mode=mode, case_id=case, seed=seed, faults=faults,
                                 fault_seed=fault_seed, checkpoint_interval=interval, train_iters=end,
-                                recompute=name in ("14b", "32b") or mode == "t0-8b",
+                                recompute=name in ("14b", "27b", "32b") or mode == "t0-8b",
                                 image=IMAGE, env=env, output_dir=str(output / run_id),
                                 reference_mtti_s=reference_mtti_s, recovery_mtti_seconds=reference_mtti_s * (256 // world),
                                 recovery_calibration_mode=calibration_mode, diagnostic=diagnostic,
