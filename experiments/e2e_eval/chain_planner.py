@@ -14,9 +14,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from .config import (CHAIN_MODELS, CHAIN_SMOKE_MODEL, CONTROL_PATH, ENV, IMAGE,
-                     RECOVERY_PROBE_ENV, chain_hbm_profile, digest, layout,
-                     rank_mapping, read_json, write_json)
+from .config import (CHAIN_SMOKE_MODEL, ENV, IMAGE, MODELS, RECOVERY_PROBE_ENV,
+                     chain_hbm_profile, digest, layout, rank_mapping,
+                     read_json, write_json)
 from .faults.gen_sequences import read_sequence, resolve_event
 from .node0_evidence import checked_probe
 from .planner_cpu.nonuniform_parallel_groups import \
@@ -41,7 +41,7 @@ EXPECTED = {"14b": (40, 1140), "32b": (2, 64)}
 
 def model_args(model: str, mtti: int, *, smoke=False) -> SimpleNamespace:
     """Build the production model context without importing training entrypoints."""
-    dims = CHAIN_SMOKE_MODEL if smoke else CHAIN_MODELS[model]
+    dims = CHAIN_SMOKE_MODEL if smoke else MODELS[model]
     return SimpleNamespace(
         num_layers=dims["layers"], hidden_size=dims["hidden"], ffn_hidden_size=dims["ffn"],
         num_attention_heads=dims["heads"], num_query_groups=dims["groups"], kv_channels=dims["kv"],
@@ -77,7 +77,7 @@ def parameter_schema(args: SimpleNamespace) -> dict:
 
 def initial_layout(model: str, pp: int, world_size: int = 256) -> NonuniformParallelLayout:
     """Build TP8 at the requested scale while keeping GBS fixed at 128."""
-    raw = layout(dict(CHAIN_MODELS[model], tp=8, pp=pp), world_size, gbs=128)
+    raw = layout(dict(MODELS[model], tp=8, pp=pp), world_size, gbs=128)
     return NonuniformParallelLayout.from_dict(raw)
 
 
@@ -92,7 +92,7 @@ def load_library(path: Path, model: str = "14b") -> dict:
     data = read_json(path)
     provenance = data.get("provenance", {})
     hw = data.get("hardware_env", {})
-    expected = dict(nodes=3 if model in ("27b", "32b") else 2, dp=1, global_batch_size=16, seq_length=2048, micro_batch_size=1,
+    expected = dict(nodes=3 if model == "32b" else 2, dp=1, global_batch_size=16, seq_length=2048, micro_batch_size=1,
                     overlap_grad_reduce=False, recompute_granularity="full")
     if (data.get("model_name") != model or data.get("image") != IMAGE or hw.get("TORCH_COMPILE_DISABLE") != "1"
             or any(data.get("workload", {}).get(k) != v for k, v in expected.items())
@@ -238,11 +238,10 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
         if model != "14b" or pp != 2 or library:
             raise ValueError("expected scaled 14B smoke without library")
     elif v2 and model != "14b":
-        if (model not in ("8b", "27b", "32b") or sequence["sequence_id"] != CONTROL_PATH.get(sequence["world_size"])
-                or library.get("model_name") != model
-                or not dp_sync or dp_sync.get("model") != model
-                or dp_sync.get("dp") != sequence["world_size"] // 32):
-            raise ValueError("A-11 controls require same-model calibration and scale-matched DP evidence")
+        if (model not in ("8b", "32b") or sequence["sequence_id"] != "A-11-w128"
+                or sequence["world_size"] != 128 or library.get("model_name") != model
+                or not dp_sync or dp_sync.get("model") != model):
+            raise ValueError("128-GPU controls require same-model calibration and DP evidence")
     elif (model == "14b") != bool(library):
         raise ValueError("14B requires a library, 32B uses only priors")
     args = model_args(model, mtti, smoke=smoke and v2)
@@ -260,7 +259,7 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
         source = NonuniformParallelLayout.from_dict(raw)
     elif v2:
         source = NonuniformParallelLayout.from_dict(layout(
-            dict(CHAIN_MODELS[model], tp=4, pp=pp), sequence["world_size"], gbs=gbs))
+            dict(MODELS[model], tp=4, pp=pp), sequence["world_size"], gbs=gbs))
     else:
         source = initial_layout(model, pp, sequence["world_size"])
     schema = parameter_schema(args)

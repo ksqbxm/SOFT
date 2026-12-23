@@ -10,7 +10,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "Megatron-LM")]
 
-from experiments.e2e_eval.config import CHAIN_MODELS, ENV, IMAGE, train_argv
+from experiments.e2e_eval.config import ENV, IMAGE, MODELS, train_argv
 from experiments.e2e_eval.dataset_helpers import check
 from experiments.e2e_eval.planner_cpu.recovery_decision.calibration import \
     hw_digest
@@ -55,13 +55,12 @@ CHAIN_GRIDS = {
         "holdout-3n-32b-E": [(1, 1), (1, 2), (2, 6), (4, 12), (8, 23), (8, 20)],
     },
 }
-CHAIN_GRIDS["27b"] = {name.replace("32b", "27b"): stages for name, stages in CHAIN_GRIDS["32b"].items()}
 CHAIN_MODEL = {name: model for model, grid in CHAIN_GRIDS.items() for name in grid}
 
 
 def model_dims(model_name: str) -> SimpleNamespace:
     """Expected tokenizer-padded architecture used by both the fit and the planner."""
-    m = CHAIN_MODELS[model_name.removesuffix("-control")]
+    m = MODELS[model_name.removesuffix("-control")]
     return SimpleNamespace(num_layers=m["layers"], hidden_size=m["hidden"], ffn_hidden_size=m["ffn"],
                            num_attention_heads=m["heads"], num_query_groups=m["groups"], kv_channels=m["kv"],
                            padded_vocab_size=152064 if model_name == "8b" else 152576,
@@ -113,7 +112,7 @@ def generate_reduced(root, hbm_gib, model_name="8b"):
         layout = reduced_layout(name)
         replica, = layout.replicas
         estimator = replica_stage_memory_estimator(
-            e1_shape(model_name), CHAIN_MODELS[target]["layers"], source=layout, resident_fraction=0)
+            e1_shape(model_name), MODELS[target]["layers"], source=layout, resident_fraction=0)
         peak = max(estimator.for_replica_stage(s, replica) for s in replica.stages)
         if peak > hbm_gib * 2**30:
             raise ValueError(f"{name}: estimated {peak / 2**30:.3f} GiB exceeds {hbm_gib} GiB")
@@ -155,7 +154,7 @@ def worker(layout, run, iters):
     nodes = sum(s["tp_size"] for r in raw["replicas"] for s in r["stages"]) // 8
     model_name = CHAIN_MODEL.get(layout.parent.name)
     reduced = bool(model_name) or layout.parent.name in REDUCED
-    spec = dict(model=dict(CHAIN_MODELS[model_name or "8b"], tp=1, pp=1), gbs=16 if model_name else 32, method="soft",
+    spec = dict(model=dict(MODELS[model_name or "8b"], tp=1, pp=1), gbs=16 if model_name else 32, method="soft",
                 recompute=bool(model_name), mode="smoke", diagnostic=True, seed=1234, faults=[],
                 train_iters=iters, recovery_calibration_mode="build",
                 recovery_mtti_seconds=1800 * 256 // (8 * nodes))
@@ -202,7 +201,7 @@ if __name__ == "__main__":
     grid.add_argument("root", type=Path)
     grid.add_argument("--hbm-gib", type=float, required=True)
     grid.add_argument("--reduced", action="store_true")
-    grid.add_argument("--model", choices=("8b", "14b", "8b-control", "27b-control", "32b-control"), default="8b")
+    grid.add_argument("--model", choices=("8b", "14b", "8b-control", "32b-control"), default="8b")
     launch = sub.add_parser("worker")
     launch.add_argument("layout", type=Path)
     launch.add_argument("run", type=Path)

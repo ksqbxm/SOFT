@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from experiments.e2e_eval.config import (CHAIN_MODELS, ROOT, digest, read_json,
+from experiments.e2e_eval.config import (MODELS, ROOT, digest, read_json,
                                          train_argv, validate_train_argv,
                                          write_json)
 
@@ -32,7 +32,6 @@ MODEL_SHAPES = {
         "holdout": ((4, 8), (2, 4), (1, 2), (1, 2), (4, 8), (4, 8), (4, 8), (4, 8), (8, 16)),
     },
 }
-MODEL_SHAPES["27b"] = MODEL_SHAPES["32b"]
 RUNS = [(name, repeat) for repeat in (1, 2) for name in (SHAPES if repeat == 1 else reversed(SHAPES))]
 ITERS = 10
 REUSE = (("control", 1), ("narrow", 1))
@@ -125,7 +124,7 @@ def collect(suite, model: str = "14b") -> None:
         comparison = overlap_baseline(control, suite.library)
     program = "scripts/sync14_probe.py"
     suite.step(1, out / "check.log", program, "check", suite.library, *extra, env=CPU_ENV)
-    spec = dict(model=dict(CHAIN_MODELS[model], tp=1, pp=1), gbs=32, recompute=True, method="soft",
+    spec = dict(model=dict(MODELS[model], tp=1, pp=1), gbs=32, recompute=True, method="soft",
                 mode="smoke" if overlap else "formal", seed=1234, faults=[], train_iters=ITERS,
                 overlap_grad_reduce=overlap,
                 recovery_calibration_mode="require", recovery_calibration_root=suite.library,

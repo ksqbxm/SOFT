@@ -10,10 +10,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from experiments.e2e_eval.config import (CHAIN_MODELS, CHAIN_SMOKE_MODEL,
-                                         CONTROL_PATH, ENV, RECOVERY_PROBE_ENV,
-                                         chain_hbm_profile, digest, layout,
-                                         rank_mapping, read_json, write_json)
+from experiments.e2e_eval.config import (CHAIN_SMOKE_MODEL, ENV, MODELS,
+                                         RECOVERY_PROBE_ENV, chain_hbm_profile,
+                                         digest, layout, rank_mapping,
+                                         read_json, write_json)
 from experiments.e2e_eval.dp_exposure import validate_dp_sync
 from experiments.e2e_eval.faults.gen_sequences import (FROZEN, V2,
                                                        read_sequence,
@@ -71,10 +71,10 @@ def load_path(root: Path, name: str, mtti: int, library: Path | None) -> dict:
     data = None if smoke else read_json(_library_path(library))
     calibration = None if smoke else digest(data)
     model = table["model"]
-    if model != "14b" and (name != CONTROL_PATH.get(table["world_size"]) or data.get("model_name") != model):
+    if model != "14b" and (name != "A-11-w128" or data.get("model_name") != model):
         raise ValueError("wrong model control path or calibration")
     trace, sha = _trace(name)
-    dims = CHAIN_SMOKE_MODEL if smoke else dict(CHAIN_MODELS[model], tp=4, pp=8)
+    dims = CHAIN_SMOKE_MODEL if smoke else dict(MODELS[model], tp=4, pp=8)
     gbs = 256 if smoke else 1024 if name in SCALE else 4 * trace["world_size"]
     initial = layout(dims, trace["world_size"], gbs=gbs)
     expected = dict(model=model, world_size=trace["world_size"], sequence_id=name, mtti_s=mtti, budget_gib=30.6, gbs=gbs,
@@ -150,8 +150,8 @@ def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: 
     start = time.monotonic()
     if not checked_probe(node0_verified):
         raise ValueError("successful node0 probe required")
-    if model != "14b" and (world_size not in CONTROL_PATH or smoke or scale):
-        raise ValueError("model controls require an A-11 chain")
+    if model != "14b" and (world_size != 128 or smoke or scale):
+        raise ValueError("model controls require a 128-GPU A-11 chain")
     dp_record = None
     if smoke:
         if library or dp_sync or scale:
@@ -167,7 +167,7 @@ def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: 
         if not dp_sync:
             raise ValueError("measured t0 DP sync required")
         dp_record = validate_dp_sync(read_json(dp_sync), world_size, model=model)
-        names = WORLD_PATHS[world_size] if model == "14b" else (CONTROL_PATH[world_size],)
+        names = WORLD_PATHS[world_size] if model == "14b" else ("A-11-w128",)
         jobs = [(name, 600) for name in SCALE] if scale else [
             (name, WORLD_MTTI[world_size]) for name in names]
     output.mkdir(parents=True, exist_ok=False)
@@ -195,7 +195,7 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--library", type=Path)
     parser.add_argument("--node0-verified", type=Path, required=True)
-    parser.add_argument("--model", choices=("8b", "14b", "27b", "32b"), default="14b")
+    parser.add_argument("--model", choices=("8b", "14b", "32b"), default="14b")
     parser.add_argument("--dp-sync", type=Path, help="matching t0 DP measurement")
     parser.add_argument("--world-size", type=int, choices=WORLD_PATHS, default=256)
     modes = parser.add_mutually_exclusive_group()

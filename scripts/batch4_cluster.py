@@ -18,7 +18,7 @@ sys.path[:0] = [str(ROOT / "experiments/e2e_eval"), str(ROOT)]
 import allocation_pool
 import launcher
 import preflight
-from config import (ATOMIC, CHAIN_MODELS, CHAIN_NO_FAULT, ENV, IMAGE,
+from config import (ATOMIC, CHAIN_NO_FAULT, ENV, IMAGE, MODELS,
                     RECOVERY_PROBE_ENV, external_dir, generate, layout,
                     read_json, source_identity, write_json)
 
@@ -50,10 +50,10 @@ CONSTRUCTION = ("serial-all", "parallel-all", "serial-used", "parallel-used", "t
 ABORT = ("control", "parallel-abort", "defer-abort", "parallel-defer-abort")
 PHASE_A = ("groups", "c5", "s15", "b7")
 COMPARISONS = {"baseline32": 4, "prod32": 4, "prod64": 8, "pin-resihp": 4, "pin-top1": 4}
-CONTROL_CAL = {"cal8b": 2, "cal32b": 3, "cal27b": 3}
-CONTROL_SYNC = {"sync8b": 4, "sync32b": 8, "sync27b": 8}
+CONTROL_CAL = {"cal8b": 2, "cal32b": 3}
+CONTROL_SYNC = {"sync8b": 4, "sync32b": 8}
 CHAIN_PARTS = {**CONTROL_CAL, **CONTROL_SYNC, "cal14": 2, "sync14": 4, "node0-check": 2, "t3-14b": 1, "p3-cpu": 1, "p3-pp4": 32, "p3-pp8": 32,
-               "t0-14b": 32, "t0-8b": 16, "t0-32b": 16, "t0-27b": 16, "reference-14b": 16, "loss116-14b": 16, "split64": 8}
+               "t0-14b": 32, "t0-8b": 16, "t0-32b": 16, "reference-14b": 16, "loss116-14b": 16, "split64": 8}
 NODE_COUNTS = dict(groups=8, c5=8, s15=4, b7=4, calibration=2, **COMPARISONS, **CHAIN_PARTS)
 
 
@@ -68,7 +68,7 @@ def parse_parts(value):
 
 def target(world):
     """T1 target for construction only. Rank 13 is absent."""
-    obj = layout(CHAIN_MODELS["8b"], world)
+    obj = layout(MODELS["8b"], world)
     for replica in obj["replicas"]:
         for i, stage in enumerate(replica["stages"]):
             stage["layers"] = [9*i, 9*(i+1)]
@@ -305,7 +305,7 @@ class Collection:
         self.step(1, out / "fit.log", "scripts/e1_fit.py", "--root", out, env=CPU_ENV)
         probes = out / "probes"
         bw, pg = probes / "p2p_bw.json", probes / "pg_cost.log"
-        hidden = CHAIN_MODELS[model]["hidden"]
+        hidden = MODELS[model]["hidden"]
         self.step(2, probes / "bw.log", "torchrun", "multi/check_nodes/probe_p2p_bw.py", "--output", bw,
                   *(("--hidden-size", hidden, "--mbytes", 2048 * hidden * 2 // 2**20) if large else ()))
         self.step(2, pg, "torchrun", "multi/check_nodes/probe_pg_cost.py")
@@ -492,8 +492,8 @@ def main():
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--checked-run", action="store_true")
     args = parser.parse_args()
-    if set(args.only).intersection(("t0-8b", "t0-27b", "t0-32b")) and args.world_size is None:
-        parser.error("model controls require explicit --world-size 64, 128 or 256")
+    if set(args.only).intersection(("t0-8b", "t0-32b")) and args.world_size not in (128, 256):
+        parser.error("8B and 32B t0 require explicit --world-size 128 or 256")
     if args.world_size is None:
         args.world_size = 256
     if "split64" in args.only and (args.only != ("split64",) or args.world_size != 64 or args.calibration_root):
@@ -507,8 +507,8 @@ def main():
         args.jobid = args.jobs[0]
         if args.estimate_minutes is None:
             args.estimate_minutes = {
-                "cal8b": 45, "cal32b": 65, "cal27b": 65, "sync8b": 25, "sync32b": 35, "sync27b": 35,
-                "t0-14b": 12, "t0-8b": 12, "t0-32b": 25, "t0-27b": 25, "loss116-14b": 30, "split64": 25,
+                "cal8b": 45, "cal32b": 65, "sync8b": 25, "sync32b": 35,
+                "t0-14b": 12, "t0-8b": 12, "t0-32b": 25, "loss116-14b": 30, "split64": 25,
             }.get(args.only[0], 30 if args.world_size == 64 else 45)
     elif args.jobids is not None or args.t0_source or args.exclude_nodes:
         parser.error("--jobids, --exclude-nodes and --t0-source require t0, reference-14b, split64 or model calibration")

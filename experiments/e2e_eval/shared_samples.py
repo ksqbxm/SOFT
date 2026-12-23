@@ -20,9 +20,9 @@ def applies(spec):
         return False
     if spec["model_name"] != "14b":
         world, mode = spec.get("world_size"), spec.get("mode")
-        return (spec["model_name"] in ("8b", "27b", "32b") and world in (64, 128, 256)
+        return (spec["model_name"] in ("8b", "32b") and world in (128, 256)
                 and spec["gbs"] == 4 * world
-                and (mode == "t0-" + spec["model_name"] or mode == "chain"))
+                and (mode == "t0-" + spec["model_name"] or (world == 128 and mode == "chain")))
     mode = spec.get("mode")
     if spec["gbs"] == GBS:
         return mode == "chain" or (spec["model"]["tp"], spec["model"]["pp"]) == (8, 4)

@@ -14,7 +14,7 @@ def validate_reduced_steps(path, rows_by_step, context):
     rank = int(path.stem.split("rank")[-1])
     stages = context["stages"]
     i, stage = next((i, s) for i, s in enumerate(stages) if rank in s["ranks"])
-    microbatches = 16 if context.get("model_name") in ("8b", "14b", "27b", "32b") else 32
+    microbatches = 16 if context.get("model_name") in ("8b", "14b", "32b") else 32
     if context.get("num_microbatches", microbatches) != microbatches:
         raise ValueError(f"{path}: unexpected microbatch count")
     expected = {(phase, j) for phase in ("fwd", "bwd") for j in range(microbatches)}
