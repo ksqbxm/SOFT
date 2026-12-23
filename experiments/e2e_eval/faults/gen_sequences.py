@@ -24,6 +24,26 @@ STREAMS = {
 }
 
 
+BURSTS = {64: "S8", 128: "S16", 256: "S32"}
+BURST_SHA256 = "bf979c56c70a57901f44a4284173369f3a4de90086f9146075d28984e05bfa39"
+
+
+def burst_trace(world, model):
+    """A single synchronized safe-point loss on a fixed set of physical nodes."""
+    raw = (FROZEN / "burst_v2.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != BURST_SHA256:
+        raise ValueError("changed burst contract")
+    doc = json.loads(raw)
+    if world not in BURSTS or model not in doc["models"]:
+        raise ValueError("unknown burst scale or model")
+    config = doc["scales"][str(world)]
+    name, = config["cases"]
+    if name != BURSTS[world]:
+        raise ValueError("unexpected burst size")
+    return dict(schema_version=3, sequence_id=name, world_size=world, model=model,
+                mtti_s=config["mtti_s"], events=doc["cases"][name])
+
+
 def generate_stream(name: str) -> dict:
     """Freeze one uniform draw and offset per event, independently of the layout."""
     import numpy as np
@@ -59,12 +79,18 @@ def map_fault(active_ranks, kind: str, u: float) -> list[int]:
     return list(range(selected * 8, selected * 8 + 8))
 
 
-def resolve_event(event: dict, active, alive, world_size: int) -> dict:
-    """Map a v2 draw without double counting previously failed ranks on the target node."""
+def resolve_event(event: dict, active, alive, world_size: int, *, burst=False) -> dict:
+    """Resolve a frozen draw or one physical burst against current training membership."""
     active, alive = set(active), set(alive)
     if not active <= alive <= set(range(world_size)) or world_size % GPUS_PER_NODE:
         raise ValueError("inconsistent physical membership")
-    targets = map_fault(active, event["kind"], event["u"])
+    if burst:
+        targets = event["target_ranks"]
+        if (event["fault_index"] != 1 or active != set(range(world_size)) or "u" in event
+                or targets != [8 + 32 * i + j for i in range(world_size // 64) for j in range(8)]):
+            raise ValueError("burst requires the fixed nodes and healthy initial membership")
+    else:
+        targets = map_fault(active, event["kind"], event["u"])
     failed = [r for r in targets if r in alive]
     lost = world_size - len(alive) + len(failed)
     return dict(event, target_ranks=targets, failed_ranks=failed,

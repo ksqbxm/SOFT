@@ -492,8 +492,8 @@ def main():
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--checked-run", action="store_true")
     args = parser.parse_args()
-    if set(args.only).intersection(("t0-8b", "t0-32b")) and args.world_size not in (128, 256):
-        parser.error("8B and 32B t0 require explicit --world-size 128 or 256")
+    if set(args.only).intersection(("t0-8b", "t0-32b")) and args.world_size is None:
+        parser.error("8B and 32B t0 require explicit --world-size 64, 128 or 256")
     if args.world_size is None:
         args.world_size = 256
     if "split64" in args.only and (args.only != ("split64",) or args.world_size != 64 or args.calibration_root):

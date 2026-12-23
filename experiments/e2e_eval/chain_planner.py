@@ -17,7 +17,7 @@ from unittest.mock import patch
 from .config import (CHAIN_SMOKE_MODEL, ENV, IMAGE, MODELS, RECOVERY_PROBE_ENV,
                      chain_hbm_profile, digest, layout, rank_mapping,
                      read_json, write_json)
-from .faults.gen_sequences import read_sequence, resolve_event
+from .faults.gen_sequences import burst_trace, read_sequence, resolve_event
 from .node0_evidence import checked_probe
 from .planner_cpu.nonuniform_parallel_groups import \
     _process_group_specs_by_namespace
@@ -140,7 +140,8 @@ def dp2_prior(library):
                 bandwidth_bytes_per_s=peak/exposed)
 
 
-def _select(source, victims, schema, args, library, memory, budget, recovery_limit_bytes):
+def _select(source, victims, schema, args, library, memory, budget, recovery_limit_bytes, *,
+            max_evaluations=engine.DEFAULT_MAX_EVALUATIONS):
     stack = engine._cold_start_stack(args, survivors=len(source.active_ranks) - len(victims))
     if library:
         stack, _ = engine._apply_calibration_overrides(
@@ -161,7 +162,7 @@ def _select(source, victims, schema, args, library, memory, budget, recovery_lim
             gbs=args.global_batch_size, mbs=args.micro_batch_size, qmodel=stack.qmodel, rmodel=stack.rmodel,
             hazard=stack.hazard, legal_tps=stack.legal_tps, bw_lb=stack.bw_lb, ranks_per_node=8,
             hbm_bytes_per_gpu=cap, stage_memory_bytes=memory, materialize_plan=False,
-            config=SearchConfig(budget_ms=math.inf, max_evaluations=engine.DEFAULT_MAX_EVALUATIONS,
+            config=SearchConfig(budget_ms=math.inf, max_evaluations=max_evaluations,
                                 global_uniform=getattr(args, "global_uniform", False),
                                 initial_pp=getattr(args, "initial_pp", 8),
                                 allow_node0_idle=getattr(args, "allow_node0_idle", False),
@@ -234,7 +235,14 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
            smoke: bool = False, global_uniform: bool | None = None, dp_sync=None) -> dict:
     """Walk one sequence. A failure closes only this path. No later event is silently removed."""
     v2 = global_uniform is not None
-    if smoke:
+    burst = sequence.get("schema_version") == 3
+    if burst:
+        world = sequence["world_size"]
+        if (not v2 or smoke or sequence != burst_trace(world, model) or mtti != sequence["mtti_s"]
+                or library.get("model_name") != model or not dp_sync or dp_sync.get("model", "14b") != model
+                or dp_sync.get("dp") != world // 32):
+            raise ValueError("burst requires the frozen trace and matching calibration")
+    elif smoke:
         if model != "14b" or pp != 2 or library:
             raise ValueError("expected scaled 14B smoke without library")
     elif v2 and model != "14b":
@@ -271,7 +279,7 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
                 calibration_digest=digest(library) if library else None,
                 provenance=library.get("provenance", {"all_costs": "prior"}),
                 model_fingerprint=engine._model_fingerprint(args), param_schema_digest=param_schema_digest(schema),
-                offline_evaluation_cap=engine.DEFAULT_MAX_EVALUATIONS, offline_deadline_ms=None)
+                offline_evaluation_cap=25000 if burst else engine.DEFAULT_MAX_EVALUATIONS, offline_deadline_ms=None)
     if model == "32b" and not v2:
         path["prediction_reliability"] = "unreliable_uncalibrated_32b"
         path["hardware_bytes"] = P3_HARDWARE_BYTES
@@ -298,15 +306,15 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
                     padded_vocab_size=args.padded_vocab_size, Q0=gbs/initial.qmodel.t_hat(source),
                     rank_mapping=rank_mapping(path["initial_layout"], sequence["world_size"]))
     alive = set(source.active_ranks)
-    stream = sequence.get("schema_version") == 2
+    stream = burst or sequence.get("schema_version") == 2
     if stream:
-        path["fault_stream_version"] = 2
+        path["fault_stream_version"] = sequence["schema_version"]
     for event in sequence["events"]:
         if stream:
             if source is None:
                 events.append(dict(event, status="not_run", feasible=None, optimality_gap=None))
                 continue
-            event = resolve_event(event, source.active_ranks, alive, sequence["world_size"])
+            event = resolve_event(event, source.active_ranks, alive, sequence["world_size"], burst=burst)
         failed = set(event["failed_ranks"])
         if not failed or not failed <= alive:
             raise ValueError("invalid or repeated physical failure")
@@ -331,7 +339,8 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
             args.force_uniform_pp = 1 if event["fault_index"] == 1 else None
             row["force_uniform_pp"] = args.force_uniform_pp
         target, fields = _select(source, victims, schema, args, library, estimator, budget,
-                                 path.get("recovery_limit_bytes", math.inf))
+                                 path.get("recovery_limit_bytes", math.inf),
+                                 max_evaluations=path["offline_evaluation_cap"])
         row.update(fields, feasible=target is not None)
         if target is None:
             row.update(proven_optimal=False, stop_reason=fields["status"])

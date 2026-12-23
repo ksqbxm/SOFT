@@ -225,8 +225,8 @@ def snapshot_dir(spec):
 
 
 def chain_model(name: str, world: int) -> dict:
-    """TP4 × PP8, with model controls at 128 and 256 GPUs. chain_spec restricts fault runs."""
-    if world not in LR_DECAY_ITERS or (name != "14b" and world not in (128, 256)):
+    """TP4 × PP8 for t0 and validated chain tables."""
+    if world not in LR_DECAY_ITERS or name not in MODELS:
         raise ValueError("wrong no-fault model or device count")
     return dict(MODELS[name], tp=4, pp=8)
 
@@ -310,10 +310,25 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
     smoke = table["sequence_id"] == "smoke"
     name = table["sequence_id"]
     model = table.get("model", "14b")
-    if model != "14b" and (model not in ("8b", "32b") or name != "A-11-w128"):
+    if __package__:
+        from .faults.gen_sequences import BURST_SHA256, BURSTS, burst_trace
+    else:
+        from faults.gen_sequences import BURST_SHA256, BURSTS, burst_trace
+
+    burst = name in BURSTS.values()
+    if burst:
+        trace = burst_trace(table["world_size"], model)
+        expected, = trace["events"]
+        if (trace["sequence_id"] != name or table.get("fault_stream_version") != 3
+                or table.get("sequence_sha256") != BURST_SHA256 or len(table["events"]) != 1
+                or table["events"][0]["failed_ranks"] != expected["target_ranks"]
+                or any(table["events"][0].get(k) != v for k, v in expected.items())):
+            raise ValueError("wrong physical burst")
+    elif model != "14b" and (model not in ("8b", "32b") or name != "A-11-w128"):
         raise ValueError("model controls require A-11-w128")
     scale = {f"T4-{n}": n for n in LR_DECAY_ITERS}
     multi = {f"{family}-11-w{n}": n for n in (64, 128) for family in ("A", "B")}
+    multi.update({case: n for n, case in BURSTS.items()})
     world = 16 if smoke else scale.get(name, multi.get(name, 256))
     dims = dict(CHAIN_SMOKE_MODEL) if smoke else chain_model(model, world)
     gbs = 256 if smoke else 1024 if name in scale else 4 * world

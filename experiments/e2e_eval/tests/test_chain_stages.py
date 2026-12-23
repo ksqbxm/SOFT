@@ -52,7 +52,7 @@ def test_controller_matrix(tmp_path):
 
 
 @pytest.mark.parametrize("model", ["8b", "32b"])
-@pytest.mark.parametrize("world", [128, 256])
+@pytest.mark.parametrize("world", [64, 128, 256])
 def test_t0_model_controls(tmp_path, model, world):
     from experiments.e2e_eval import shared_samples
 
@@ -72,6 +72,7 @@ def test_t0_model_controls(tmp_path, model, world):
     assert shared_samples.applies(spec)
     assert not shared_samples.applies(dict(spec, gbs=4 * world + 1))
     assert shared_samples.applies(dict(spec, mode="chain")) == (world == 128)
+    assert shared_samples.applies(dict(spec, mode="chain", case_id=f"S{world//8}"))
     expected_env = dict(config.ENV, NCCL_MAX_NCHANNELS="16") if world == 256 else config.ENV
     assert spec["env"] == expected_env
     assert run["result"]["environment"].get("NCCL_MAX_NCHANNELS") == expected_env.get("NCCL_MAX_NCHANNELS")
@@ -81,10 +82,10 @@ def test_t0_model_controls(tmp_path, model, world):
     replicas = config.read_json(path.with_name("layout.json"))["replicas"]
     assert len(replicas) == dp and all(r["num_microbatches"] == 128 for r in replicas)
     assert replicas[0]["stages"][-1]["layers"][1] == config.MODELS[model]["layers"]
-    for key, value in (("make-vocab-size-divisible-by", str(1024 // tp)), ("lr-decay-iters", "164" if world == 128 else "308"),
+    for key, value in (("make-vocab-size-divisible-by", str(1024 // tp)), ("lr-decay-iters", str(config.LR_DECAY_ITERS[world])),
                        ("nonuniform-overlap-grad-reduce", "off"), ("recompute-granularity", "full")):
         assert args[args.index("--" + key) + 1] == value
-    for change in (dict(world_size=64), dict(model_name="14b"), dict(recompute=False), dict(faults=[1])):
+    for change in (dict(world_size=32), dict(model_name="14b"), dict(recompute=False), dict(faults=[1])):
         with pytest.raises(ValueError):
             config.validate_spec(dict(spec, **change))
 
@@ -122,7 +123,7 @@ def test_t0_14b_plan(tmp_path):
 
 
 @pytest.mark.parametrize("mode,world", [
-    ("p3-pp8", 256), ("t0-14b", 256), ("t0-8b", 128), ("t0-32b", 128), ("t0-8b", 256), ("t0-32b", 256),
+    ("p3-pp8", 256), ("t0-14b", 256), ("t0-8b", 64), ("t0-32b", 64), ("t0-8b", 128), ("t0-32b", 128), ("t0-8b", 256), ("t0-32b", 256),
 ])
 def test_p3_memory_requires_all_ranks_and_steps(tmp_path, mode, world):
     folder = tmp_path / "measurements"

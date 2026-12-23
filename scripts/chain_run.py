@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from experiments.e2e_eval.config import (chain_spec, digest, read_json,
                                          source_identity, write_json)
 from experiments.e2e_eval.dp_exposure import validate_dp_sync
-from experiments.e2e_eval.faults.gen_sequences import V2, read_sequence
+from experiments.e2e_eval.faults.gen_sequences import BURSTS, V2, read_sequence
 from experiments.e2e_eval.shared_samples import CACHE, sha
 from experiments.e2e_eval.store_launch import check_exchange
 from scripts import batch4_cluster as batch
@@ -130,18 +130,20 @@ def measure(suite, label, table, library, *, defer_package=False):
         print("Verified cross-job smoke", flush=True)
 
 
-def fast_paths(suite, library, smoke, *, scale=False, dp_sync=None, world_size=256, model="14b"):
+def fast_paths(suite, library, smoke, *, scale=False, burst=False, dp_sync=None, world_size=256, model="14b"):
     """Use isolated CPU workers, one per decision path."""
     out = suite.root / "report"
     suite.step(1, suite.root / "imports.log", "scripts/cpu_import_smoke.py", "chain", env=CPU_ENV, timeout=300)
     extra = ("--node0-verified", PROBE) + (("--smoke",) if smoke else ("--library", library, "--dp-sync", dp_sync))
+    if burst:
+        extra += ("--burst",)
     if scale:
         extra += ("--scale",)
     if not (smoke or scale):
         extra += ("--world-size", str(world_size))
     if model != "14b":
         extra += ("--model", model)
-    expected_paths, expected_events = ((1, 16) if model != "14b" else (3, 3) if scale else (1, 2) if smoke else
+    expected_paths, expected_events = ((1, 1) if burst else (1, 16) if model != "14b" else (3, 3) if scale else (1, 2) if smoke else
                                        (len(WORLD_PATHS[world_size]), {64: 13, 128: 25, 256: 114}[world_size]))
     suite.step(1, suite.root / "t3.log", "scripts/t3_fast.py", "--output", out, *extra,
                cpus=None if smoke else expected_paths, env=CPU_ENV, timeout=3600)
@@ -152,7 +154,8 @@ def fast_paths(suite, library, smoke, *, scale=False, dp_sync=None, world_size=2
                 or summary["path_count"] != expected_paths):
             raise ValueError(f"incomplete or blocked paths: {out}")
         if not smoke and not scale:
-            for name in (WORLD_PATHS[world_size] if model == "14b" else ("A-11-w128",)):
+            names = WORLD_PATHS[world_size] if model == "14b" else ("A-11-w128",)
+            for name in ((BURSTS[world_size],) if burst else names):
                 load_path(out, name, WORLD_MTTI[world_size], library)
             package(suite.root, ["report", "source.json", "inputs.json", "steps.json"])
             print("T3", out, "seconds", summary.get("elapsed_s"), flush=True)
@@ -230,6 +233,7 @@ def main():
     parser.add_argument("--smoke", type=Path, help="successful two-node smoke output")
     parser.add_argument("--world-size", type=int, choices=WORLD_PATHS, default=256)
     selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--burst", action="store_true", help="one synchronized physical loss at step 21")
     selection.add_argument("--only", choices=sum(WORLD_PATHS.values(), ()))
     selection.add_argument("--group", type=int, choices=(1, 2), help="256-card group 1 (A-11/B-11) or 2 (A-22/A-33)")
     parser.add_argument("--model", choices=("8b", "14b", "32b"), default="14b")
@@ -239,7 +243,9 @@ def main():
     parser.add_argument("--split-smoke", action="store_true", help="force one node from each of two jobs")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    if args.model != "14b" and (args.world_size != 128 or args.phase not in ("t3", "main")
+    if args.burst and args.phase not in ("t3", "main"):
+        parser.error("--burst is only for t3 and main")
+    if not args.burst and args.model != "14b" and (args.world_size != 128 or args.phase not in ("t3", "main")
                                 or (args.phase == "main" and args.only != "A-11-w128")):
         parser.error("model controls require 128-card T3 or main --only A-11-w128")
     if args.world_size != 256 and args.phase not in ("t3", "main"):
@@ -265,6 +271,8 @@ def main():
         if not args.paths:
             parser.error("supply the new T3 --paths")
         inputs = read_json(args.paths.parent / "inputs.json")
+        if inputs.get("burst", False) != args.burst:
+            parser.error("T3 and measurement must use the same --burst setting")
         if inputs.get("model", "14b") != args.model:
             parser.error("T3 model does not match --model")
         args.library = Path(inputs["library"])
@@ -291,7 +299,11 @@ def main():
                 or read_json(proof / "shared_samples.json")["cache_sha256"] != sha(CACHE / "cache.json")
                 or read_json(proof / "provenance.json")["source"]["commit"] != source_identity()["commit"]):
             raise ValueError("two-node smoke did not validate this cache and commit")
-        tables = chain_jobs(args.paths, args.library, args.only, args.world_size, args.group)
+        if args.burst:
+            case = BURSTS[args.world_size]
+            tables = {case: load_path(args.paths, case, WORLD_MTTI[args.world_size], args.library)}
+        else:
+            tables = chain_jobs(args.paths, args.library, args.only, args.world_size, args.group)
         if any(table["model"] != args.model for table in tables.values()):
             raise ValueError("T3 decision table model differs from --model")
     if supplement:
@@ -316,13 +328,15 @@ def main():
         margin_minutes=args.margin_minutes, split_smoke=args.split_smoke, t0_source=t0_source))
     if args.phase != "smoke":
         inputs = dict(library=str(args.library), node0_verified=str(PROBE), dp_sync=str(args.dp_sync))
+        if args.burst:
+            inputs["burst"] = True
         if args.model != "14b":
             inputs["model"] = args.model
         if args.paths:
             inputs["paths"] = str(args.paths)
         write_json(suite.root / "inputs.json", inputs)
     if args.phase in ("t3", "smoke", "t4"):
-        out = fast_paths(suite, args.library, args.phase == "smoke", scale=args.phase == "t4",
+        out = fast_paths(suite, args.library, args.phase == "smoke", scale=args.phase == "t4", burst=args.burst,
                          dp_sync=args.dp_sync, world_size=args.world_size, model=args.model)
         if args.phase == "t3" or args.dry_run:
             return

@@ -14,12 +14,14 @@ from pathlib import Path
 if __package__:
     from .config import digest, parse_json, rank_mapping, read_json, write_json
     from .dp_exposure import exposure
-    from .faults.gen_sequences import V2, read_sequence, resolve_event
+    from .faults.gen_sequences import (BURST_SHA256, V2, burst_trace,
+                                       read_sequence, resolve_event)
     from .shared_samples import COUNT, GBS, VOCAB, committed_rows, verify_batch
 else:
     from config import digest, parse_json, rank_mapping, read_json, write_json
     from dp_exposure import exposure
-    from faults.gen_sequences import V2, read_sequence, resolve_event
+    from faults.gen_sequences import (BURST_SHA256, V2, burst_trace,
+                                      read_sequence, resolve_event)
     from shared_samples import COUNT, GBS, VOCAB, committed_rows, verify_batch
 
 
@@ -312,7 +314,7 @@ def _measure(summary, run, table, errors):
         window = []
         for i in range(begin, end):
             step = _step(i, commits[i], ranks, gbs, receipt["batch_sha256"], clock, layout)
-            if table.get("fault_stream_version") == 2:
+            if table.get("fault_stream_version") in (2, 3):
                 step.update(active_count=len(ranks), idle_count=summary["world_size"]-lost-len(ranks))
             summary["steps"].append(step)
             window.append(step)
@@ -466,7 +468,14 @@ def validate(report: dict) -> None:
         _check(not timed and report.get("fault_stream_version") == 2
                and (report["world_size"], report["sequence_id"], len(faults))
                in ((16, "smoke", 1), (64, "A-11-w64", 3)), "summary differs from the registered kill stream")
-    if report.get("fault_stream_version") == 2:
+    burst = report.get("fault_stream_version") == 3
+    if burst:
+        trace = burst_trace(report["world_size"], report["model"])
+        stream = trace["events"]
+        _check(not timed and len(faults) == 1 and report["sequence_id"] == trace["sequence_id"]
+               and report["mtti_s"] == trace["mtti_s"] and report["sequence_sha256"] == BURST_SHA256,
+               "wrong burst contract")
+    elif report.get("fault_stream_version") == 2:
         path = V2 / (report["sequence_id"] + ".json")
         stream = read_sequence(path)["events"]
         if kill:
@@ -475,7 +484,7 @@ def validate(report: dict) -> None:
                "wrong frozen stream")
     for k, event in enumerate(faults, 1):
         if stream:
-            resolved = resolve_event(stream[k-1], active, alive, report["world_size"])
+            resolved = resolve_event(stream[k-1], active, alive, report["world_size"], burst=burst)
             _check(all(event[key] == value for key, value in resolved.items())
                    and event["dp"] == len(event["layout"]["replicas"])
                    and not event["zero_copies"] and event["min_copies"] >= 1,
@@ -570,8 +579,8 @@ def _build(run, table, failure=None):
         location = read_json(provenance).get("placement")
         if location:
             report["placement"] = location
-    if table.get("fault_stream_version") == 2:
-        report["fault_stream_version"] = 2
+    if table.get("fault_stream_version") in (2, 3):
+        report["fault_stream_version"] = table["fault_stream_version"]
     if table["gbs"] != GBS:
         report.update(padded_vocab_size=table.get("padded_vocab_size"), rank_mapping=table.get("rank_mapping"),
                       sample_cycle=COUNT)
