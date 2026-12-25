@@ -18,6 +18,9 @@ def applies(spec):
     """Model controls use the same immutable Qwen3 token rows as 14B."""
     if spec["method"] != "soft":
         return False
+    if spec.get("supplement_case"):
+        return (spec["model_name"] in ("8b", "14b", "32b") and spec["world_size"] in (56, 64, 128)
+                and spec["mode"] in ("t0-" + spec["model_name"], "chain") and cyclic_samples(spec))
     if spec["model_name"] != "14b":
         world, mode = spec.get("world_size"), spec.get("mode")
         return (spec["model_name"] in ("8b", "32b") and world in (64, 128, 256)

@@ -214,6 +214,10 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
     if spec.get("mode") == "chain":
         from chain_observer import ChainObserver
 
+        if spec.get("supplement_case"):
+            from experiments.e2e_eval.supplement_soft import (
+                observe_weighting, transfer_payload)
+
         chain = ChainObserver(spec, recorder, space)
         recorder.external_budget = chain.table.get("recovery_external_bytes")
     elif t0 and "world_size" in spec:
@@ -383,6 +387,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         samples = []
         bound.arguments["forward_step_func"] = observe_forward(bound.arguments["forward_step_func"], samples)
         dp_step = measure_dp and iteration < 20
+        weighting = None
         if chain or dp_step:
             state = bound.arguments.get("recovery_step_state")
             if chain:
@@ -401,7 +406,12 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                     origin = torch.cuda.Event(enable_timing=True)
                     origin.record()
             try:
-                result = original(*bound.args, **bound.kwargs)
+                if chain and spec.get("supplement_case") and iteration in (0, 20):
+                    model = bound.arguments["model"]
+                    with observe_weighting(model, space["get_model_config"](model[0]), spec["gbs"]) as weighting:
+                        result = original(*bound.args, **bound.kwargs)
+                else:
+                    result = original(*bound.args, **bound.kwargs)
             finally:
                 if restore_sync:
                     restore_sync()
@@ -421,6 +431,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                                recovery=recovery, skipped=bool(result[1]))
         recorder.emit("step_end", **pending["step"])
         pending["step"]["samples"] = samples
+        if weighting is not None:
+            pending["step"]["gradient_weighting"] = weighting
         if cyclic:
             pending["step"].update(padded_vocab_size=effective.padded_vocab_size, rank_location=location)
         if dp_step:
@@ -558,6 +570,8 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         def transfer(handle, *args, **kwargs):
             launch_wall_ns = time.time_ns()
             start = time.perf_counter()
+            if spec.get("supplement_case"):
+                previous_classes = set(handle.launched_source_classes)
             if chain:
                 phase = "intra" if handle.launched_source_classes else "donor"
                 record_hbm(recorder, phase + "_begin", pending["fault_iteration"] + 1)
@@ -572,10 +586,15 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                 if chain:
                     record_hbm(recorder, phase + "_drained", pending["fault_iteration"] + 1)
                     if getattr(handle, "bounded_waves", False):
+                        payload = {}
+                        if spec.get("supplement_case"):
+                            observed = time.perf_counter()
+                            payload = transfer_payload(handle, handle.launched_source_classes - previous_classes)
+                            payload["observation_s"] = time.perf_counter() - observed
                         recorder.emit("recovery_waves", phase=phase, iteration=pending["fault_iteration"] + 1,
                                       drained_waves=handle.drained_waves, max_staging_bytes=handle.max_staging_bytes,
                                       reused_self_bytes=handle.reused_self_bytes, retire_source=handle.retire_source,
-                                      remaining_source_keys=len(handle.local_source_tensors))
+                                      remaining_source_keys=len(handle.local_source_tensors), **payload)
                 recorder.emit(
                     "transfer_end", iteration=pending["fault_iteration"], duration_s=time.perf_counter() - start,
                     local_work=getattr(handle, "phase_has_local_work", True), launch_wall_ns=launch_wall_ns,

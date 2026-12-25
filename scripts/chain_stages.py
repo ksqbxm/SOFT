@@ -53,6 +53,12 @@ def _no_fault_report(run, spec, report, steps):
         card["reserved_headroom_36_gib"] = 36 - card["peak_reserved_bytes"] / GIB
     if spec["mode"] in ("reference-14b", "loss116-14b"):
         return
+    if "supplement_case" in spec:
+        from experiments.e2e_eval.supplement_soft import \
+            calibrate_supplement_dp
+
+        report["dp_sync"] = calibrate_supplement_dp(spec, report, commits)
+        return
     sync = calibrate_dp(commits, world, model=report["model"], commit=source["commit"],
                         cache_sha256=receipt["cache_sha256"],
                         rank_mapping=contract["rank_mapping"], execution_contract_digest=digest(contract))
@@ -100,7 +106,11 @@ def memory_report(run: Path) -> dict:
     shared = spec["mode"] in CHAIN_NO_FAULT
     world, count = spec["world_size"], spec["train_iters"]
     model = T0_MODELS.get(spec["mode"], "14b" if shared else "32b")
-    tp, gbs = (chain_model(model, world)["tp"], 4 * world) if shared else (8, 128)
+    if "supplement_case" in spec:
+        tp, pp = spec["model"]["tp"], spec["model"]["pp"]
+        gbs = 128 * (world // (tp * pp))
+    else:
+        tp, gbs = (chain_model(model, world)["tp"], 4 * world) if shared else (8, 128)
     dp = world // (tp * pp)
     _, expected_count, _ = run_window(spec["mode"], "no_fault", world)
     if spec["gbs"] != gbs or count != expected_count:

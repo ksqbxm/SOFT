@@ -16,6 +16,7 @@ def chain_hbm_profile(world):
     """Use the original allocation size, never the shrinking count of survivors."""
     reserve, source, observed = {
         16: (10, "2a29498-smoke-tp4-pp2", [7.556640625, 6.133, 7.469]),
+        56: (10, "supplement-64-card-prior", []),
         64: (10, "2a29498-split64-commit", [6, 7.45703125, 28.24]),
         128: (10, "2a29498-w128-A11-faults1-11", [7.751953125, 20.96, 31.5, 32.456]),
         256: (10, "8e4e1f3-w256-A11-faults1-17", [7.705078125, 36.8]),
@@ -307,6 +308,10 @@ def _kill_plan(run, table):
 
 def chain_spec(run: Path, table: dict, library: Path) -> dict:
     """Derive an elastic schedule. Iterations here are lower bounds before CV extensions."""
+    if "supplement_case" in table:
+        from experiments.e2e_eval.supplement_soft import supplement_spec
+
+        return supplement_spec(table["supplement_case"], run, table, library)
     smoke = table["sequence_id"] == "smoke"
     name = table["sequence_id"]
     model = table.get("model", "14b")
@@ -390,6 +395,12 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
         table = read_json(run / "table.json")
         if spec != chain_spec(run, table, Path(spec["recovery_calibration_root"])):
             raise ValueError("chain spec differs from its frozen table")
+        return
+    if "supplement_case" in spec:
+        from experiments.e2e_eval.supplement_soft import supplement_spec
+
+        if spec != supplement_spec(spec["supplement_case"], external_dir(spec["output_dir"])):
+            raise ValueError("supplement t0 differs from its fixed configuration")
         return
     atomic = spec["mode"] == ATOMIC
     m, world = spec["model"], spec["world_size"]
@@ -511,7 +522,8 @@ def contract(spec: dict) -> dict:
                         steady_window=[atomic_window(spec["case_id"], i) for i in range(len(spec["faults"]) + 1)])
     if spec["mode"] in ("chain", *CHAIN_NO_FAULT):
         special = spec["case_id"] in ("smoke", "A-11-short") or spec["case_id"].startswith("T4-")
-        workload["lr_decay_iters"] = spec["train_iters"] if special else LR_DECAY_ITERS[spec["world_size"]]
+        scale = 64 if spec.get("supplement_case") and spec["world_size"] == 56 else spec["world_size"]
+        workload["lr_decay_iters"] = spec["train_iters"] if special else LR_DECAY_ITERS[scale]
         raw = layout(spec["model"], spec["world_size"], ranges=spec["initial_layer_ranges"], gbs=spec["gbs"])
         workload.update(padded_vocab_size=152576, rank_mapping=rank_mapping(raw, spec["world_size"]),
                         initial_layout=raw, sample_cycle=192000, measurement_semantics="soft-chain-v2")
@@ -643,7 +655,8 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
     if spec["recompute"]:
         args += ["--recompute-granularity", "full", "--recompute-method", "uniform", "--recompute-num-layers", "1"]
     if spec["mode"] in ("chain", *CHAIN_NO_FAULT):
-        args += ["--make-vocab-size-divisible-by", "256", "--lr-decay-iters", str(spec["contract"]["lr_decay_iters"])]
+        divisor = 1024 // m["tp"] if spec.get("supplement_case") else 256
+        args += ["--make-vocab-size-divisible-by", str(divisor), "--lr-decay-iters", str(spec["contract"]["lr_decay_iters"])]
     if spec["mode"] == ATOMIC:
         args += ["--lr-decay-iters", "18"]
     if spec["method"] == "soft":
@@ -698,9 +711,10 @@ def validate_train_argv(spec: dict, args: list[str]) -> None:
                 != [decay, str(spec["contract"]["lr_decay_iters"])]):
             raise ValueError("learning rate schedule differs from the scale contract")
         flag = "--make-vocab-size-divisible-by"
-        if (options.count(flag) != 1 or args[options.index(flag):options.index(flag)+2] != [flag, "256"]
+        divisor = 1024 // spec["model"]["tp"] if spec.get("supplement_case") else 256
+        if (options.count(flag) != 1 or args[options.index(flag):options.index(flag)+2] != [flag, str(divisor)]
                 or "--padded-vocab-size" in options or spec["contract"]["padded_vocab_size"] != 152576):
-            raise ValueError("TP4 requires fixed padded vocabulary 152576")
+            raise ValueError("chain requires fixed padded vocabulary 152576")
     overlap_option = "--nonuniform-overlap-grad-reduce"
     formal = spec["mode"] != "smoke"
     if spec["mode"] in P3_MODES:

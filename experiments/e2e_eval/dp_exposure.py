@@ -15,9 +15,11 @@ def _contract(world):
     return dict(schema=f"soft-dp{dp}-v1", tp=4, pp=8, dp=dp, gbs=4 * world, padded_vocab_size=152576)
 
 
-def _reduce(samples, sizes, bandwidth):
+def _reduce(samples, sizes, bandwidth, *, dp=None):
     world = len(sizes)
-    if world not in (64, 128, 256) or any(type(n) is not int or n <= 0 for n in sizes):
+    if dp is None:
+        dp = _contract(world)["dp"]
+    if dp < 2 or world % dp or any(type(n) is not int or n <= 0 for n in sizes):
         raise ValueError("invalid DP gradient byte counts")
     if [row["iteration"] for row in samples] != list(_STEPS):
         raise ValueError("DP evidence must cover steps 1..20")
@@ -27,7 +29,6 @@ def _reduce(samples, sizes, bandwidth):
                 or row["exposed_s"] != done - ready
                 or any(row[key] not in range(world) for key in ("ready_rank", "done_rank"))):
             raise ValueError(f"invalid DP exposure at step {row['iteration']}")
-    dp = world // 32
     size = max(sizes)
     traffic = size * 2 * (dp - 1) / dp
     observed = statistics.median(row["exposed_s"] for row in samples if row["iteration"] in _WINDOW)
@@ -45,7 +46,7 @@ def _reduce(samples, sizes, bandwidth):
     return result
 
 
-def exposure(commits, world, bandwidth=None):
+def exposure(commits, world, bandwidth=None, *, dp=None):
     """Subtract the last ready from the last done, using local offsets from step start."""
     samples, sizes = [], None
     for i in _STEPS:
@@ -66,7 +67,7 @@ def exposure(commits, world, bandwidth=None):
         ready, done = rows[ready_rank]["ready_s"], rows[done_rank]["done_s"]
         samples.append(dict(iteration=i, ready_rank=ready_rank, done_rank=done_rank,
                             ready_s=ready, done_s=done, exposed_s=done - ready))
-    return _reduce(samples, sizes, bandwidth)
+    return _reduce(samples, sizes, bandwidth, dp=dp)
 
 
 def validate_dp_sync(record, world=None, *, model="14b"):
