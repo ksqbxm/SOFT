@@ -135,6 +135,7 @@ def main():
     parser.add_argument("case", choices=CASES)
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--smoke", type=Path)
+    parser.add_argument("--paired-soft", type=Path, help="prefer the hosts of a completed matching SOFT arm")
     parser.add_argument("--output", required=True, help="fresh soft_supp_ name under e2e_runs")
     parser.add_argument("--dry-run", action="store_true")
     batch.allocation_pool.add_options(parser)
@@ -143,6 +144,14 @@ def main():
         parser.error("expected a fresh soft_supp_ basename")
     case = CASES[args.case]
     identity = source_identity()
+    reference = None
+    if args.paired_soft:
+        peer = read_json(args.paired_soft / "pairing.json")
+        if (args.arm != "ckpt" or peer["arm"] != "soft" or peer["contract"] != contract(case)
+                or peer["source"]["commit"] != identity["commit"] or peer["dry_run"]
+                or read_json(args.paired_soft / "completed.json")["status"] != "ok"):
+            raise ValueError("placement reference must be the matching completed SOFT run")
+        reference = args.paired_soft / "pairing.json"
     if not args.dry_run:
         if not args.smoke or identity["dirty"]:
             parser.error("require --smoke and clean worktree")
@@ -160,7 +169,7 @@ def main():
         output=batch.RUNS / args.output, dry_run=args.dry_run, jobid=jobs[0], nodelist=None,
         only=("supplement",), jobs=jobs, exclude_nodes=sorted(set(args.exclude_nodes + ["a14r4n15"])),
         estimate_minutes=args.estimate_minutes or minutes, margin_minutes=args.margin_minutes,
-        t0_source=None, world_size=case.world))
+        t0_source=reference, world_size=case.world))
     spec = contract(case)
     write_json(suite.root / "pairing.json", dict(contract=spec, digest=digest(spec), arm=args.arm,
                                                   source=identity, dry_run=suite.dry, nodes=suite.nodes))
