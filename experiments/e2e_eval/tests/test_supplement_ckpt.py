@@ -77,9 +77,25 @@ def _streams(plan, phase):
                           sampled_main_m_v_sha256=str(rank % width), duration_s=.01)])
         if phase == "prefix":
             rows.append(dict(event="fault", iteration=21, victim=rank in plan["victims"],
-                             injection_s=181., start_s=180.))
+                             injection_s=186.25, start_s=185.25, timer_start_s=185.25,
+                             prefix_microbatches=25, reference_step_s=4., safe_point_s=186.5,
+                             partial_samples=[[5120 + location[0] + j * dp, 2048, "x"]
+                                              for j in range(25)] if location[1:] == [0, 0] else []))
         data.append(rows)
     return data, hashes
+
+
+def test_interrupted_native_prefix(tmp_path):
+    plan = _plan(tmp_path)
+    streams, hashes = _streams(plan, "prefix")
+    rows = native._validate(plan, "prefix", streams, hashes)
+    assert rows[-1]["discarded_batch_sha256"] == native.cfg.digest([[5120+i, 2048, "x"] for i in range(50)])
+    streams[0][-1]["partial_samples"][0][0] += 2
+    with pytest.raises(ValueError, match="sample prefix"):
+        native._validate(plan, "prefix", streams, hashes)
+    streams[0][-1]["injection_s"] = 185.26
+    with pytest.raises(ValueError, match="timer"):
+        native._validate(plan, "prefix", streams, hashes)
 
 
 def test_counters_strided_witness_and_restart_clock(tmp_path):
@@ -186,7 +202,8 @@ def test_controller_full_prefix_hot_half(tmp_path, monkeypatch):
 
     suite = FakeSuite()
     result = native.run_pair(suite, case, tmp_path, tmp_path)
-    assert result["status"] == "ok" and result["hot"]["r_wall_s"] == result["half"]["r_wall_s"] == 53.
+    assert result["status"] == "ok" and result["hot"]["r_wall_s"] == result["half"]["r_wall_s"] == 47.75
+    assert result["prefix"]["prefix_s"] == 1.25  # includes 250 ms after save, excludes the 5 s save
     assert result["prefix"]["controller_checks_s"] == 2
     assert result["hot"]["excluded_between_launches_s"] == 0
     assert result["half"]["excluded_between_launches_s"] == 200

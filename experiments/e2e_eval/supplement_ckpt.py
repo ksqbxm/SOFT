@@ -136,6 +136,19 @@ def _validate(plan, phase, streams, hashes):
             raise ValueError("restart did not load iteration 20")
     inputs = [r for r, (_, stage, tp) in enumerate(plan["rank_mapping"][:len(streams)])
               if stage == tp == 0]
+    # Check the exact uncommitted prefix against BOTH complete replayed batches.
+    dp = len(plan["initial_layout"]["replicas"])
+    count = max(1, int(gbs // dp * plan["offset"]))
+    if phase == "prefix":
+        cuts = [_one(stream, "fault") for stream in streams]
+        if any(f["prefix_microbatches"] != count or
+               not (f["timer_start_s"] + f["reference_step_s"] * plan["offset"] - .001
+                    <= f["injection_s"] <= f["safe_point_s"]) for f in cuts):
+            raise ValueError("unexpected checkpoint timer or cut")
+        partial = [s for group in zip(*(cuts[r]["partial_samples"] for r in inputs), strict=True) for s in group]
+        if [s[0] for s in partial] != list(range(20 * gbs, 20 * gbs + count * dp)):
+            raise ValueError("wrong interrupted sample prefix")
+        primary[-1]["discarded_batch_sha256"] = cfg.digest(partial)
     for i, row in enumerate(primary):
         # Native single-pass sampler is strided across DP. Interleave, don't sort.
         batches = [commits[r][i]["samples"] for r in inputs]
@@ -144,6 +157,8 @@ def _validate(plan, phase, streams, hashes):
         if not losses:
             raise ValueError("no native training loss")
         row["batch_sha256"] = cache.verify_batch(samples, row["iteration"], gbs, hashes)
+        if row["iteration"] == 21:
+            row["replayed_prefix_sha256"] = cfg.digest(samples[:count * dp])
         row["loss"] = losses[0]
     return [{k: v for k, v in r.items() if k != "samples"} for r in primary]
 
@@ -209,13 +224,20 @@ def run_pair(suite, case, directory: Path, samples: Path) -> dict:
                 cfg.write_json(directory / "checkpoint_manifest.json", manifest)
                 clock = streams[plan["clock_physical_rank"]]
                 fault = _one(clock, "fault")
+                save_s = _one(clock, "save")["duration_s"]
+                # Use the same commit-to-signal boundary as SOFT. The step-20
+                # synchronous save is charged separately by the period model.
+                prefix_s = fault["injection_s"] - steps[-1]["end_s"] - save_s
+                if not 0 < fault["injection_s"] - fault["start_s"] <= prefix_s or save_s <= 0:
+                    raise ValueError("inconsistent checkpoint, commit or fault clock")
                 result["prefix"] = dict(
                     q0=plan["gbs"] / median([r["duration_s"] for r in steps[3:]]),
-                    save_s=_one(clock, "save")["duration_s"], fault=fault,
-                    prefix_s=fault["injection_s"] - fault["start_s"], steps=steps,
+                    save_s=save_s, fault=fault, prefix_s=prefix_s, steps=steps,
                     boot=clock[0]["boot"], node=clock[0]["node"], **_audit(streams, plan))
                 result["checkpoint_bytes"] = manifest["bytes"]
             else:
+                if steps[0]["replayed_prefix_sha256"] != result["prefix"]["steps"][-1]["discarded_batch_sha256"]:
+                    raise ValueError(f"{phase} did not replay the interrupted sample prefix")
                 if _manifest(plan) != manifest:
                     raise ValueError("checkpoint shards changed across native restarts")
                 if phase == "hot":
