@@ -13,7 +13,9 @@ from experiments.e2e_eval.config import (CONTROL_PATH, chain_model, chain_spec,
                                          contract, digest, read_json,
                                          source_identity, write_json)
 from experiments.e2e_eval.dp_exposure import validate_dp_sync
-from experiments.e2e_eval.faults.gen_sequences import BURSTS, V2, read_sequence
+from experiments.e2e_eval.faults.gen_sequences import (BURST_NAMES, BURSTS, V2,
+                                                       burst_trace,
+                                                       read_sequence)
 from experiments.e2e_eval.shared_samples import CACHE, sha
 from experiments.e2e_eval.store_launch import check_exchange
 from scripts import batch4_cluster as batch
@@ -22,7 +24,7 @@ from scripts.chain_stages import CPU_ENV, failure_excerpt
 from scripts.t3_fast import SCALE, WORLD_MTTI, WORLD_PATHS, load_path
 
 RUNS = batch.RUNS
-# Archived 14B DP2 and the two standard-model t0 runs from the burst study.
+# Archived 14B DP2 and the matching 64/128-GPU t0 runs from the burst study.
 BURST_SOURCE = "e917c83acdf42ed090cbbab8ca8e575d825fc41c"
 W64_DP = (
     "5358fc663b423f0dee5a85ab2128abdc1b8bc2c0",
@@ -134,12 +136,14 @@ def measure(suite, label, table, library, *, defer_package=False):
 
 
 def fast_paths(suite, library, smoke, *, scale=False, burst=False, dp_sync=None, world_size=256, model="14b",
-               memory_feasible=False):
+               memory_feasible=False, burst_case=None):
     """Use isolated CPU workers, one per decision path."""
     out = suite.root / "report"
     suite.step(1, suite.root / "imports.log", "scripts/cpu_import_smoke.py", "chain", env=CPU_ENV, timeout=300)
     extra = ("--node0-verified", PROBE) + (("--smoke",) if smoke else ("--library", library, "--dp-sync", dp_sync))
-    if burst:
+    if burst_case is not None:
+        extra += ("--burst-case", burst_case)
+    elif burst:
         extra += ("--burst",)
     if memory_feasible:
         extra += ("--memory-feasible",)
@@ -149,7 +153,7 @@ def fast_paths(suite, library, smoke, *, scale=False, burst=False, dp_sync=None,
         extra += ("--world-size", str(world_size))
     if model != "14b":
         extra += ("--model", model)
-    expected_paths, expected_events = ((1, 1) if burst else (1, world_size // 8) if model != "14b" else (3, 3) if scale else (1, 2) if smoke else
+    expected_paths, expected_events = ((1, 1) if burst or burst_case else (1, world_size // 8) if model != "14b" else (3, 3) if scale else (1, 2) if smoke else
                                        (len(WORLD_PATHS[world_size]), {64: 13, 128: 25, 256: 114}[world_size]))
     suite.step(1, suite.root / "t3.log", "scripts/t3_fast.py", "--output", out, *extra,
                cpus=None if smoke else expected_paths, env=CPU_ENV, timeout=3600)
@@ -161,8 +165,10 @@ def fast_paths(suite, library, smoke, *, scale=False, burst=False, dp_sync=None,
             raise ValueError(f"incomplete or blocked paths: {out}")
         if not smoke and not scale:
             names = WORLD_PATHS[world_size] if model == "14b" else (CONTROL_PATH[world_size],)
-            for name in ((BURSTS[world_size],) if burst else names):
-                load_path(out, name, WORLD_MTTI[world_size], library)
+            if burst or burst_case:
+                names = (burst_case or BURSTS[world_size],)
+            for name in names:
+                load_path(out, name, WORLD_MTTI[world_size], library, burst_case=burst_case)
             package(suite.root, ["report", "source.json", "inputs.json", "steps.json"])
             print("T3", out, "seconds", summary.get("elapsed_s"), flush=True)
     return out
@@ -181,19 +187,20 @@ def chain_jobs(paths, library, only=None, world_size=256, group=None):
 
 
 def compatible_burst_t0(path, record):
-    """Only the original 64-GPU model-specific no-fault runs can supply DP2."""
-    model = record.get("model")
-    if (record["commit"] != BURST_SOURCE or model not in ("8b", "32b")
-            or record["dp"] != 2 or path.parent.name != "t0-" + model):
+    """Only the original model- and world-matched burst runs can supply DP2/DP4."""
+    model = record.get("model", "14b")
+    if (record["commit"] != BURST_SOURCE or model not in ("8b", "14b", "32b")
+            or record.get("dp") not in (2, 4) or path.parent.name != "t0-" + model):
         return False
-    expected = contract(dict(model=chain_model(model, 64), model_name=model, world_size=64, gbs=256,
+    world = 32 * record["dp"]
+    expected = contract(dict(model=chain_model(model, world), model_name=model, world_size=world, gbs=4*world,
                              seed=1234, mode="t0-" + model, case_id="no_fault", recompute=True,
                              faults=[], initial_layer_ranges=None))
     report_path = path.with_name("t0.json")
     checks = path.with_name("SHA256SUMS").read_text().splitlines()
     report = read_json(report_path)
     return (f"{sha(report_path)}  t0.json" in checks and report["status"] == "ok"
-            and report["model"] == model and report["world_size"] == 64 and report["steps"] == 20
+            and report["model"] == model and report["world_size"] == world and report["steps"] == 20
             and report["dp_sync"] == record and record["execution_contract_digest"] == digest(expected))
 
 
@@ -258,6 +265,7 @@ def main():
     parser.add_argument("--world-size", type=int, choices=WORLD_PATHS, default=256)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--burst", action="store_true", help="one synchronized physical loss at step 21")
+    selection.add_argument("--burst-case", choices=BURST_NAMES, help="one paper-burst-v3 loss at step 21")
     selection.add_argument("--only", choices=sum(WORLD_PATHS.values(), ()))
     selection.add_argument("--group", type=int, choices=(1, 2), help="256-card group 1 (A-11/B-11) or 2 (A-22/A-33)")
     parser.add_argument("--model", choices=("8b", "14b", "32b"), default="14b")
@@ -268,11 +276,17 @@ def main():
     parser.add_argument("--split-smoke", action="store_true", help="force one node from each of two jobs")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    if args.memory_feasible and (args.phase != "t3" or args.model != "32b" or args.burst):
+    if args.burst_case:
+        try:
+            burst_trace(args.world_size, args.model, args.burst_case)
+        except ValueError as exc:
+            parser.error(str(exc))
+    burst = args.burst or bool(args.burst_case)
+    if args.memory_feasible and (args.phase != "t3" or args.model != "32b" or burst):
         parser.error("--memory-feasible is only for 32B A-11 t3")
-    if args.burst and args.phase not in ("t3", "main"):
-        parser.error("--burst is only for t3 and main")
-    if not args.burst and args.model != "14b" and (args.phase not in ("t3", "main")
+    if burst and args.phase not in ("t3", "main"):
+        parser.error("--burst and --burst-case are only for t3 and main")
+    if not burst and args.model != "14b" and (args.phase not in ("t3", "main")
                                 or (args.phase == "main" and args.only != CONTROL_PATH[args.world_size])):
         parser.error(f"model controls require T3 or main --only {CONTROL_PATH[args.world_size]}")
     if args.world_size != 256 and args.phase not in ("t3", "main"):
@@ -298,8 +312,8 @@ def main():
         if not args.paths:
             parser.error("supply the new T3 --paths")
         inputs = read_json(args.paths.parent / "inputs.json")
-        if inputs.get("burst", False) != args.burst:
-            parser.error("T3 and measurement must use the same --burst setting")
+        if inputs.get("burst", False) != args.burst or inputs.get("burst_case") != args.burst_case:
+            parser.error("T3 and measurement must use the same burst settings")
         if inputs.get("model", "14b") != args.model:
             parser.error("T3 model does not match --model")
         args.library = Path(inputs["library"])
@@ -326,9 +340,10 @@ def main():
                 or read_json(proof / "shared_samples.json")["cache_sha256"] != sha(CACHE / "cache.json")
                 or read_json(proof / "provenance.json")["source"]["commit"] != source_identity()["commit"]):
             raise ValueError("two-node smoke did not validate this cache and commit")
-        if args.burst:
-            case = BURSTS[args.world_size]
-            tables = {case: load_path(args.paths, case, WORLD_MTTI[args.world_size], args.library)}
+        if burst:
+            case = args.burst_case or BURSTS[args.world_size]
+            tables = {case: load_path(args.paths, case, WORLD_MTTI[args.world_size], args.library,
+                                      burst_case=args.burst_case)}
         else:
             tables = chain_jobs(args.paths, args.library, args.only, args.world_size, args.group)
         if any(table["model"] != args.model for table in tables.values()):
@@ -357,6 +372,8 @@ def main():
         inputs = dict(library=str(args.library), node0_verified=str(PROBE), dp_sync=str(args.dp_sync))
         if args.burst:
             inputs["burst"] = True
+        if args.burst_case:
+            inputs["burst_case"] = args.burst_case
         if args.memory_feasible:
             inputs["memory_feasible"] = True
         if args.model != "14b":
@@ -367,7 +384,7 @@ def main():
     if args.phase in ("t3", "smoke", "t4"):
         out = fast_paths(suite, args.library, args.phase == "smoke", scale=args.phase == "t4", burst=args.burst,
                          dp_sync=args.dp_sync, world_size=args.world_size, model=args.model,
-                         memory_feasible=args.memory_feasible)
+                         memory_feasible=args.memory_feasible, burst_case=args.burst_case)
         if args.phase == "t3" or args.dry_run:
             return
         if args.phase == "t4":

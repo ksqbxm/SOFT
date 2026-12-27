@@ -399,30 +399,32 @@ def test_w64_pinned_dp_still_checks_commit_hash_and_shared_samples(tmp_path, mon
         chain_run.checked_dp(path)
 
 
-@pytest.mark.parametrize("model", ["8b", "32b"])
-def test_reuse_burst_t0_only_when_same_contract(tmp_path, monkeypatch, model):
+@pytest.mark.parametrize("world", [64, 128])
+@pytest.mark.parametrize("model", ["8b", "14b", "32b"])
+def test_reuse_burst_t0_only_when_same_contract(tmp_path, monkeypatch, model, world):
     from scripts import chain_stages
 
     part = f"t0-{model}"
     suite = chain_run.batch.Collection(NS(dry_run=True, output=tmp_path / "preview", only=(part,),
-                                          world_size=64, build_missing_index=True))
+                                          world_size=world, build_missing_index=True))
     chain_run.batch.run_matrix(suite, (part,))
     spec = read_json(suite.plan[-1]["spec"])
     monkeypatch.setattr(chain_run, "source_identity", lambda: dict(commit="a"*40))
     monkeypatch.setattr(chain_run, "CACHE", tmp_path)
     write_json(tmp_path / "cache.json", {"id": 1})
     commits = {i: {r: dict(dp_sync=dict(ready_s=1., done_s=1.25, grad_bytes=1000))
-                   for r in range(64)} for i in range(1, 21)}
+                   for r in range(world)} for i in range(1, 21)}
     record = chain_stages.calibrate_dp(
-        commits, 64, model=model, commit=chain_run.BURST_SOURCE,
+        commits, world, model=model, commit=chain_run.BURST_SOURCE,
         cache_sha256=chain_run.sha(tmp_path / "cache.json"), rank_mapping=spec["contract"]["rank_mapping"],
         execution_contract_digest=spec["execution_contract_digest"])
     folder = tmp_path / part
     folder.mkdir()
-    report = dict(model=model, status="ok", world_size=64, steps=20, dp_sync=record)
+    report = dict(model=model, status="ok", world_size=world, steps=20, dp_sync=record)
     chain_stages._publish(folder, {"dp_sync.json": record, "t0.json": report})
     path = folder / "dp_sync.json"
     assert chain_run.checked_dp(path) == record
+    assert not chain_run.compatible_burst_t0(path, dict(record, dp=4 if world == 64 else 2))
     write_json(folder / "t0.json", dict(report, steps=19))
     with pytest.raises(ValueError, match="commit"):
         chain_run.checked_dp(path)

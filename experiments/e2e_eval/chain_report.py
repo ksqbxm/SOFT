@@ -14,14 +14,14 @@ from pathlib import Path
 if __package__:
     from .config import digest, parse_json, rank_mapping, read_json, write_json
     from .dp_exposure import exposure
-    from .faults.gen_sequences import (BURST_SHA256, V2, burst_trace,
-                                       read_sequence, resolve_event)
+    from .faults.gen_sequences import (V2, read_sequence, registered_burst,
+                                       resolve_event)
     from .shared_samples import COUNT, GBS, VOCAB, committed_rows, verify_batch
 else:
     from config import digest, parse_json, rank_mapping, read_json, write_json
     from dp_exposure import exposure
-    from faults.gen_sequences import (BURST_SHA256, V2, burst_trace,
-                                      read_sequence, resolve_event)
+    from faults.gen_sequences import (V2, read_sequence, registered_burst,
+                                      resolve_event)
     from shared_samples import COUNT, GBS, VOCAB, committed_rows, verify_batch
 
 
@@ -470,11 +470,8 @@ def validate(report: dict) -> None:
                in ((16, "smoke", 1), (64, "A-11-w64", 3)), "summary differs from the registered kill stream")
     burst = report.get("fault_stream_version") == 3
     if burst:
-        trace = burst_trace(report["world_size"], report["model"])
-        stream = trace["events"]
-        _check(not timed and len(faults) == 1 and report["sequence_id"] == trace["sequence_id"]
-               and report["mtti_s"] == trace["mtti_s"] and report["sequence_sha256"] == BURST_SHA256,
-               "wrong burst contract")
+        stream = registered_burst(report)["events"]
+        _check(not timed and len(faults) == 1, "wrong burst contract")
     elif report.get("fault_stream_version") == 2:
         path = V2 / (report["sequence_id"] + ".json")
         stream = read_sequence(path)["events"]

@@ -7,7 +7,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from config import digest, read_json
-from faults.gen_sequences import burst_trace, map_fault
+from faults.gen_sequences import map_fault, registered_burst
 from shared_samples import GBS, verify_batch
 
 
@@ -183,7 +183,7 @@ class ChainObserver:
             expected = (self.events[self.number - 1]["active_ranks"] if self.number
                         else range(self.table["world_size"]))
             if self.table["fault_stream_version"] == 3:
-                event, = burst_trace(self.table["world_size"], self.table["model"])["events"]
+                event, = registered_burst(self.table)["events"]
                 targets = event["target_ranks"]
             else:
                 targets = map_fault(active, self.current["kind"], self.current["u"])

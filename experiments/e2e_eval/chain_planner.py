@@ -241,7 +241,8 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
         raise ValueError("steady headroom retry is for standard 32B A-11 only")
     if burst:
         world = sequence["world_size"]
-        if (not v2 or smoke or sequence != burst_trace(world, model) or mtti != sequence["mtti_s"]
+        if (not v2 or smoke or sequence != burst_trace(world, model, sequence.get("burst_case"))
+                or mtti != sequence["mtti_s"]
                 or library.get("model_name") != model or not dp_sync or dp_sync.get("model", "14b") != model
                 or dp_sync.get("dp") != world // 32):
             raise ValueError("burst requires the frozen trace and matching calibration")

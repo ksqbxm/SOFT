@@ -15,8 +15,11 @@ from experiments.e2e_eval.config import (CHAIN_SMOKE_MODEL, CONTROL_PATH, ENV,
                                          chain_hbm_profile, digest, layout,
                                          rank_mapping, read_json, write_json)
 from experiments.e2e_eval.dp_exposure import validate_dp_sync
-from experiments.e2e_eval.faults.gen_sequences import (BURST_SHA256, BURSTS,
-                                                       FROZEN, V2, burst_trace,
+from experiments.e2e_eval.faults.gen_sequences import (BURST_NAMES,
+                                                       BURST_SHA256,
+                                                       BURST_V3_SHA256, BURSTS,
+                                                       FROZEN, V2, burst_cases,
+                                                       burst_trace,
                                                        read_sequence,
                                                        resolve_event)
 from experiments.e2e_eval.node0_evidence import checked_probe
@@ -30,7 +33,8 @@ SCALE = {f"T4-{world}": world for world in (64, 128, 256)}
 def path_file(root: Path, name: str, mtti: int) -> Path:
     """Find one table relative to the fresh output root."""
     if not (any(name in paths and mtti == WORLD_MTTI[w] for w, paths in WORLD_PATHS.items())
-            or any(name == key and mtti == WORLD_MTTI[w] for w, key in BURSTS.items())
+            or (name in BURST_NAMES and any(seconds == mtti and name in burst_cases(w)
+                                            for w, seconds in WORLD_MTTI.items()))
             or ((name == "smoke" or name in SCALE) and mtti == 600)):
         raise ValueError("unknown T3 path")
     pp = 2 if name == "smoke" else 8
@@ -38,7 +42,7 @@ def path_file(root: Path, name: str, mtti: int) -> Path:
 
 
 def _trace(name):
-    if name in BURSTS.values():
+    if name in BURST_NAMES:
         raise ValueError("physical bursts require an explicit model")
     if name in SCALE:
         # Historical T4 only. Never use v1 physical targets for a chain.
@@ -53,12 +57,17 @@ def _trace(name):
     return trace, hashlib.sha256(file.read_bytes()).hexdigest()
 
 
-def _case(name, mtti, model):
-    if name not in BURSTS.values():
+def _case(name, mtti, model, burst_case=None):
+    if burst_case is not None:
+        if name != burst_case or mtti not in WORLD_MTTI.values():
+            raise ValueError("wrong burst case or MTTI")
+        world = next(w for w, seconds in WORLD_MTTI.items() if seconds == mtti)
+        return burst_trace(world, model, burst_case), BURST_V3_SHA256
+    if name not in BURST_NAMES:
         return _trace(name)
-    world = next(w for w, case in BURSTS.items() if name == case)
-    if mtti != WORLD_MTTI[world]:
-        raise ValueError("wrong burst MTTI")
+    world = next((w for w, case in BURSTS.items() if name == case), None)
+    if world is None or mtti != WORLD_MTTI[world]:
+        raise ValueError("wrong burst MTTI or missing --burst-case")
     return burst_trace(world, model), BURST_SHA256
 
 
@@ -71,7 +80,7 @@ def _library_path(path):
     return matches[0]
 
 
-def load_path(root: Path, name: str, mtti: int, library: Path | None) -> dict:
+def load_path(root: Path, name: str, mtti: int, library: Path | None, *, burst_case: str | None = None) -> dict:
     """Verify the gate, trace, contents and calibration binding on a stdlib-only host."""
     file = path_file(root, name, mtti)
     summary = read_json(root / "summary.json")
@@ -84,9 +93,9 @@ def load_path(root: Path, name: str, mtti: int, library: Path | None) -> dict:
     data = None if smoke else read_json(_library_path(library))
     calibration = None if smoke else digest(data)
     model = table["model"]
-    if model != "14b" and (name not in (*CONTROL_PATH.values(), *BURSTS.values()) or data.get("model_name") != model):
+    if model != "14b" and (name not in (*CONTROL_PATH.values(), *BURST_NAMES) or data.get("model_name") != model):
         raise ValueError("wrong model control path or calibration")
-    trace, sha = _case(name, mtti, model)
+    trace, sha = _case(name, mtti, model, burst_case)
     retries = [e["fault_index"] for e in table["events"] if "rejected_before_headroom" in e]
     if retries != table.get("memory_feasible_events", []):
         raise ValueError("inconsistent memory-feasible event markers")
@@ -122,7 +131,7 @@ def load_path(root: Path, name: str, mtti: int, library: Path | None) -> dict:
     active = alive = set(range(trace["world_size"]))
     for original, row in zip(trace["events"], table["events"], strict=True):
         if trace["schema_version"] in (2, 3):
-            original = resolve_event(original, active, alive, trace["world_size"], burst=name in BURSTS.values())
+            original = resolve_event(original, active, alive, trace["world_size"], burst=trace["schema_version"] == 3)
             if (table.get("fault_stream_version") != trace["schema_version"] or row["zero_copies"] or row["min_copies"] < 1
                     or row["dp"] != len(row["layout"]["replicas"])):
                 raise ValueError("invalid fault stream or missing state")
@@ -145,7 +154,7 @@ def load_path(root: Path, name: str, mtti: int, library: Path | None) -> dict:
     return table
 
 
-def _worker(output, name, mtti, data, verified, dp_record, memory_feasible=False):
+def _worker(output, name, mtti, data, verified, dp_record, memory_feasible=False, burst_case=None):
     from experiments.e2e_eval import chain_planner as cp
 
     start = time.monotonic()
@@ -153,7 +162,7 @@ def _worker(output, name, mtti, data, verified, dp_record, memory_feasible=False
                       NU_DISABLE_SPLIT_GROUP=ENV["NU_DISABLE_SPLIT_GROUP"], TORCH_COMPILE_DISABLE="1")
     smoke = name == "smoke"
     model = (dp_record or {}).get("model", "14b")
-    trace, sha = _case(name, mtti, model)
+    trace, sha = _case(name, mtti, model, burst_case)
     path = cp.replay(model, 2 if smoke else 8, trace, mtti, cp.BUDGET, data, smoke=smoke,
                      global_uniform=True, dp_sync=dp_record)
     path["sequence_sha256"] = sha
@@ -179,13 +188,18 @@ def _worker(output, name, mtti, data, verified, dp_record, memory_feasible=False
 
 def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: bool, *,
         scale: bool = False, burst: bool = False, dp_sync: Path | None = None, world_size: int = 256, model: str = "14b",
-        memory_feasible: bool = False) -> dict:
+        memory_feasible: bool = False, burst_case: str | None = None) -> dict:
     """Run the frozen streams for one scale in parallel, using its own t0 bandwidth."""
     from experiments.e2e_eval import chain_planner as cp
 
     start = time.monotonic()
     if not checked_probe(node0_verified):
         raise ValueError("successful node0 probe required")
+    if burst_case is not None:
+        if burst:
+            raise ValueError("select a single burst mode")
+        burst_trace(world_size, model, burst_case)
+        burst = True
     if burst and (scale or smoke):
         raise ValueError("burst cannot be combined with smoke or T4")
     if memory_feasible and (model != "32b" or burst or smoke or scale):
@@ -209,7 +223,7 @@ def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: 
         dp_record = validate_dp_sync(read_json(dp_sync), world_size, model=model)
         names = WORLD_PATHS[world_size] if model == "14b" else (CONTROL_PATH[world_size],)
         if burst:
-            names = (BURSTS[world_size],)
+            names = (burst_case or BURSTS[world_size],)
         jobs = [(name, 600) for name in SCALE] if scale else [
             (name, WORLD_MTTI[world_size]) for name in names]
     output.mkdir(parents=True, exist_ok=False)
@@ -218,7 +232,8 @@ def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: 
     print("T3 workers", len(jobs), "available CPUs", cpus, flush=True)
     rows = []
     with ProcessPoolExecutor(max_workers=len(jobs)) as pool:
-        futures = [pool.submit(_worker, output, name, mtti, data, verified, dp_record, memory_feasible) for name, mtti in jobs]
+        futures = [pool.submit(_worker, output, name, mtti, data, verified, dp_record, memory_feasible, burst_case)
+                   for name, mtti in jobs]
         for future in as_completed(futures):
             row = future.result()
             rows.append(row)
@@ -244,6 +259,7 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--smoke", action="store_true")
     modes.add_argument("--burst", action="store_true", help="one registered 12.5% node loss")
+    modes.add_argument("--burst-case", choices=BURST_NAMES, help="one scale-specific paper-burst-v3 case")
     modes.add_argument("--scale", action="store_true", help="T4 first A-11 event at 64, 128 and 256 GPUs")
     result = run(**vars(parser.parse_args()))
     if not result["gate_ok"]:

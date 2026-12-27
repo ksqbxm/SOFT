@@ -317,16 +317,15 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
     name = table["sequence_id"]
     model = table.get("model", "14b")
     if __package__:
-        from .faults.gen_sequences import BURST_SHA256, BURSTS, burst_trace
+        from .faults.gen_sequences import BURST_NAMES, registered_burst
     else:
-        from faults.gen_sequences import BURST_SHA256, BURSTS, burst_trace
+        from faults.gen_sequences import BURST_NAMES, registered_burst
 
-    burst = name in BURSTS.values()
+    burst = name in BURST_NAMES
     if burst:
-        trace = burst_trace(table["world_size"], model)
+        trace = registered_burst(table)
         expected, = trace["events"]
-        if (trace["sequence_id"] != name or table.get("fault_stream_version") != 3
-                or table.get("sequence_sha256") != BURST_SHA256 or len(table["events"]) != 1
+        if (table.get("fault_stream_version") != 3 or len(table["events"]) != 1
                 or table["events"][0]["failed_ranks"] != expected["target_ranks"]
                 or any(table["events"][0].get(k) != v for k, v in expected.items())):
             raise ValueError("wrong physical burst")
@@ -334,7 +333,8 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
         raise ValueError("model controls require the matching A-11 stream")
     scale = {f"T4-{n}": n for n in LR_DECAY_ITERS}
     multi = {f"{family}-11-w{n}": n for n in (64, 128) for family in ("A", "B")}
-    multi.update({case: n for n, case in BURSTS.items()})
+    if burst:
+        multi[name] = table["world_size"]
     world = 16 if smoke else scale.get(name, multi.get(name, 256))
     dims = dict(CHAIN_SMOKE_MODEL) if smoke else chain_model(model, world)
     gbs = 256 if smoke else 1024 if name in scale else 4 * world

@@ -5,9 +5,11 @@ from pathlib import Path
 if __package__:
     from .config import (CONTROL_PATH, DATA, TOKENIZER, cyclic_samples, digest,
                          read_json)
+    from .faults.gen_sequences import burst_cases
 else:
     from config import (CONTROL_PATH, DATA, TOKENIZER, cyclic_samples, digest,
                         read_json)
+    from faults.gen_sequences import burst_cases
 
 RUNS = Path("/public/home/qianyj1/harry/lxh/e2e_runs")
 CACHE = RUNS / "soft_samples_14b_s1234_n192000_v1"
@@ -28,7 +30,8 @@ def applies(spec):
         return (spec["model_name"] in ("8b", "32b") and world in (64, 128, 256)
                 and spec["gbs"] == 4 * world
                 and (mode == "t0-" + spec["model_name"] or
-                     (mode == "chain" and spec.get("case_id") in (CONTROL_PATH[world], f"S{world//8}"))))
+                     (mode == "chain" and (spec.get("case_id") == CONTROL_PATH[world]
+                                           or spec.get("case_id") in burst_cases(world)))))
     mode = spec.get("mode")
     if spec["gbs"] == GBS:
         return mode == "chain" or (spec["model"]["tp"], spec["model"]["pp"]) == (8, 4)
