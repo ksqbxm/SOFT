@@ -71,7 +71,8 @@ def test_t0_model_controls(tmp_path, model, world):
     assert spec["model_name"] == model and spec["gbs"] == 4 * world and spec["train_iters"] == 20
     assert shared_samples.applies(spec)
     assert not shared_samples.applies(dict(spec, gbs=4 * world + 1))
-    assert shared_samples.applies(dict(spec, mode="chain")) == (world == 128)
+    assert shared_samples.applies(dict(spec, mode="chain", case_id=config.CONTROL_PATH[world]))
+    assert not shared_samples.applies(dict(spec, mode="chain", case_id="B-11"))
     assert shared_samples.applies(dict(spec, mode="chain", case_id=f"S{world//8}"))
     expected_env = dict(config.ENV, NCCL_MAX_NCHANNELS="16") if world == 256 else config.ENV
     assert spec["env"] == expected_env

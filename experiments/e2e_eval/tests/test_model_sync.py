@@ -1,4 +1,4 @@
-"""DP2 calibration probes for the 128-card comparison models."""
+"""Model-specific calibration probes and scale-matched chain previews."""
 
 from types import SimpleNamespace
 
@@ -77,7 +77,9 @@ def test_model_sync_fit_and_holdout(tmp_path, monkeypatch, model, nodes):
     assert result["provenance"]["cross_layout_sync"] == f"measured_{model}_dp2"
     assert result["sync_probe"]["nodes"] == nodes
     assert result["sync_probe"]["model"] == model
-    check_chain_preview(tmp_path, out / "library", result, model, monkeypatch)
+    for world in (64, 128, 256):
+        with monkeypatch.context() as patch:
+            check_chain_preview(tmp_path / str(world), out / "library", result, model, patch, world)
     bad = run / f"rank-{nodes * 8 - 1}.json"
     row = read_json(bad)
     row["steps"].pop()
@@ -102,30 +104,68 @@ def test_model_calibration_commands(tmp_path, model, nodes, size):
     assert int(bw[bw.index("--mbytes") + 1]) == size
 
 
-def check_chain_preview(tmp_path, library, data, model, monkeypatch):
+def check_chain_preview(tmp_path, library, data, model, monkeypatch, world):
     commits = {i: {r: dict(dp_sync=dict(ready_s=1., done_s=1.25, grad_bytes=2000000000))
-                   for r in range(128)} for i in range(1, 21)}
-    dp = calibrate_dp(commits, 128, model=model, commit="a"*40, cache_sha256="b"*64,
-                      rank_mapping=[[r//32, r//4%8, r%4] for r in range(128)],
+                   for r in range(world)} for i in range(1, 21)}
+    dp = calibrate_dp(commits, world, model=model, commit="a"*40, cache_sha256="b"*64,
+                      rank_mapping=[[r//32, r//4%8, r%4] for r in range(world)],
                       execution_contract_digest="c"*64)
-    name = "A-11-w128"
+    name, mtti = t3_fast.CONTROL_PATH[world], t3_fast.WORLD_MTTI[world]
     trace, sha = t3_fast._trace(name)
+    assert len(trace["events"]) == world // 8 and trace["world_size"] == world
     trace["events"] = trace["events"][:1]
     monkeypatch.setattr(t3_fast, "_trace", lambda _: (trace, sha))
     with pytest.raises(ValueError, match="same-model"):
-        cp.replay(model, 8, trace, 1200, 30.6, data, global_uniform=True, dp_sync=dict(dp, model="14b"))
+        cp.replay(model, 8, trace, mtti, 30.6, data, global_uniform=True, dp_sync=dict(dp, model="14b"))
+    with pytest.raises(ValueError, match="scale-matched"):
+        cp.replay(model, 8, trace, mtti, 30.6, data, global_uniform=True, dp_sync=dict(dp, dp=1))
     paths = tmp_path / "paths"
-    row = t3_fast._worker(paths, name, 1200, data, True, dp)
+    row = t3_fast._worker(paths, name, mtti, data, True, dp)
     assert row["gate_ok"]
     write_json(paths / "summary.json", dict(paths=[row], node0_verified=True, dp_sync_digest=digest(dp)))
-    table = t3_fast.load_path(paths, name, 1200, library)
-    assert (table["model"], table["tp"], table["pp"], table["dp"], table["gbs"]) == (model, 4, 8, 4, 512)
-    suite = SimpleNamespace(root=tmp_path, nodes=[f"n{i}" for i in range(16)], job="1234", dry=True)
+    table = t3_fast.load_path(paths, name, mtti, library)
+    assert (table["model"], table["tp"], table["pp"], table["dp"], table["gbs"]) == (model, 4, 8, world//32, world*4)
+    suite = SimpleNamespace(root=tmp_path, nodes=[f"n{i}" for i in range(world//8)], job="1234", dry=True)
     chain_run.measure(suite, name, table, library)
     preview = read_json(tmp_path / name / "preview.json")
     argv = preview["training_argv"]
-    for flag, value in (("--num-layers", str(MODELS[model]["layers"])), ("--global-batch-size", "512"),
+    for flag, value in (("--num-layers", str(MODELS[model]["layers"])), ("--global-batch-size", str(world*4)),
                         ("--recompute-granularity", "full"), ("--nonuniform-overlap-grad-reduce", "off"),
                         ("--make-vocab-size-divisible-by", "256"), ("--recovery-calibration-root", str(library))):
         assert argv[argv.index(flag) + 1] == value
-    assert "NCCL_MAX_NCHANNELS" not in preview["environment"]
+    assert preview["environment"].get("NCCL_MAX_NCHANNELS") == ("16" if world == 256 else None)
+    if world == 64 and model == "32b":
+        check_headroom_retry(tmp_path / "retry", library, data, dp, name, mtti, monkeypatch)
+
+
+def check_headroom_retry(out, library, data, dp, name, mtti, monkeypatch):
+    original_select = cp._select
+    attempts = []
+
+    def select(*args, **kwargs):
+        attempts.append(args[6])
+        target, fields = original_select(*args, **kwargs)
+        if args[6] == 30.6:
+            fields["predicted_peak_bytes"] = 30 * 2**30
+        return target, fields
+
+    original_memory = cp._memory
+
+    def memory(*args):
+        result = original_memory(*args)
+        if attempts[-1] == 30.6:
+            result.update(predicted_peak_bytes=30 * 2**30, predicted_peak_gib=30., headroom_gib=.6)
+        return result
+
+    monkeypatch.setattr(cp, "_select", select)
+    monkeypatch.setattr(cp, "_memory", memory)
+    row = t3_fast._worker(out, name, mtti, data, True, dp, memory_feasible=True)
+    assert attempts == [30.6, 30.6, 29.6]
+    assert not read_json(out / "original/summary.json")["gate_ok"]
+    assert row["gate_ok"] and row["memory_feasible_events"] == [1]
+    write_json(out / "summary.json", dict(paths=[row], node0_verified=True, dp_sync_digest=digest(dp)))
+    table = t3_fast.load_path(out, name, mtti, library)
+    assert table["budget_gib"] == 30.6 and table["events"][0]["predicted_peak_bytes"] <= 29.6 * 2**30
+    write_json(out / "original" / t3_fast.path_file(out, name, mtti).name, {})
+    with pytest.raises(ValueError, match="comparison"):
+        t3_fast.load_path(out, name, mtti, library)

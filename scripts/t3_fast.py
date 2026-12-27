@@ -10,10 +10,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from experiments.e2e_eval.config import (CHAIN_SMOKE_MODEL, ENV, MODELS,
-                                         RECOVERY_PROBE_ENV, chain_hbm_profile,
-                                         digest, layout, rank_mapping,
-                                         read_json, write_json)
+from experiments.e2e_eval.config import (CHAIN_SMOKE_MODEL, CONTROL_PATH, ENV,
+                                         MODELS, RECOVERY_PROBE_ENV,
+                                         chain_hbm_profile, digest, layout,
+                                         rank_mapping, read_json, write_json)
 from experiments.e2e_eval.dp_exposure import validate_dp_sync
 from experiments.e2e_eval.faults.gen_sequences import (BURST_SHA256, BURSTS,
                                                        FROZEN, V2, burst_trace,
@@ -84,9 +84,19 @@ def load_path(root: Path, name: str, mtti: int, library: Path | None) -> dict:
     data = None if smoke else read_json(_library_path(library))
     calibration = None if smoke else digest(data)
     model = table["model"]
-    if model != "14b" and (name not in ("A-11-w128", *BURSTS.values()) or data.get("model_name") != model):
+    if model != "14b" and (name not in (*CONTROL_PATH.values(), *BURSTS.values()) or data.get("model_name") != model):
         raise ValueError("wrong model control path or calibration")
     trace, sha = _case(name, mtti, model)
+    retries = [e["fault_index"] for e in table["events"] if "rejected_before_headroom" in e]
+    if retries != table.get("memory_feasible_events", []):
+        raise ValueError("inconsistent memory-feasible event markers")
+    if retries:
+        original = read_json(root / "original" / file.name)
+        if (model != "32b" or name not in CONTROL_PATH.values()
+                or digest(original) != table["original_table_digest"]
+                or any(e["rejected_before_headroom"]["predicted_peak_bytes"] <= 29.6 * 2**30
+                       for e in table["events"] if "rejected_before_headroom" in e)):
+            raise ValueError("invalid memory-feasible comparison")
     dims = CHAIN_SMOKE_MODEL if smoke else dict(MODELS[model], tp=4, pp=8)
     gbs = 256 if smoke else 1024 if name in SCALE else 4 * trace["world_size"]
     initial = layout(dims, trace["world_size"], gbs=gbs)
@@ -135,7 +145,7 @@ def load_path(root: Path, name: str, mtti: int, library: Path | None) -> dict:
     return table
 
 
-def _worker(output, name, mtti, data, verified, dp_record):
+def _worker(output, name, mtti, data, verified, dp_record, memory_feasible=False):
     from experiments.e2e_eval import chain_planner as cp
 
     start = time.monotonic()
@@ -148,15 +158,28 @@ def _worker(output, name, mtti, data, verified, dp_record):
                      global_uniform=True, dp_sync=dp_record)
     path["sequence_sha256"] = sha
     file = path_file(output, name, mtti)
+    if memory_feasible:
+        native = cp._summary(path, "original/" + file.name, verified)
+        if native["low_headroom_events"]:
+            write_json(output / native["file"], path)
+            write_json(output / "original/summary.json", dict(native, digest=digest(path)))
+            retry = cp.replay(model, 8, trace, mtti, cp.BUDGET, data, global_uniform=True,
+                              dp_sync=dp_record, memory_feasible=True)
+            retry.update(sequence_sha256=sha, original_table_digest=digest(path))
+            path = retry
     write_json(file, path)
     row = cp._summary(path, file.relative_to(output).as_posix(), verified)
+    if memory_feasible:
+        row.update(memory_feasible=bool(path.get("memory_feasible_events")),
+                   memory_feasible_events=path.get("memory_feasible_events", []))
     row.update(digest=digest(path), elapsed_s=time.monotonic() - start,
                evaluations=sum(e.get("evaluated", 0) for e in path["events"]))
     return row
 
 
 def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: bool, *,
-        scale: bool = False, burst: bool = False, dp_sync: Path | None = None, world_size: int = 256, model: str = "14b") -> dict:
+        scale: bool = False, burst: bool = False, dp_sync: Path | None = None, world_size: int = 256, model: str = "14b",
+        memory_feasible: bool = False) -> dict:
     """Run the frozen streams for one scale in parallel, using its own t0 bandwidth."""
     from experiments.e2e_eval import chain_planner as cp
 
@@ -165,8 +188,10 @@ def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: 
         raise ValueError("successful node0 probe required")
     if burst and (scale or smoke):
         raise ValueError("burst cannot be combined with smoke or T4")
-    if not burst and model != "14b" and (world_size != 128 or smoke or scale):
-        raise ValueError("model controls require a 128-GPU A-11 chain")
+    if memory_feasible and (model != "32b" or burst or smoke or scale):
+        raise ValueError("--memory-feasible applies only to standard 32B A-11")
+    if not burst and model != "14b" and (world_size not in CONTROL_PATH or smoke or scale):
+        raise ValueError("model controls require an A-11 chain")
     dp_record = None
     if smoke:
         if library or dp_sync or scale:
@@ -182,7 +207,7 @@ def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: 
         if not dp_sync:
             raise ValueError("measured t0 DP sync required")
         dp_record = validate_dp_sync(read_json(dp_sync), world_size, model=model)
-        names = WORLD_PATHS[world_size] if model == "14b" else ("A-11-w128",)
+        names = WORLD_PATHS[world_size] if model == "14b" else (CONTROL_PATH[world_size],)
         if burst:
             names = (BURSTS[world_size],)
         jobs = [(name, 600) for name in SCALE] if scale else [
@@ -193,7 +218,7 @@ def run(output: Path, library: Path | None, node0_verified: Path | None, smoke: 
     print("T3 workers", len(jobs), "available CPUs", cpus, flush=True)
     rows = []
     with ProcessPoolExecutor(max_workers=len(jobs)) as pool:
-        futures = [pool.submit(_worker, output, name, mtti, data, verified, dp_record) for name, mtti in jobs]
+        futures = [pool.submit(_worker, output, name, mtti, data, verified, dp_record, memory_feasible) for name, mtti in jobs]
         for future in as_completed(futures):
             row = future.result()
             rows.append(row)
@@ -213,6 +238,7 @@ if __name__ == "__main__":
     parser.add_argument("--library", type=Path)
     parser.add_argument("--node0-verified", type=Path, required=True)
     parser.add_argument("--model", choices=("8b", "14b", "32b"), default="14b")
+    parser.add_argument("--memory-feasible", action="store_true", help="retain native 32B table and retry blocked steady headroom")
     parser.add_argument("--dp-sync", type=Path, help="matching t0 DP measurement")
     parser.add_argument("--world-size", type=int, choices=WORLD_PATHS, default=256)
     modes = parser.add_mutually_exclusive_group()

@@ -14,9 +14,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from .config import (CHAIN_SMOKE_MODEL, ENV, IMAGE, MODELS, RECOVERY_PROBE_ENV,
-                     chain_hbm_profile, digest, layout, rank_mapping,
-                     read_json, write_json)
+from .config import (CHAIN_SMOKE_MODEL, CONTROL_PATH, ENV, IMAGE, MODELS,
+                     RECOVERY_PROBE_ENV, chain_hbm_profile, digest, layout,
+                     rank_mapping, read_json, write_json)
 from .faults.gen_sequences import burst_trace, read_sequence, resolve_event
 from .node0_evidence import checked_probe
 from .planner_cpu.nonuniform_parallel_groups import \
@@ -232,10 +232,13 @@ def minimum_copies(source, victims) -> int:
 
 
 def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, library: dict, *,
-           smoke: bool = False, global_uniform: bool | None = None, dp_sync=None) -> dict:
+           smoke: bool = False, global_uniform: bool | None = None, dp_sync=None,
+           memory_feasible: bool = False) -> dict:
     """Walk one sequence. A failure closes only this path. No later event is silently removed."""
     v2 = global_uniform is not None
     burst = sequence.get("schema_version") == 3
+    if memory_feasible and (not v2 or model != "32b" or smoke or burst or budget != BUDGET):
+        raise ValueError("steady headroom retry is for standard 32B A-11 only")
     if burst:
         world = sequence["world_size"]
         if (not v2 or smoke or sequence != burst_trace(world, model) or mtti != sequence["mtti_s"]
@@ -246,10 +249,11 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
         if model != "14b" or pp != 2 or library:
             raise ValueError("expected scaled 14B smoke without library")
     elif v2 and model != "14b":
-        if (model not in ("8b", "32b") or sequence["sequence_id"] != "A-11-w128"
-                or sequence["world_size"] != 128 or library.get("model_name") != model
-                or not dp_sync or dp_sync.get("model") != model):
-            raise ValueError("128-GPU controls require same-model calibration and DP evidence")
+        world = sequence["world_size"]
+        if (model not in ("8b", "32b") or sequence["sequence_id"] != CONTROL_PATH.get(world)
+                or pp != 8 or mtti != 153600 // world or library.get("model_name") != model
+                or not dp_sync or dp_sync.get("model") != model or dp_sync.get("dp") != world // 32):
+            raise ValueError("A-11 controls require same-model calibration and scale-matched DP evidence")
     elif (model == "14b") != bool(library):
         raise ValueError("14B requires a library, 32B uses only priors")
     args = model_args(model, mtti, smoke=smoke and v2)
@@ -341,6 +345,13 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
         target, fields = _select(source, victims, schema, args, library, estimator, budget,
                                  path.get("recovery_limit_bytes", math.inf),
                                  max_evaluations=path["offline_evaluation_cap"])
+        if memory_feasible and target is not None and fields["predicted_peak_bytes"] > (budget - 1) * GIB:
+            # Admit only candidates that already satisfy T3's existing 1 GiB gate.
+            # Keep the rejected choice on this same source for an auditable comparison.
+            row["rejected_before_headroom"] = dict(layout=target.to_dict(), **fields)
+            path.setdefault("memory_feasible_events", []).append(event["fault_index"])
+            target, fields = _select(source, victims, schema, args, library, estimator, budget - 1,
+                                     path["recovery_limit_bytes"], max_evaluations=path["offline_evaluation_cap"])
         row.update(fields, feasible=target is not None)
         if target is None:
             row.update(proven_optimal=False, stop_reason=fields["status"])

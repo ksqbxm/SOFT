@@ -581,6 +581,9 @@ def _build(run, table, failure=None):
             report["placement"] = location
     if table.get("fault_stream_version") in (2, 3):
         report["fault_stream_version"] = table["fault_stream_version"]
+    if table.get("memory_feasible_events"):
+        report.update(memory_feasible=True, memory_feasible_events=table["memory_feasible_events"],
+                      original_table_digest=table["original_table_digest"])
     if table["gbs"] != GBS:
         report.update(padded_vocab_size=table.get("padded_vocab_size"), rank_mapping=table.get("rank_mapping"),
                       sample_cycle=COUNT)

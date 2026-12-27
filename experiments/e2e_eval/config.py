@@ -36,6 +36,7 @@ CHAIN_NO_FAULT = (*T0_MODELS, "reference-14b", "loss116-14b", *SPLIT_T0)
 P3_MODES = {"p3-pp4": 4, "p3-pp8": 8, **dict.fromkeys(CHAIN_NO_FAULT, 8)}
 # Same horizon for t0, reference and both fault families at a given scale.
 LR_DECAY_ITERS = {64: 92, 128: 164, 256: 308}
+CONTROL_PATH = {64: "A-11-w64", 128: "A-11-w128", 256: "A-11"}
 PAPER_CKPT_INTERVAL = 20
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146"
@@ -329,8 +330,8 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
                 or table["events"][0]["failed_ranks"] != expected["target_ranks"]
                 or any(table["events"][0].get(k) != v for k, v in expected.items())):
             raise ValueError("wrong physical burst")
-    elif model != "14b" and (model not in ("8b", "32b") or name != "A-11-w128"):
-        raise ValueError("model controls require A-11-w128")
+    elif model != "14b" and (model not in ("8b", "32b") or name != CONTROL_PATH.get(table["world_size"])):
+        raise ValueError("model controls require the matching A-11 stream")
     scale = {f"T4-{n}": n for n in LR_DECAY_ITERS}
     multi = {f"{family}-11-w{n}": n for n in (64, 128) for family in ("A", "B")}
     multi.update({case: n for n, case in BURSTS.items()})
