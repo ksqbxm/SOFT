@@ -202,6 +202,31 @@ def test_bounded_fragment_order_and_host_fence(monkeypatch, transfer, device_run
         torch.testing.assert_close(target, expected)
 
 
+def test_intra_shift_never_coalesces_incident_edges(monkeypatch, transfer):
+    # A rank can receive its new stage from one peer and send its old one
+    # to another. Disjoint edges still run in the same wave.
+    key = NS(semantic_id="s", dtype=torch.float32)
+    edges = [(60, 56), (61, 57), (56, 52), (57, 53), (56, 52)]
+    segments = [transfer.ShardSegment("s", src, dst, transfer.INTRA_REPLICA,
+                                     (1, 8), 0, 1, 0, 1) for src, dst in edges]
+    observed = {}
+
+    def drain(handle, pieces, release):
+        assert len(pieces) <= 1
+        observed[handle.rank].append([(s.source_rank, s.target_rank) for _, s, *_ in pieces])
+
+    monkeypatch.setattr(transfer, "_drain_local_wave", drain)
+    for rank in {r for pair in edges for r in pair}:
+        observed[rank] = []
+        handle = NS(rank=rank, state_keys=[key], retire_source=False,
+                    _segment_index={("s", transfer.INTRA_REPLICA): segments})
+        transfer._bounded_phase(handle, {transfer.INTRA_REPLICA, transfer.SELF}, 1024)
+        assert len(observed[rank]) == 3
+    for wave, group in enumerate((edges[:2], edges[2:4], edges[4:])):
+        for rank in observed:
+            assert observed[rank][wave] == [edge for edge in group if rank in edge]
+
+
 def test_bounded_failed_wave_keeps_unsent_source(monkeypatch, transfer, device_runtime):
     handle = make_handle(transfer, device_runtime.device, rank=3)
     handle.retire_source = handle.bounded_waves = True

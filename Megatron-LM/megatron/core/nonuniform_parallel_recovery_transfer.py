@@ -671,7 +671,12 @@ def _bounded_phase(handle, requested, limit):
                     for row in range(0, height, block):
                         rows = min(block, height - row)
                         size = rows * width * itemsize
-                        if (count == RECOVERY_WAVE_MAX_OPS or loads.get(src, 0) + size > limit
+                        # Intra-replica shifts can form chains A -> B -> C. Do not
+                        # coalesce B's receive and send on the same RCCL stream.
+                        # All ranks cut from the same global schedule, so each
+                        # endpoint sees the same single-op batch as its peer.
+                        conflict = INTRA_REPLICA in requested and (src in loads or dst in loads)
+                        if (conflict or count == RECOVERY_WAVE_MAX_OPS or loads.get(src, 0) + size > limit
                                 or loads.get(dst, 0) + size > limit):
                             _drain_local_wave(handle, pieces, release)
                             loads, pieces, release = {}, [], []

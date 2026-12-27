@@ -2388,12 +2388,28 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
                 "wave_sync_store": torch.distributed.distributed_c10d._get_default_store().clone(),
                 "wave_sync_ranks": tuple(sorted(repaired_layout.active_ranks)),
             }
+        # During a global repartition every active rank rebuilds. A rank with
+        # no local intra work must not start optimizer collectives while peers
+        # are still draining RCCL P2P. Use a separate host connection so that
+        # the fence itself does not compete for device streams.
+        phase_store = None
+        if chain and all(replica.replica_id in rebuild_set for replica in repaired_layout.replicas):
+            phase_store = torch.distributed.distributed_c10d._get_default_store().clone()
+
+        def finish_phase(phase):
+            transfer_handle.wait()
+            if phase_store is not None:
+                prefix = f"nu-recovery-drained/{target_epoch.epoch_id}/{target_epoch.step}/{phase}/"
+                phase_store.set(prefix + str(args.rank), "1")
+                keys = [prefix + str(rank) for rank in sorted(repaired_layout.active_ranks)]
+                phase_store.wait(keys, timedelta(minutes=args.distributed_timeout_minutes))
+
         transfer_start = time.perf_counter_ns()
         launch_async_segments(transfer_handle, {DONOR}, **wave_sync_kwargs)
         normal_microbatch_plan = repaired_layout.microbatch_plan(
             target_runtime.metadata.stage_rank.replica_id, args.micro_batch_size
         )
-        transfer_handle.wait()
+        finish_phase("donor")
         if chain:
             recovery_timings_ns.update(
                 donor=int(not rebuild_local_state and transfer_handle.phase_has_local_work),
@@ -2420,7 +2436,7 @@ def _run_nonuniform_parallel_prototype_elastic_recovery(
                 )
             transfer_start = time.perf_counter_ns()
             launch_async_segments(transfer_handle, {SELF, INTRA_REPLICA}, **wave_sync_kwargs)
-            transfer_handle.wait()
+            finish_phase("intra")
             if chain:
                 recovery_timings_ns["transfer_ns"] += time.perf_counter_ns()-transfer_start
             from megatron.core.tensor_parallel.random import (
