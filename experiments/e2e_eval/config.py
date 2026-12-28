@@ -252,11 +252,11 @@ def snapshot_dir(spec):
 
 
 def chain_model(name: str, world: int) -> dict:
-    """TP4 × PP8 for t0 and validated chain tables."""
+    """Dense GPT starts at TP8 × DP2. Qwen chains keep TP4 × PP8."""
     if world not in LR_DECAY_ITERS or name not in MODELS:
         raise ValueError("wrong no-fault model or device count")
     if name in DENSE_GPT:
-        return gpt_shape(name, world, 4, 8)
+        return gpt_shape(name, world, 8, world // 16)
     return dict(MODELS[name], tp=4, pp=8)
 
 

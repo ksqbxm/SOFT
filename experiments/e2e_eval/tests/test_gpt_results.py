@@ -138,3 +138,21 @@ def test_no_mixed_policy_chart(tmp_path):
         (tmp_path / tag / "layout_policy.txt").write_text(tag)
     with pytest.raises(ValueError, match="separately"):
         results.collect(tmp_path)
+
+
+@pytest.mark.parametrize("model", results.MODELS)
+def test_common_start_check(tmp_path, model):
+    world = results.MODELS[model]["world_size"]
+    (tmp_path / "layout_policy.txt").write_text("common")
+    for system in results.SYSTEMS:
+        path, report = save_run(tmp_path, system, model, "S1")
+        dims = results.chain_model(model, world)
+        if system == "chameleon":
+            dims.update(tp=1, pp=world//8)
+        report["initial_layout"] = results.layout(dims, world, gbs=world*4)
+        path.write_text(json.dumps(report))
+    assert sum(row["status"] == "ok" for row in results.collect(tmp_path)) == 4
+    report["initial_layout"]["replicas"][0]["stages"][0]["ranks"].reverse()
+    path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="wrong common initial layout"):
+        results.collect(tmp_path)

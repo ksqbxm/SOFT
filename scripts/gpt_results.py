@@ -10,7 +10,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from experiments.e2e_eval.faults.gen_sequences import BURST_V5_SHA256, _burst_contract
+from experiments.e2e_eval.config import chain_model, layout
+from experiments.e2e_eval.faults.gen_sequences import (BURST_V5_SHA256,
+                                                       _burst_contract)
 
 CONTRACT = _burst_contract(True, gpt=True)
 MODELS = CONTRACT["model_specs"]
@@ -28,9 +30,27 @@ def close(x, y):
     return math.isfinite(x) and math.isclose(x, y, abs_tol=1e-6, rel_tol=1e-10)
 
 
-def measure(report, model, case, hashes):
+def check_common_start(report: dict, model: str) -> None:
+    """Check only the committed initial layout. Recovery is native to each system."""
+    world = MODELS[model]["world_size"]
+    initial = report.get("initial_layout", {})
+    if report["system"] == "chameleon":
+        replicas = initial.get("replicas", [])
+        check(initial.get("version") == 2 and len(replicas) == 8 and all(
+            r["num_microbatches"] == world // 2 and len(r["stages"]) == world // 8
+            and all(s["tp_size"] == len(s["ranks"]) == 1 for s in r["stages"])
+            for r in replicas
+        ), "expected Chameleon TP1/DP8 start")
+    else:
+        check(initial == layout(chain_model(model, world), world, gbs=4 * world),
+              "wrong common initial layout (TP8/DP2, layer ranges, ranks or microbatches)")
+
+
+def measure(report, model, case, hashes, *, common=False):
     world = MODELS[model]["world_size"]
     scale = CONTRACT["scales"][str(world)]
+    if common:
+        check_common_start(report, model)
     gbs = scale["gbs"]
     check(report["sequence_sha256"] == BURST_V5_SHA256 and report.get("fault_stream_version", 5) == 5
           and report["world_size"] == world and report["gbs"] == gbs and case in scale["cases"]
@@ -111,7 +131,7 @@ def collect(root):
                     row.update(status=report["status"], source=str(path))
                 continue
             check(row["status"] != "ok", "duplicate successful run")
-            row.update(status="ok", source=str(path), **measure(report, model, case, hashes))
+            row.update(status="ok", source=str(path), **measure(report, model, case, hashes, common=policies == {"common"}))
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f"{path}: {error}") from error
     return list(rows.values())
@@ -180,6 +200,8 @@ def plot(measured, estimates, path, policy):
     figure.legend(*panels[0, 0].get_legend_handles_labels(), ncols=4, loc="outside upper center", frameon=False)
     if policy == "soft-favorable":
         figure.supxlabel("Asymmetric layout stress test | SOFT best, baselines slowest in candidate grid")
+    elif policy == "common":
+        figure.supxlabel("Shared TP8 / DP2 start selected by predicted SOFT speedup · Chameleon TP1 / DP8")
     figure.savefig(path, dpi=180)
 
 

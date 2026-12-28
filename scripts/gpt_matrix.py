@@ -23,18 +23,23 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(ROOT/repo), *args], text=True).strip()
 
 
-def matrix(model, tag, tokenizers, policy="best-each"):
+def matrix(model, tag, tokenizers, policy="common"):
     """Select only initial layouts. Each system makes its own post-fault decision."""
+    from experiments.e2e_eval.config import chain_model
+
     spec = CONTRACT["model_specs"][model]
     world = spec["world_size"]
     shape = CONTRACT["scales"][str(world)]
-    tp = 4 if model == "g30b" else 2
-    # Keep the asymmetric stress test in a separate ledger, including its reruns.
-    if policy not in ("best-each", "soft-favorable"):
+    if policy not in ("common", "best-each", "soft-favorable"):
         raise ValueError("unknown layout policy")
+    if policy == "common":
+        initial = chain_model(model, world)
+        tp, pp = initial["tp"], initial["pp"]
+    else:
+        tp, pp = (4 if model == "g30b" else 2), 8
     asymmetric = policy == "soft-favorable"
     baseline_tp = 8 if asymmetric else tp
-    baseline_pp = 4 if asymmetric and world == 64 else 8
+    baseline_pp = 4 if asymmetric and world == 64 else pp
     ch_pp = 32 if asymmetric else world // 8
     name = f"g5_{tag}_{policy}_{model}_"
 
@@ -47,7 +52,8 @@ def matrix(model, tag, tokenizers, policy="best-each"):
     library = out("sync") / ("sync" + model) / "library"
     cal = out("cal") / ("cal" + model) / "library"
     dp = out("t0") / ("t0-" + model) / "dp_sync.json"
-    model_cfg = ["--library", library, "--dp-sync", dp]
+    topology = ["--tp", tp, "--pp", pp]
+    model_cfg = ["--library", library, "--dp-sync", dp, *topology]
     common = ["--checked-run", "--build-missing-index"]
     controller = "soft/scripts/batch4_cluster.py"
     jobs = {
@@ -55,7 +61,7 @@ def matrix(model, tag, tokenizers, policy="best-each"):
         "cal": [controller, out("cal"), "--only", "cal" + model, *common],
         "sync": [controller, out("sync"), "--only", "sync" + model, "--calibration-root", cal, *common],
         "smoke": soft("smoke"),
-        "t0": soft("t0", "--tp", tp, "--pp", 8),
+        "t0": soft("t0", *topology),
         "t3": soft("t3", *model_cfg),
     }
     rh_sha, ch_sha = (git(repo, "rev-parse", "HEAD") for repo in ("rh", "ch"))
@@ -101,10 +107,12 @@ def register(key, directory, ledger):
             or any(f.get("contaminated") for f in data["faults"])):
         raise RuntimeError(f"unusable run, inspect {summary}")
     hashes = {}
+    marker = ledger.parent / "layout_policy.txt"
+    common = marker.is_file() and marker.read_text().strip() == "common"
     for path in ledger.glob("*/chain_summary.json"):
         prior = json.loads(path.read_bytes())
-        measure(prior, model, prior["sequence_id"], hashes)
-    measure(data, model, case, hashes)
+        measure(prior, model, prior["sequence_id"], hashes, common=common)
+    measure(data, model, case, hashes, common=common)
     target = ledger / key
     target.mkdir()
     with (target / "chain_summary.json").open("xb") as file:
@@ -144,9 +152,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=CONTRACT["models"], required=True)
     parser.add_argument("--only", default="all")
-    parser.add_argument("--tag", default="v5a")
-    parser.add_argument("--layout-policy", choices=("best-each", "soft-favorable"), default="best-each",
-                        help="best predicted layouts, or deliberately asymmetric layout stress test")
+    parser.add_argument("--tag", default="v5b")
+    parser.add_argument("--layout-policy", choices=("common", "best-each", "soft-favorable"), default="common",
+                        help="common TP8/DP2 start, independent optima, or asymmetric stress test")
     parser.add_argument("--tokenizers", type=Path, default=ROOT / "gpt_tokenizers")
     parser.add_argument("--jobids")
     parser.add_argument("--retry", type=int, help="new output suffix for explicitly selected formal cases")

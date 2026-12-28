@@ -7,19 +7,14 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from experiments.e2e_eval.config import (
-    BURST_V5_SHA256,
-    DENSE_GPT,
-    ENV,
-    RECOVERY_PROBE_ENV,
-    digest,
-    gpt_shape,
-    read_json,
-    source_identity,
-    write_json,
-)
+from experiments.e2e_eval.config import (BURST_V5_SHA256, DENSE_GPT, ENV,
+                                         RECOVERY_PROBE_ENV, chain_model,
+                                         digest, gpt_shape, read_json,
+                                         source_identity, write_json)
 from experiments.e2e_eval.dp_exposure import validate_dp_sync
-from experiments.e2e_eval.faults.gen_sequences import V2, burst_cases, burst_trace, read_sequence
+from experiments.e2e_eval.faults.gen_sequences import (V2, burst_cases,
+                                                       burst_trace,
+                                                       read_sequence)
 from experiments.e2e_eval.node0_evidence import checked_probe
 from experiments.e2e_eval.shared_samples import sha
 from scripts import batch4_cluster as batch
@@ -112,8 +107,8 @@ def main():
     parser.add_argument("--model", choices=DENSE_GPT, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--tokenizer", type=Path)
-    parser.add_argument("--tp", type=int, default=4)
-    parser.add_argument("--pp", type=int, default=8)
+    parser.add_argument("--tp", type=int)
+    parser.add_argument("--pp", type=int)
     parser.add_argument("--case")
     parser.add_argument("--library", type=Path)
     parser.add_argument("--dp-sync", type=Path)
@@ -134,8 +129,17 @@ def main():
         parser.error("samples requires --tokenizer path/to/tokenizer.json")
     if phase in ("main", "t3") and not (args.library and args.dp_sync):
         parser.error("provide --library and --dp-sync from this model")
-    if phase == "t0":
+    if phase in ("t0", "t3", "main"):
+        initial = chain_model(name, world)
+        if args.tp is None:
+            args.tp = initial["tp"]
+        if args.pp is None:
+            args.pp = initial["pp"]
         gpt_shape(name, world, args.tp, args.pp)
+        if phase != "t0" and not args.dry_run:
+            receipt = read_json(args.dp_sync)
+            if (receipt["tp"], receipt["pp"]) != (args.tp, args.pp):
+                parser.error("t0 evidence does not match the requested initial TP/PP")
     if not args.dry_run and (not os.getenv("TMUX") or source_identity()["dirty"]):
         parser.error("run inside tmux from a clean worktree")
     if phase == "main":

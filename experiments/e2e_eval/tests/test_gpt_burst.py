@@ -22,17 +22,19 @@ def test_gpt_launch(tmp_path, name, case):
     resolved = resolve_event(event, active, active, world, burst=True)
     assert len(resolved["failed_ranks"]) == int(case[1:])
     assert event == burst_trace(world, "14b", case)["events"][0]
-    tp = 4 if name == "g30b" else 2
-    table = dict(sequence_id=case, model=name, world_size=world, gbs=4*world, tp=tp, pp=8,
+    tp, pp = 8, world // 16
+    table = dict(sequence_id=case, model=name, world_size=world, gbs=4*world, tp=tp, pp=pp,
                  padded_vocab_size=dims["padded_vocab_size"], sequence_sha256=c.BURST_V5_SHA256,
                  fault_stream_version=5, mtti_s=trace["mtti_s"], budget_gib=30.6,
                  calibration_digest=c.digest("library"), events=[resolved],
-                 initial_layout=c.layout(c.gpt_shape(name, world, tp, 8), world, gbs=4*world))
+                 initial_layout=c.layout(c.gpt_shape(name, world, tp, pp), world, gbs=4*world))
     with pytest.raises(ValueError):
         c.chain_spec(tmp_path, dict(table, sequence_sha256="0"*64), tmp_path)
     suite = SimpleNamespace(root=tmp_path, job="1234", nodes=[f"n{i}" for i in range(world//8)], dry=True)
     chain_run.measure(suite, case, table, tmp_path/"library")
     spec = c.read_json(tmp_path / case / "config/spec.json")
+    assert spec["contract"]["rank_mapping"][-1] == [1, pp-1, 7]
+    assert (spec["model"]["tp"], spec["model"]["pp"]) == (tp, pp)
     assert sh.applies(spec) and str(sh.cache_for(spec)).replace(chr(92), "/") == dims["cache"]
     assert spec["faults"] == [dict(event_id=0, iteration=6, kill_ranks=event["target_ranks"], offset=event["offset"])]
     assert spec["train_iters"] == 15 and spec["checkpoint_interval"] == 0
@@ -64,10 +66,10 @@ def test_smoke_and_reference(tmp_path, monkeypatch, name):
     assert sh.applies(spec) and spec["faults"][0]["iteration"] == 6
     world = c.DENSE_GPT[name]["world_size"]
     manifest = c.generate(tmp_path / "reference", world, 1, "t0-" + name, models=(name,),
-                          cases=("no_fault",), calibration_mode="build", topology=(8, 4))
+                          cases=("no_fault",), calibration_mode="build")
     spec = c.read_json(Path(c.read_json(manifest)["runs"][0]))
     assert spec["train_iters"] == 20 and not spec["faults"] and sh.applies(spec)
-    assert spec["model"]["tp"] == 8 and spec["contract"]["rank_mapping"][-1] == [world//32-1, 3, 7]
+    assert spec["model"]["tp"] == 8 and spec["contract"]["rank_mapping"][-1] == [1, world//16-1, 7]
     with pytest.raises(ValueError):
         burst_trace(128 if world == 64 else 64, name, "S1")
 
@@ -86,6 +88,17 @@ def test_matrix(tmp_path, name, monkeypatch):
     monkeypatch.setattr(gpt_matrix, "git", lambda *args: "1" * 40)
     jobs = gpt_matrix.matrix(name, "v5test", tmp_path)
     formal = gpt_matrix.selected(jobs, "formal")
+    world = c.DENSE_GPT[name]["world_size"]
+    for label, (directory, argv) in jobs.items():
+        assert "_common_" in directory.name
+        if label in ("cal", "sync", "smoke", "samples"):
+            continue
+        if label.startswith("ch_"):
+            assert int(argv[argv.index("--initial-pp")+1]) == world // 8
+        else:
+            prefix = "--initial-" if label.startswith("rh_") else "--"
+            assert argv[argv.index(prefix+"tp")+1] == "8"
+            assert int(argv[argv.index(prefix+"pp")+1]) == world // 16
     assert len(formal) == 16 and len(set(d for d, _ in jobs.values())) == 22
     for case in burst_cases(c.DENSE_GPT[name]["world_size"]):
         for system in gpt_matrix.SYSTEMS:
@@ -94,6 +107,20 @@ def test_matrix(tmp_path, name, monkeypatch):
             assert str(directory) in argv or system == "ch"
     with pytest.raises(ValueError):
         gpt_matrix.selected(jobs, "soft_S1,soft_S1")
+
+
+@pytest.mark.parametrize("phase", ["t3", "main"])
+def test_common_start_rejects_old_t0(tmp_path, phase, monkeypatch, capsys):
+    receipt = tmp_path / "dp_sync.json"
+    c.write_json(receipt, {"tp": 4, "pp": 8})
+    monkeypatch.setattr(gpt_burst.sys, "argv", [
+        "gpt_burst.py", phase, "--model", "g30b", "--dp-sync", str(receipt),
+        "--output", str(tmp_path / phase), "--library", str(tmp_path / "lib"),
+    ])
+    with pytest.raises(SystemExit):
+        gpt_burst.main()
+    assert "t0 evidence does not match" in capsys.readouterr().err
+    assert not (tmp_path / phase).exists()
 
 
 @pytest.mark.parametrize("name", c.DENSE_GPT)
@@ -136,7 +163,7 @@ def test_schema_and_tp_ownership(name, total):
 @pytest.mark.parametrize("name", c.DENSE_GPT)
 def test_distinct_policy_runs(tmp_path, monkeypatch, name):
     monkeypatch.setattr(gpt_matrix, "git", lambda *args: "1"*40)
-    main = gpt_matrix.matrix(name, "trial", tmp_path)
+    main = gpt_matrix.matrix(name, "trial", tmp_path, "best-each")
     stress = gpt_matrix.matrix(name, "trial", tmp_path, "soft-favorable")
     assert {p for p, _ in main.values()}.isdisjoint({p for p, _ in stress.values()})
     for plans, policy in ((main, "best-each"), (stress, "soft-favorable")):
