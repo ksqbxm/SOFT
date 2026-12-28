@@ -20,11 +20,11 @@ def next_window(durations, final):
     return -1.0 if final else statistics.median(durations)
 
 
-def check_initial(rows, hashes, gbs=GBS):
+def check_initial(rows, hashes, gbs=GBS, prefix=20):
     """Fail before the first fault on missing, duplicated, shuffled or corrupted input."""
-    if len(hashes) < 20 * gbs // GBS:
+    if len(hashes) < prefix * gbs // GBS:
         raise ValueError("missing shared cache hashes")
-    for i in range(20):
+    for i in range(prefix):
         batch = [s for rank in rows for s in rank[i]]
         try:
             verify_batch(batch, i + 1, gbs, hashes)
@@ -83,7 +83,8 @@ class ChainObserver:
         self.number = 0
         self.interval_s = self.table.get("interval_s")
         self.deadline = None
-        self.next_iteration = None if self.interval_s else 20
+        self.prefix = 6 if spec.get("model_name") in ("m7b", "m12b", "m24b") else 20
+        self.next_iteration = None if self.interval_s else self.prefix
         self.last_injected = None
         self.done = False
         self.idle = False
@@ -99,7 +100,7 @@ class ChainObserver:
         import torch
 
         if (args.timing_log_level or args.overlap_grad_reduce or args.global_batch_size != self.gbs
-                or args.micro_batch_size != 1 or args.padded_vocab_size != 152576
+                or args.micro_batch_size != 1 or args.padded_vocab_size != self.table.get("padded_vocab_size", 152576)
                 or getattr(args, "nonuniform_parallel_profile_timers", False)
                 or args.sequence_parallel or args.recovery_mtti_seconds != self.table["mtti_s"]):
             raise ValueError("effective chain settings differ from the measured workload")
@@ -143,8 +144,8 @@ class ChainObserver:
             self.store.set(f"input-{self.rec.rank}", json.dumps(self.initial))
         if self.rec.rank == self.leader:
             rows = [json.loads(self.store.get(f"input-{r}")) for r in inputs]
-            check_initial(rows, self.hashes, self.gbs)
-            self.rec.emit("chain_t0_verified", steps=20, samples=20 * self.gbs)
+            check_initial(rows, self.hashes, self.gbs, self.prefix)
+            self.rec.emit("chain_t0_verified", steps=self.prefix, samples=self.prefix * self.gbs)
         self.initial.clear()
 
     def _signal(self):
@@ -177,12 +178,12 @@ class ChainObserver:
         if iteration != self.next_iteration:
             return None
         self.current = self.events[self.number]
-        if self.table.get("fault_stream_version") in (2, 3):
+        if self.table.get("fault_stream_version") in (2, 3, 4):
             runtime = self.space["get_active_nonuniform_parallel_runtime"]()
             active = set(runtime.topology.layout.active_ranks)
             expected = (self.events[self.number - 1]["active_ranks"] if self.number
                         else range(self.table["world_size"]))
-            if self.table["fault_stream_version"] == 3:
+            if self.table["fault_stream_version"] in (3, 4):
                 event, = registered_burst(self.table)["events"]
                 targets = event["target_ranks"]
             else:
@@ -292,10 +293,10 @@ class ChainObserver:
         if step["skipped"]:
             raise RuntimeError(f"skipped chain step {i}")
         verdict = self.killer.control.commit(i) if self.killer else None
-        if i <= 20:
+        if i <= self.prefix:
             self.initial.append(step["samples"])
             self.durations.append(end-start)
-            if i == 20:
+            if i == self.prefix:
                 self.origin = end
                 self._check_initial()
                 self._boundary(i, statistics.median(self.durations[3:]))

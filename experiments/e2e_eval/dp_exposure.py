@@ -8,11 +8,19 @@ _STEPS = range(1, 21)
 _WINDOW = range(4, 21)
 
 
-def _contract(world):
+def _contract(world, model="14b", tp=4, pp=8):
+    if __package__:
+        from .config import MISTRAL, mistral_shape, vocabulary
+    else:
+        from config import MISTRAL, mistral_shape, vocabulary
+    if model in MISTRAL:
+        mistral_shape(model, world, tp, pp)
+    elif (model not in ("8b", "14b", "32b") or (tp, pp) != (4, 8)):
+        raise ValueError("unexpected model or topology")
     if world not in (64, 128, 256):
         raise ValueError("invalid t0 world size")
-    dp = world // 32
-    return dict(schema=f"soft-dp{dp}-v1", tp=4, pp=8, dp=dp, gbs=4 * world, padded_vocab_size=152576)
+    dp = world // (tp * pp)
+    return dict(schema=f"soft-dp{dp}-v1", tp=tp, pp=pp, dp=dp, gbs=4 * world, padded_vocab_size=vocabulary(model))
 
 
 def _reduce(samples, sizes, bandwidth, *, dp=None):
@@ -77,12 +85,13 @@ def validate_dp_sync(record, world=None, *, model="14b"):
             raise ValueError(f"invalid DP {field}")
     if world is None:
         world = len(record.get("rank_mapping") or ())
-    if (record.get("model", "14b") != model or model not in ("8b", "14b", "32b")
-            or any(record.get(k) != v for k, v in _contract(world).items())
-            or record.get("rank_mapping") != [[r // 32, r // 4 % 8, r % 4] for r in range(world)]):
+    tp, pp = record.get("tp", 4), record.get("pp", 8)
+    if (record.get("model", "14b") != model or len(record.get("grad_bytes_by_rank", ())) != world
+            or any(record.get(k) != v for k, v in _contract(world, model, tp, pp).items())
+            or record.get("rank_mapping") != [[r // (tp * pp), r // tp % pp, r % tp] for r in range(world)]):
         raise ValueError("wrong DP execution contract")
     try:
-        expected = _reduce(record["samples"], record["grad_bytes_by_rank"], bandwidth=None)
+        expected = _reduce(record["samples"], record["grad_bytes_by_rank"], bandwidth=None, dp=record["dp"])
     except (TypeError, KeyError) as exc:
         raise ValueError("malformed DP evidence") from exc
     if any(record.get(k) != v for k, v in expected.items()):
@@ -90,11 +99,11 @@ def validate_dp_sync(record, world=None, *, model="14b"):
     return record
 
 
-def calibrate_dp(commits, world, *, commit, cache_sha256, rank_mapping, execution_contract_digest, model="14b"):
+def calibrate_dp(commits, world, *, commit, cache_sha256, rank_mapping, execution_contract_digest, model="14b", tp=4, pp=8):
     """Fit the ring bandwidth on the heaviest card at the measured world size."""
-    record = dict(_contract(world), commit=commit, cache_sha256=cache_sha256, rank_mapping=rank_mapping,
+    record = dict(_contract(world, model, tp, pp), commit=commit, cache_sha256=cache_sha256, rank_mapping=rank_mapping,
                   execution_contract_digest=execution_contract_digest)
-    record.update(exposure(commits, world))
+    record.update(exposure(commits, world, dp=record["dp"]))
     if model != "14b":
         record["model"] = model
     return validate_dp_sync(record, world, model=model)

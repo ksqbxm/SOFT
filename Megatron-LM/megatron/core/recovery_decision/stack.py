@@ -107,9 +107,10 @@ def _validate_cross_layout_sync(data):
         return
     evidence = data.get("sync_probe", {})
     model = data.get("model_name")
-    if model not in ("8b", "14b", "32b"):
+    nodes = {"8b": 4, "14b": 4, "32b": 8, "m7b": 4, "m12b": 4, "m24b": 6}
+    if model not in nodes:
         raise ValueError("unknown cross-layout sync model")
-    expected = dict(model=model, nodes=8 if model == "32b" else 4, dp=2,
+    expected = dict(model=model, nodes=nodes[model], dp=2,
                     global_batch_size=32, fit="narrow", holdout="holdout")
     observed = [evidence.get(k) for k in ("control_exposed_s", "fit_exposed_s", "holdout_exposed_s")]
     bandwidth = comm.get("gradient_bytes_per_s")

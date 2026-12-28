@@ -1,4 +1,4 @@
-"""Paired DP2 probe for the Qwen3 cross-layout gradient synchronization model."""
+"""Paired DP2 probe for cross-layout gradient synchronization."""
 
 import hashlib
 import math
@@ -9,9 +9,17 @@ import sys
 import time
 from pathlib import Path
 
-from experiments.e2e_eval.config import (MODELS, ROOT, digest, read_json,
-                                         train_argv, validate_train_argv,
-                                         write_json)
+from experiments.e2e_eval.config import (
+    MISTRAL,
+    MODELS,
+    ROOT,
+    digest,
+    read_json,
+    train_argv,
+    validate_train_argv,
+    vocabulary,
+    write_json,
+)
 
 CONTROL = ((8, 20), (8, 20))
 SHAPES = {
@@ -20,6 +28,21 @@ SHAPES = {
     "holdout": ((4, 9), (2, 5), (1, 3), (1, 3), (8, 20)),
 }
 MODEL_SHAPES = {
+    "m7b": {
+        "control": ((4, 8),) * 4,
+        "narrow": ((8, 16), (4, 8), (1, 2), (1, 2), (2, 4)),
+        "holdout": ((4, 8), (2, 4), (1, 2), (1, 2), (8, 16)),
+    },
+    "m12b": {
+        "control": ((4, 10),) * 4,
+        "narrow": ((8, 20), (4, 9), (1, 3), (1, 3), (2, 5)),
+        "holdout": ((4, 9), (2, 5), (1, 3), (1, 3), (8, 20)),
+    },
+    "m24b": {
+        "control": ((4, 7), (4, 7), (4, 6), (4, 6), (4, 7), (4, 7)),
+        "narrow": ((8, 14), (4, 7), (1, 2), (1, 2), (2, 3), (4, 6), (4, 6)),
+        "holdout": ((4, 6), (2, 3), (1, 2), (1, 2), (4, 7), (4, 6), (8, 14)),
+    },
     "14b": SHAPES,
     "8b": {
         "control": ((4, 9),) * 4,
@@ -124,7 +147,7 @@ def collect(suite, model: str = "14b") -> None:
         comparison = overlap_baseline(control, suite.library)
     program = "scripts/sync14_probe.py"
     suite.step(1, out / "check.log", program, "check", suite.library, *extra, env=CPU_ENV)
-    spec = dict(model=dict(MODELS[model], tp=1, pp=1), gbs=32, recompute=True, method="soft",
+    spec = dict(model_name=model, model=dict(MODELS[model], tp=1, pp=1), gbs=32, recompute=True, method="soft",
                 mode="smoke" if overlap else "formal", seed=1234, faults=[], train_iters=ITERS,
                 overlap_grad_reduce=overlap,
                 recovery_calibration_mode="require", recovery_calibration_root=suite.library,
@@ -196,8 +219,12 @@ def worker(run: Path, argv: list[str]) -> None:
         if (cfg.curr_iteration != len(rows) or cfg.global_batch_size != 32 or cfg.micro_batch_size != 1
                 or cfg.overlap_grad_reduce != overlap or cfg.nonuniform_overlap_grad_reduce != ("on" if overlap else "off")
                 or cfg.timing_log_level or cfg.recompute_granularity != "full"
-                or cfg.sequence_parallel or torch.distributed.get_world_size() != world or cfg.padded_vocab_size != 152576):
+                or cfg.sequence_parallel or torch.distributed.get_world_size() != world
+                or cfg.padded_vocab_size != vocabulary(cfg.recovery_calibration_data["model_name"])):
             raise ValueError("unexpected DP2 training context")
+        model = cfg.recovery_calibration_data["model_name"]
+        if model in MISTRAL and (cfg.qk_layernorm or cfg.rotary_base != MISTRAL[model]["rope_theta"]):
+            raise ValueError(f"unexpected {model} attention configuration")
         marks.clear()
         for key in ("start", "ready", "done"):
             marks[key] = torch.cuda.Event(enable_timing=True)
@@ -292,8 +319,7 @@ def summarize(run: Path, name: str, model: str = "14b", *, overlap: bool = False
 def cpu_modules():
     """Import the exact check/fit dependencies without loading the training stack."""
     from experiments.e2e_eval import chain_planner
-    from experiments.e2e_eval.planner_cpu.recovery_decision.calibration import \
-        hw_digest
+    from experiments.e2e_eval.planner_cpu.recovery_decision.calibration import hw_digest
 
     return chain_planner, hw_digest
 

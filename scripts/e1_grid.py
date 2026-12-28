@@ -10,14 +10,18 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "Megatron-LM")]
 
-from experiments.e2e_eval.config import ENV, IMAGE, MODELS, train_argv
+from experiments.e2e_eval.config import ENV, IMAGE, MISTRAL, MODELS, train_argv, vocabulary
 from experiments.e2e_eval.dataset_helpers import check
-from experiments.e2e_eval.planner_cpu.recovery_decision.calibration import \
-    hw_digest
+from experiments.e2e_eval.planner_cpu.recovery_decision.calibration import hw_digest
 from experiments.e2e_eval.planner_cpu.recovery_decision.layout_gen import (
-    GRID_LAYER_CHOICES, generate_e1_grid_layouts, layout_from_spec)
+    GRID_LAYER_CHOICES,
+    generate_e1_grid_layouts,
+    layout_from_spec,
+)
 from experiments.e2e_eval.planner_cpu.recovery_decision.model_shape import (
-    qwen3_8b_shape, replica_stage_memory_estimator)
+    qwen3_8b_shape,
+    replica_stage_memory_estimator,
+)
 from experiments.e2e_eval.store_launch import agent_command
 
 # Nodes and segment order from the reduced plan. Keep the wider groups
@@ -39,6 +43,27 @@ REDUCED_14B = {
 # Keep the original 8B diagnostics separate. Chain grids fit every TP and
 # role from the current model, with 16 microbatches and full recomputation.
 CHAIN_GRIDS = {
+    "m7b": {
+        "fitting-2n-m7b-A": [(1, 1), (2, 4), (8, 16), (4, 10), (1, 1)],
+        "fitting-2n-m7b-B": [(2, 4), (1, 2), (1, 4), (2, 8), (8, 10), (2, 4)],
+        "fitting-2n-m7b-C": [(8, 11), (4, 11), (4, 10)],
+        "fitting-2n-m7b-D": [(4, 7), (4, 9), (8, 16)],
+        "holdout-2n-m7b-E": [(1, 2), (1, 3), (2, 6), (4, 9), (8, 12)],
+    },
+    "m12b": {
+        "fitting-2n-m12b-A": [(1, 1), (2, 4), (8, 24), (4, 10), (1, 1)],
+        "fitting-2n-m12b-B": [(2, 4), (1, 2), (1, 4), (2, 10), (8, 16), (2, 4)],
+        "fitting-2n-m12b-C": [(8, 17), (4, 13), (4, 10)],
+        "fitting-2n-m12b-D": [(4, 9), (4, 9), (8, 22)],
+        "holdout-2n-m12b-E": [(1, 2), (1, 3), (2, 6), (4, 11), (8, 18)],
+    },
+    "m24b": {
+        "fitting-3n-m24b-A": [(1, 1), (2, 3), (8, 14), (8, 15), (4, 6), (1, 1)],
+        "fitting-3n-m24b-B": [(2, 3), (1, 1), (1, 2), (2, 4), (8, 13), (8, 14), (2, 3)],
+        "fitting-3n-m24b-C": [(8, 13), (8, 14), (4, 7), (4, 6)],
+        "fitting-3n-m24b-D": [(4, 6), (4, 6), (8, 14), (8, 14)],
+        "holdout-3n-m24b-E": [(1, 1), (1, 2), (2, 4), (4, 7), (8, 13), (8, 13)],
+    },
     "8b": {
         "fitting-2n-8b-A": [(1, 1), (2, 4), (8, 20), (4, 10), (1, 1)],
         "fitting-2n-8b-B": [(2, 4), (1, 2), (1, 4), (2, 10), (8, 12), (2, 4)],
@@ -60,10 +85,11 @@ CHAIN_MODEL = {name: model for model, grid in CHAIN_GRIDS.items() for name in gr
 
 def model_dims(model_name: str) -> SimpleNamespace:
     """Expected tokenizer-padded architecture used by both the fit and the planner."""
-    m = MODELS[model_name.removesuffix("-control")]
+    target = model_name.removesuffix("-control")
+    m = MODELS[target]
     return SimpleNamespace(num_layers=m["layers"], hidden_size=m["hidden"], ffn_hidden_size=m["ffn"],
                            num_attention_heads=m["heads"], num_query_groups=m["groups"], kv_channels=m["kv"],
-                           padded_vocab_size=152064 if model_name == "8b" else 152576,
+                           padded_vocab_size=152064 if model_name == "8b" else vocabulary(target),
                            recompute_granularity=None if model_name == "8b" else "full",
                            seq_length=2048, micro_batch_size=1, impl="local")
 
@@ -154,7 +180,8 @@ def worker(layout, run, iters):
     nodes = sum(s["tp_size"] for r in raw["replicas"] for s in r["stages"]) // 8
     model_name = CHAIN_MODEL.get(layout.parent.name)
     reduced = bool(model_name) or layout.parent.name in REDUCED
-    spec = dict(model=dict(MODELS[model_name or "8b"], tp=1, pp=1), gbs=16 if model_name else 32, method="soft",
+    spec = dict(model_name=model_name, model=dict(MODELS[model_name or "8b"], tp=1, pp=1),
+                gbs=16 if model_name else 32, method="soft",
                 recompute=bool(model_name), mode="smoke", diagnostic=True, seed=1234, faults=[],
                 train_iters=iters, recovery_calibration_mode="build",
                 recovery_mtti_seconds=1800 * 256 // (8 * nodes))
@@ -172,7 +199,7 @@ def worker(layout, run, iters):
         args += ["--nonuniform-parallel-profile-timers-warmup", "3"]
     # The normal tokenizer pads to the layout's TP LCM. Keep the 8b anchor
     # fixed even when calibration deliberately varies that LCM.
-    if model_name != "14b":
+    if model_name != "14b" and model_name not in MISTRAL:
         args += ["--padded-vocab-size", "152576" if model_name else "152064"]
     args[args.index("--nonuniform-parallel-profile-timers-output") + 1] = str(run / "profile.jsonl")
     run.mkdir(parents=True, exist_ok=True)
@@ -201,7 +228,8 @@ if __name__ == "__main__":
     grid.add_argument("root", type=Path)
     grid.add_argument("--hbm-gib", type=float, required=True)
     grid.add_argument("--reduced", action="store_true")
-    grid.add_argument("--model", choices=("8b", "14b", "8b-control", "32b-control"), default="8b")
+    grid.add_argument("--model", choices=("8b", "14b", "8b-control", "32b-control",
+                                          *(f"{m}-control" for m in MISTRAL)), default="8b")
     launch = sub.add_parser("worker")
     launch.add_argument("layout", type=Path)
     launch.add_argument("run", type=Path)

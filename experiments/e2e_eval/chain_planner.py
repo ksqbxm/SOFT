@@ -14,17 +14,28 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from .config import (CHAIN_SMOKE_MODEL, CONTROL_PATH, ENV, IMAGE, MODELS,
-                     RECOVERY_PROBE_ENV, chain_hbm_profile, digest, layout,
-                     rank_mapping, read_json, write_json)
+from .config import (
+    CHAIN_SMOKE_MODEL,
+    CONTROL_PATH,
+    ENV,
+    IMAGE,
+    MISTRAL,
+    MODELS,
+    RECOVERY_PROBE_ENV,
+    chain_hbm_profile,
+    digest,
+    layout,
+    mistral_shape,
+    rank_mapping,
+    read_json,
+    vocabulary,
+    write_json,
+)
 from .faults.gen_sequences import burst_trace, read_sequence, resolve_event
 from .node0_evidence import checked_probe
-from .planner_cpu.nonuniform_parallel_groups import \
-    _process_group_specs_by_namespace
-from .planner_cpu.nonuniform_parallel_layout import (NonuniformParallelLayout,
-                                                     ParameterSemanticId)
-from .planner_cpu.nonuniform_parallel_migration import (ParameterSpec,
-                                                        param_schema_digest)
+from .planner_cpu.nonuniform_parallel_groups import _process_group_specs_by_namespace
+from .planner_cpu.nonuniform_parallel_layout import NonuniformParallelLayout, ParameterSemanticId
+from .planner_cpu.nonuniform_parallel_migration import ParameterSpec, param_schema_digest
 from .planner_cpu.recovery_decision import stack as engine
 from .planner_cpu.recovery_decision.compiler import decide
 from .planner_cpu.recovery_decision.search import SearchConfig
@@ -41,11 +52,11 @@ EXPECTED = {"14b": (40, 1140), "32b": (2, 64)}
 
 def model_args(model: str, mtti: int, *, smoke=False) -> SimpleNamespace:
     """Build the production model context without importing training entrypoints."""
-    dims = CHAIN_SMOKE_MODEL if smoke else MODELS[model]
+    dims = MODELS[model] if not smoke or model in MISTRAL else CHAIN_SMOKE_MODEL
     return SimpleNamespace(
         num_layers=dims["layers"], hidden_size=dims["hidden"], ffn_hidden_size=dims["ffn"],
         num_attention_heads=dims["heads"], num_query_groups=dims["groups"], kv_channels=dims["kv"],
-        padded_vocab_size=152576, global_batch_size=128, micro_batch_size=1, seq_length=2048,
+        padded_vocab_size=vocabulary(model), qk_layernorm=model not in MISTRAL, global_batch_size=128, micro_batch_size=1, seq_length=2048,
         bf16=True, timing_log_level=0, overlap_grad_reduce=False, sequence_parallel=False,
         recompute_granularity="full", use_flash_attn=False, recovery_mtti_seconds=mtti,
     )
@@ -66,6 +77,8 @@ def parameter_schema(args: SimpleNamespace) -> dict:
         "mlp.linear_fc1": ParameterSpec(0, 2, (2 * f, h)),
         "mlp.linear_fc2": ParameterSpec(1, 1, (h, f)),
     }
+    if not getattr(args, "qk_layernorm", True):
+        del weights["self_attention.q_layernorm"], weights["self_attention.k_layernorm"]
     return {
         ParameterSemanticId("embedding", None, "word_embeddings.weight"): vocab,
         ParameterSemanticId("output", None, "weight"): vocab,
@@ -92,7 +105,7 @@ def load_library(path: Path, model: str = "14b") -> dict:
     data = read_json(path)
     provenance = data.get("provenance", {})
     hw = data.get("hardware_env", {})
-    expected = dict(nodes=3 if model == "32b" else 2, dp=1, global_batch_size=16, seq_length=2048, micro_batch_size=1,
+    expected = dict(nodes=3 if model in ("32b", "m24b") else 2, dp=1, global_batch_size=16, seq_length=2048, micro_batch_size=1,
                     overlap_grad_reduce=False, recompute_granularity="full")
     if (data.get("model_name") != model or data.get("image") != IMAGE or hw.get("TORCH_COMPILE_DISABLE") != "1"
             or any(data.get("workload", {}).get(k) != v for k, v in expected.items())
@@ -233,10 +246,16 @@ def minimum_copies(source, victims) -> int:
 
 def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, library: dict, *,
            smoke: bool = False, global_uniform: bool | None = None, dp_sync=None,
-           memory_feasible: bool = False) -> dict:
+           memory_feasible: bool = False, initial_tp: int = 4) -> dict:
     """Walk one sequence. A failure closes only this path. No later event is silently removed."""
     v2 = global_uniform is not None
-    burst = sequence.get("schema_version") == 3
+    burst = sequence.get("schema_version") in (3, 4)
+    if model in MISTRAL and not smoke:
+        if not burst:
+            raise ValueError("Mistral requires a v4 burst")
+        mistral_shape(model, sequence["world_size"], initial_tp, pp)
+    elif initial_tp != 4:
+        raise ValueError("only v4 permits a different TP")
     if memory_feasible and (not v2 or model != "32b" or smoke or burst or budget != BUDGET):
         raise ValueError("steady headroom retry is for standard 32B A-11 only")
     if burst:
@@ -244,10 +263,10 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
         if (not v2 or smoke or sequence != burst_trace(world, model, sequence.get("burst_case"))
                 or mtti != sequence["mtti_s"]
                 or library.get("model_name") != model or not dp_sync or dp_sync.get("model", "14b") != model
-                or dp_sync.get("dp") != world // 32):
+                or dp_sync.get("dp") != world // (pp * initial_tp)):
             raise ValueError("burst requires the frozen trace and matching calibration")
     elif smoke:
-        if model != "14b" or pp != 2 or library:
+        if model not in ("14b", *MISTRAL) or pp != 2 or library:
             raise ValueError("expected scaled 14B smoke without library")
     elif v2 and model != "14b":
         world = sequence["world_size"]
@@ -259,7 +278,7 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
         raise ValueError("14B requires a library, 32B uses only priors")
     args = model_args(model, mtti, smoke=smoke and v2)
     if v2:
-        if pp != (2 if smoke else 8):
+        if model not in MISTRAL and pp != (2 if smoke else 8):
             raise ValueError("TP4 chain topology mismatch")
         args.global_batch_size = (256 if smoke else 1024 if sequence["sequence_id"].startswith("T4-")
                                   else 4 * sequence["world_size"])
@@ -268,16 +287,16 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
     gbs = args.global_batch_size
     if smoke:
         args.num_layers = 8
-        raw = layout(CHAIN_SMOKE_MODEL, 16, gbs=gbs)
+        raw = layout(dict(MODELS[model], layers=8, tp=4, pp=2), 16, gbs=gbs)
         source = NonuniformParallelLayout.from_dict(raw)
     elif v2:
         source = NonuniformParallelLayout.from_dict(layout(
-            dict(MODELS[model], tp=4, pp=pp), sequence["world_size"], gbs=gbs))
+            dict(MODELS[model], tp=initial_tp, pp=pp), sequence["world_size"], gbs=gbs))
     else:
         source = initial_layout(model, pp, sequence["world_size"])
     schema = parameter_schema(args)
     events = []
-    path = dict(model=model, world_size=sequence["world_size"], tp=4 if smoke or v2 else 8, pp=pp, dp=len(source.replicas), layers=args.num_layers,
+    path = dict(model=model, world_size=sequence["world_size"], tp=initial_tp if smoke or v2 else 8, pp=pp, dp=len(source.replicas), layers=args.num_layers,
                 gbs=gbs, mtti_s=mtti, budget_gib=budget, hardware_bytes=HARDWARE_BYTES,
                 sequence_id=sequence["sequence_id"], initial_layout=source.to_dict(), events=events,
                 calibration=f"{model}_e1" if library else "uncalibrated_prior",

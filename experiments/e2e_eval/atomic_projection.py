@@ -6,12 +6,9 @@ from config import (
     ATOMIC,
     CASES,
     INTERVALS,
-    MODELS,
-    digest,
-    model_preset,
-    surviving_ranks,
-    write_json,
 )
+from config import QWEN_MODELS as MODELS
+from config import digest, model_preset, surviving_ranks, write_json
 from evidence import active_after, workload_evidence
 from report import write_csv
 from simulate import index_measurements, measurement_key, simulate

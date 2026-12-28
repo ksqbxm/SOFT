@@ -8,10 +8,19 @@ import sys
 from pathlib import Path
 
 from baseline_contract import initial_layout_issue, validate_import
-from config import (ATOMIC, ATOMIC_VERSION, CASES, METHODS, MODELS,
-                    SCHEMA_VERSION, WORLD_SIZES, digest, external_dir,
-                    generate, parallel_identity, read_json, validate_spec,
-                    write_json)
+from config import ATOMIC, ATOMIC_VERSION, CASES, METHODS
+from config import QWEN_MODELS as MODELS
+from config import (
+    SCHEMA_VERSION,
+    WORLD_SIZES,
+    digest,
+    external_dir,
+    generate,
+    parallel_identity,
+    read_json,
+    validate_spec,
+    write_json,
+)
 from evidence import workload_evidence
 from launcher import run_spec
 from parse_logs import parse_run

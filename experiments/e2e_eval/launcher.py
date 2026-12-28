@@ -13,10 +13,23 @@ from pathlib import Path
 
 import preflight
 import slurm_steps
-from config import (ATOMIC, CHAIN_NO_FAULT, DATA, ROOT, TOKENIZER,
-                    cyclic_samples, digest, external_dir, layout, read_json,
-                    source_identity, surviving_ranks, train_argv,
-                    validate_spec, write_json)
+from config import (
+    ATOMIC,
+    CHAIN_NO_FAULT,
+    DATA,
+    ROOT,
+    TOKENIZER,
+    cyclic_samples,
+    digest,
+    external_dir,
+    layout,
+    read_json,
+    source_identity,
+    surviving_ranks,
+    train_argv,
+    validate_spec,
+    write_json,
+)
 from nfs import publish_marker, refresh_directory, wait_file, wait_files
 from store_launch import agent_command
 
@@ -134,7 +147,7 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
                 raise FileExistsError(f"chain output must be fresh: {run}")
         else:
             run.mkdir(parents=True, exist_ok=False)
-        from shared_samples import CACHE, applies, verify
+        from shared_samples import CACHE, applies, cache_for, verify
 
         cyclic = cyclic_samples(spec)
         if cyclic:
@@ -145,9 +158,10 @@ def run_spec(spec_path: Path, jobid: str, nodelist: str, dry_run: bool = False,
         if applies(spec):
             if spec["seed"] != 1234 or (not cyclic and spec["train_iters"] > 1500):
                 raise ValueError("14B evaluation outside shared sample contract")
-            checksum = verify(CACHE)
-            batches = read_json(CACHE / "cache.json")["batch_sha256"]
-            write_json(run / "shared_samples.json", dict(directory=str(CACHE), cache_sha256=checksum,
+            directory = cache_for(spec)
+            checksum = verify(CACHE) if directory == CACHE else verify(directory, model=spec["model_name"])
+            batches = read_json(directory / "cache.json")["batch_sha256"]
+            write_json(run / "shared_samples.json", dict(directory=str(directory), cache_sha256=checksum,
                                                         batch_sha256=batches if cyclic else batches[:spec["train_iters"]]))
         # Claim shared directories on the host before container workers can create
         # root-owned parents for control_plane.json, online decisions or profiles.

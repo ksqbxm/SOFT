@@ -37,7 +37,7 @@ def validate_table(table, initial, args, faults, capacity):
             or not table["events"] or len(table["events"]) != len(faults)):
         raise ValueError("T3 table and live model, calibration or schedule disagree")
     external = table.get("recovery_external_bytes", 0)
-    profile = chain_hbm_profile(table["world_size"]) if table.get("tp") == 4 else None
+    profile = chain_hbm_profile(table["world_size"]) if table.get("tp") == 4 or table.get("fault_stream_version") == 4 else None
     if profile and (table.get("recovery_profile") != profile or external != profile["reserve_bytes"]
             or table["recovery_limit_bytes"] != table["hardware_bytes"] - table["recovery_margin_bytes"] - external):
         raise ValueError("stale T3 recovery memory budget")
@@ -85,7 +85,7 @@ def install(args, layout, faults, schema, capacity, hbm):
     if _timed_coordinator:
         return
     fields = ("num_layers hidden_size num_attention_heads num_query_groups ffn_hidden_size kv_channels "
-              "padded_vocab_size seq_length decoder_seq_length global_batch_size micro_batch_size "
+              "padded_vocab_size qk_layernorm seq_length decoder_seq_length global_batch_size micro_batch_size "
               "recompute_granularity sequence_parallel use_flash_attn fp32_residual_connection bf16 fp16 "
               "timing_log_level overlap_grad_reduce recovery_mtti_seconds").split()
     job = dict(table=table, args={k: getattr(args, k) for k in fields if hasattr(args, k)}, hbm=hbm,

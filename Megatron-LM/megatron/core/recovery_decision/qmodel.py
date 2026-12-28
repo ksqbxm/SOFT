@@ -191,7 +191,7 @@ class DPSync:
         if not 0 < bandwidth < float("inf"):
             raise ValueError("invalid DP gradient bandwidth")
         h = args.hidden_size
-        return cls(bandwidth, int(shape.decoder_params_per_layer) - 2*h, 2*(h + args.kv_channels),
+        return cls(bandwidth, int(shape.decoder_params_per_layer) - 2*h, 2*(h + (args.kv_channels if getattr(args, "qk_layernorm", True) else 0)),
                    int(shape.embedding_params), h)
 
     @lru_cache(maxsize=4096)

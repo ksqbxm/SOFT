@@ -9,12 +9,30 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from experiments.e2e_eval.config import (DATA, IMAGE, MODELS, TOKENIZER,
-                                         contract, digest, read_json,
-                                         source_identity, write_json)
-from experiments.e2e_eval.shared_samples import (CACHE, COLUMNS, COUNT, GBS,
-                                                 RUNS, SEQ, TOKENIZER_SHA256,
-                                                 VOCAB, sha, verify, witness)
+from experiments.e2e_eval.config import (
+    DATA,
+    IMAGE,
+    MODELS,
+    TOKENIZER,
+    contract,
+    digest,
+    read_json,
+    source_identity,
+    write_json,
+)
+from experiments.e2e_eval.shared_samples import (
+    CACHE,
+    COLUMNS,
+    COUNT,
+    GBS,
+    RUNS,
+    SEQ,
+    TOKENIZER_SHA256,
+    VOCAB,
+    sha,
+    verify,
+    witness,
+)
 from scripts import batch4_cluster as cluster
 
 T0 = "soft_chain_20261214_t0_14b"
@@ -162,19 +180,29 @@ def compare_events(rows, arrays):
     return dict(checked=len(rows), equal=len(rows)-len(changes), different=len(changes), changes=changes)
 
 
-def metadata(out, arrays, count, inputs, commit):
+def metadata(out, arrays, count, inputs, commit, name="14b"):
     """Publish the five arrays under the existing shared component contract."""
-    dims = dict(MODELS["14b"], tp=8, pp=4)
-    ref = contract(dict(model=dims, model_name="14b", world_size=256, gbs=GBS, seed=1234,
-                        mode="t0-14b", faults=[], recompute=True))
-    ref.update(dataset_iters=count // GBS, lr_decay_iters=18, padded_vocab_size=VOCAB)
+    from experiments.e2e_eval.config import (
+        LR_DECAY_ITERS,
+        MISTRAL,
+        initial_layer_ranges,
+        vocabulary,
+    )
+
+    dims = dict(MODELS[name], tp=8, pp=4)
+    vocab = vocabulary(name)
+    world = MISTRAL[name]["world_size"] if name in MISTRAL else 256
+    decay = LR_DECAY_ITERS[world] if name in MISTRAL else 18
+    ref = contract(dict(model=dims, model_name=name, initial_layer_ranges=initial_layer_ranges(dims), world_size=world, gbs=GBS, seed=1234,
+                        mode="t0-14b" if name == "14b" else "cache", faults=[], recompute=True))
+    ref.update(dataset_iters=count // GBS, lr_decay_iters=decay, padded_vocab_size=vocab)
     files = {k: sha(out / (k+".npy")) for k in (*COLUMNS, "sample_ids")}
     batches = [digest([witness(arrays, i) for i in range(start, start + GBS)])
                for start in range(0, count, GBS)]
     anchors = {str(i): witness(arrays, i)[2] for i in range(8)}
     dtypes = ("main_params_dtype", "main_grads_dtype", "exp_avg_dtype", "exp_avg_sq_dtype")
     model = dict(num_layers=dims["layers"], hidden_size=dims["hidden"], ffn_hidden_size=dims["ffn"],
-                 num_attention_heads=dims["heads"], num_query_groups=8, kv_channels=128, padded_vocab_size=VOCAB,
+                 num_attention_heads=dims["heads"], num_query_groups=8, kv_channels=128, padded_vocab_size=vocab,
                  layernorm_epsilon=1e-5, attention_dropout=.1, hidden_dropout=.1, global_batch_size=GBS,
                  seed=1234, recompute_granularity="full", recompute_method="uniform", recompute_num_layers=1,
                  eod_mask_loss=False, reset_position_ids=False, reset_attention_mask=False,
@@ -183,7 +211,7 @@ def metadata(out, arrays, count, inputs, commit):
     optimizer = dict(adam_beta1=.9, adam_beta2=.999, adam_eps=1e-8, weight_decay=.01, lr=1e-5,
                      min_lr=1e-6, lr_decay_style="cosine", lr_warmup_iters=0, clip_grad=1.)
     write_json(out / "effective.json", dict(
-        **optimizer, lr_decay_iters=18, init_method_std=.02, reset_position_ids=False, reset_attention_mask=False,
+        **optimizer, lr_decay_iters=decay, init_method_std=.02, reset_position_ids=False, reset_attention_mask=False,
         eod_mask_loss=False, calculate_per_token_loss=False, decoupled_weight_decay=True, scaled_init=True,
         apply_wd_to_qk_layernorm=False, sample_arrays_sha256=files, **dict.fromkeys(dtypes, "fp32")))
     write_json(out / "samples.json", dict(schema_version=1, seq_length=SEQ, seed=1234, split="98,1,1",
@@ -191,7 +219,7 @@ def metadata(out, arrays, count, inputs, commit):
         arrays={k: dict(file=k+".npy", sha256=v) for k, v in files.items()}))
     evidence = dict(input_sha256=inputs, effective_model={k: str(v) for k, v in model.items()}, sample_anchors=anchors)
     write_json(out / "cache.json", dict(schema_version=1, source_commit=commit, reference_contract=ref,
-        count=count, seq=SEQ, batch_sha256=batches, per_token=False, loss_scale=None, lr_decay_iters=18, files=files,
+        count=count, seq=SEQ, batch_sha256=batches, per_token=False, loss_scale=None, lr_decay_iters=decay, files=files,
         optimizer=dict(**optimizer, optimizer="adam", use_distributed_optimizer=False),
         evidence_identity=evidence, generator_argv=sys.argv,
         metadata_sha256={k: sha(out/k) for k in ("effective.json", "samples.json")}))

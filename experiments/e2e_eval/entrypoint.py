@@ -14,9 +14,23 @@ import sys
 import time
 from pathlib import Path
 
-from config import (ATOMIC, CHAIN_NO_FAULT, DATA, P3_MODES, ROOT, SPLIT_T0,
-                    T0_MODELS, TOKENIZER, chain_hbm_profile, cyclic_samples,
-                    read_json, validate_train_argv, write_json)
+from config import (
+    ATOMIC,
+    CHAIN_NO_FAULT,
+    DATA,
+    MISTRAL,
+    P3_MODES,
+    ROOT,
+    SPLIT_T0,
+    T0_MODELS,
+    TOKENIZER,
+    chain_hbm_profile,
+    cyclic_samples,
+    read_json,
+    validate_train_argv,
+    vocabulary,
+    write_json,
+)
 from nfs import publish_marker
 
 
@@ -193,6 +207,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
     cyclic = cyclic_samples(spec)
     mode = spec.get("mode")
     t0 = mode in T0_MODELS or mode in SPLIT_T0
+    initial_steps = 6 if mode == "chain" and spec.get("model_name") in MISTRAL else 20
     measure_dp = cyclic and (t0 or spec["case_id"].startswith("T4-"))
     if mode in SPLIT_T0:
         import torch.distributed as c10d
@@ -215,8 +230,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         from chain_observer import ChainObserver
 
         if spec.get("supplement_case"):
-            from experiments.e2e_eval.supplement_soft import (
-                observe_weighting, transfer_payload)
+            from experiments.e2e_eval.supplement_soft import observe_weighting, transfer_payload
 
         chain = ChainObserver(spec, recorder, space)
         recorder.external_budget = chain.table.get("recovery_external_bytes")
@@ -270,9 +284,9 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
         if cyclic:
             position = effective.nonuniform_parallel_rank
             location = [position.replica_id, position.stage_id, position.tp_rank]
-            if effective.padded_vocab_size != spec["contract"]["padded_vocab_size"] or effective.padded_vocab_size != 152576:
-                raise ValueError("padded vocabulary must be 152576")
-            if (not chain or iteration < 20) and location != spec["contract"]["rank_mapping"][physical]:
+            if effective.padded_vocab_size != spec["contract"]["padded_vocab_size"] or effective.padded_vocab_size != vocabulary(spec.get("model_name")):
+                raise ValueError(f"padded vocabulary must be {vocabulary(spec.get('model_name'))}")
+            if (not chain or iteration < initial_steps) and location != spec["contract"]["rank_mapping"][physical]:
                 raise ValueError(f"wrong initial placement on rank {physical}: {location}")
         if first:
             first = False
@@ -310,7 +324,9 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                           "main_params_dtype", "main_grads_dtype", "exp_avg_dtype", "exp_avg_sq_dtype")
                 if "comparison_overlap" in spec or spec.get("mode") in P3_MODES:
                     fields += ("overlap_grad_reduce", "timing_log_level", "nonuniform_parallel_profile_timers")
-                evidence = dict(input_sha256=fingerprint_inputs(), runtime=recorder.runtime_identity,
+                evidence = dict(input_sha256=(read_json(Path(MISTRAL[spec["model_name"]]["cache"]) / "cache.json")
+                                              ["evidence_identity"]["input_sha256"]
+                                              if spec.get("model_name") in MISTRAL else fingerprint_inputs()), runtime=recorder.runtime_identity,
                                 effective_model={k: str(getattr(effective, k, None)) for k in fields})
                 if cyclic:
                     evidence.update(padded_vocab_size=effective.padded_vocab_size, lr_decay_iters=effective.lr_decay_iters,
@@ -484,7 +500,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                           peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                           **({"peak_reserved_bytes": torch.cuda.max_memory_reserved()}
                              if spec.get("mode") in P3_MODES or chain else {}))
-            if (chain and pending["fault"]) or ((chain or t0) and iteration == 20):
+            if (chain and pending["fault"]) or ((chain or t0) and iteration == initial_steps):
                 record_hbm(recorder, "commit", iteration)
             if chain:
                 chain.commit(state, pending.pop("chain_state"), pending["previous_commit"], now)
@@ -696,11 +712,12 @@ def main() -> None:
                 return
         # Load normal imports/adaptors before choosing the actual training globals.
         namespace = runpy.run_path(str(script), run_name="e2e_bootstrap")
-        from shared_samples import CACHE, SharedRows, applies
+        from shared_samples import SharedRows, applies, cache_for
 
         shared = None
         if applies(spec):
             receipt = read_json(Path(spec["output_dir"]) / "shared_samples.json")
+            CACHE = cache_for(spec)
             if receipt["directory"] != str(CACHE):
                 raise ValueError("unexpected shared 14B sample path")
             shared = SharedRows(CACHE, receipt["cache_sha256"])
@@ -733,8 +750,7 @@ def main() -> None:
             raise
         finally:
             if spec["mode"] == "chain":
-                from hcu_megatron.features_manager.nonuniform.chain_table import \
-                    finish_chain_shadow
+                from hcu_megatron.features_manager.nonuniform.chain_table import finish_chain_shadow
 
                 primary = sys.exc_info()[1]
                 try:

@@ -3,12 +3,28 @@ import hashlib
 from pathlib import Path
 
 if __package__:
-    from .config import (CONTROL_PATH, DATA, TOKENIZER, cyclic_samples, digest,
-                         read_json)
+    from .config import (
+        CONTROL_PATH,
+        DATA,
+        MISTRAL,
+        TOKENIZER,
+        cyclic_samples,
+        digest,
+        read_json,
+        vocabulary,
+    )
     from .faults.gen_sequences import burst_cases
 else:
-    from config import (CONTROL_PATH, DATA, TOKENIZER, cyclic_samples, digest,
-                        read_json)
+    from config import (
+        CONTROL_PATH,
+        DATA,
+        MISTRAL,
+        TOKENIZER,
+        cyclic_samples,
+        digest,
+        read_json,
+        vocabulary,
+    )
     from faults.gen_sequences import burst_cases
 
 RUNS = Path("/public/home/qianyj1/harry/lxh/e2e_runs")
@@ -18,16 +34,24 @@ COLUMNS = {"tokens": "<i8", "labels": "<i8", "loss_mask": "<f4", "position_ids":
 TOKENIZER_SHA256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
 
 
+def cache_for(spec):
+    if spec["model_name"] in MISTRAL:
+        return Path(MISTRAL[spec["model_name"]]["cache"])
+    return CACHE
+
+
 def applies(spec):
     """Model controls use the same immutable Qwen3 token rows as 14B."""
     if spec["method"] != "soft":
         return False
+    if spec["model_name"] in MISTRAL and spec.get("case_id") == "smoke":
+        return (spec["mode"], spec["world_size"], spec["gbs"]) == ("chain", 16, 256)
     if spec.get("supplement_case"):
         return (spec["model_name"] in ("8b", "14b", "32b") and spec["world_size"] in (56, 64, 128)
                 and spec["mode"] in ("t0-" + spec["model_name"], "chain") and cyclic_samples(spec))
     if spec["model_name"] != "14b":
         world, mode = spec.get("world_size"), spec.get("mode")
-        return (spec["model_name"] in ("8b", "32b") and world in (64, 128, 256)
+        return (spec["model_name"] in ("8b", "32b", *MISTRAL) and world in (64, 128, 256)
                 and spec["gbs"] == 4 * world
                 and (mode == "t0-" + spec["model_name"] or
                      (mode == "chain" and (spec.get("case_id") == CONTROL_PATH[world]
@@ -54,7 +78,7 @@ def verify_batch(batch, step, gbs, hashes):
     return digest(batch)
 
 
-def committed_rows(group, layout):
+def committed_rows(group, layout, vocab=VOCAB):
     """Check actual rank placement and concatenate witnesses by logical replica offset."""
     rows = {r["rank"]: r for r in group}
     samples = []
@@ -64,7 +88,7 @@ def committed_rows(group, layout):
             for tp, rank in enumerate(segment["ranks"]):
                 row = rows.get(rank)
                 location = [replica["replica_id"], stage, tp]
-                if not row or row.get("rank_location") != location or row.get("padded_vocab_size") != VOCAB:
+                if not row or row.get("rank_location") != location or row.get("padded_vocab_size") != vocab:
                     raise ValueError(f"invalid rank mapping or vocabulary on rank {rank}")
                 expected.add(rank)
                 count = replica["num_microbatches"] if stage == tp == 0 else 0
@@ -92,7 +116,7 @@ def witness(arrays, idx):
     return [idx, int(arrays["loss_mask"][idx].sum()), h.hexdigest()]
 
 
-def verify(root, count=COUNT):
+def verify(root, count=COUNT, model="14b"):
     """Verify all payloads once on the controller, outside training."""
     cache = read_json(root / "cache.json")
     sums = {name: value for value, name in (
@@ -105,11 +129,17 @@ def verify(root, count=COUNT):
         if path.is_symlink() or sha(path) != expected:
             raise ValueError(f"shared cache checksum mismatch: {name}")
     contract = cache["reference_contract"]
+    if model in MISTRAL:
+        match = (contract["tokenizer"] == "NullTokenizer" and contract["data_path"] == MISTRAL[model]["cache"]
+                 and len(cache["evidence_identity"]["input_sha256"]["tokenizer.json"]) == 64)
+    else:
+        model = "14b"
+        match = (contract["tokenizer"] == TOKENIZER and contract["data_path"] == DATA and
+                 cache["evidence_identity"]["input_sha256"]["tokenizer.json"] == TOKENIZER_SHA256)
     if (cache["count"] != count or len(cache["batch_sha256"]) != count // GBS or cache["seq"] != SEQ or contract["seed"] != 1234
-            or contract["gbs"] != GBS or contract["model_name"] != "14b"
-            or contract["padded_vocab_size"] != VOCAB or contract["split"] != "98,1,1"
-            or contract["tokenizer"] != TOKENIZER or contract["data_path"] != DATA
-            or cache["evidence_identity"]["input_sha256"]["tokenizer.json"] != TOKENIZER_SHA256
+            or contract["gbs"] != GBS or contract["model_name"] != model
+            or contract["padded_vocab_size"] != vocabulary(model) or contract["split"] != "98,1,1"
+            or not match
             or cache["files"] != {name: sums[name + ".npy"] for name in (*COLUMNS, "sample_ids")}):
         raise ValueError("incompatible shared 14B cache")
     return sums["cache.json"]

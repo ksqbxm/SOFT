@@ -7,10 +7,20 @@ from collections import defaultdict, deque
 from pathlib import Path
 
 from experiments.e2e_eval.chain_report import _peaks, _step, _windows
-from experiments.e2e_eval.config import (CHAIN_NO_FAULT, P3_MODES, ROOT,
-                                         T0_MODELS, chain_model, digest,
-                                         generate, read_json, run_window,
-                                         write_json)
+from experiments.e2e_eval.config import (
+    CHAIN_NO_FAULT,
+    MISTRAL,
+    P3_MODES,
+    ROOT,
+    T0_MODELS,
+    chain_model,
+    digest,
+    generate,
+    read_json,
+    run_window,
+    vocabulary,
+    write_json,
+)
 from experiments.e2e_eval.dp_exposure import calibrate_dp
 from experiments.e2e_eval.node0_evidence import validate_receipt
 
@@ -24,7 +34,7 @@ def _no_fault_report(run, spec, report, steps):
     if "placement" in provenance:
         report["placement"] = provenance["placement"]
     contract = spec["contract"]
-    if (source["dirty"] or contract["padded_vocab_size"] != 152576
+    if (source["dirty"] or contract["padded_vocab_size"] != vocabulary(report["model"])
             or digest(contract) != spec["execution_contract_digest"]):
         raise ValueError("unverified t0 execution contract or dirty source")
     receipt = read_json(run / "shared_samples.json")
@@ -32,7 +42,7 @@ def _no_fault_report(run, spec, report, steps):
     commits = {i: {r: steps[r][i] for r in range(world)} for i in range(1, spec["train_iters"] + 1)}
     intervals = []
     for i, group in commits.items():
-        step = _step(i, group, set(range(world)), gbs, receipt["batch_sha256"], 0, contract["initial_layout"])
+        step = _step(i, group, set(range(world)), gbs, receipt["batch_sha256"], 0, contract["initial_layout"], contract["padded_vocab_size"])
         if not all(math.isfinite(v) for v in step["loss_by_rank"].values()):
             raise ValueError(f"nonfinite loss at step {i}")
         step.update(commit_wall_ns=group[0]["wall_ns"], learning_rate=group[0]["learning_rate"],
@@ -54,12 +64,11 @@ def _no_fault_report(run, spec, report, steps):
     if spec["mode"] in ("reference-14b", "loss116-14b"):
         return
     if "supplement_case" in spec:
-        from experiments.e2e_eval.supplement_soft import \
-            calibrate_supplement_dp
+        from experiments.e2e_eval.supplement_soft import calibrate_supplement_dp
 
         report["dp_sync"] = calibrate_supplement_dp(spec, report, commits)
         return
-    sync = calibrate_dp(commits, world, model=report["model"], commit=source["commit"],
+    sync = calibrate_dp(commits, world, model=report["model"], tp=report["tp"], pp=report["pp"], commit=source["commit"],
                         cache_sha256=receipt["cache_sha256"],
                         rank_mapping=contract["rank_mapping"], execution_contract_digest=digest(contract))
     report["dp_sync"] = sync
@@ -106,7 +115,9 @@ def memory_report(run: Path) -> dict:
     shared = spec["mode"] in CHAIN_NO_FAULT
     world, count = spec["world_size"], spec["train_iters"]
     model = T0_MODELS.get(spec["mode"], "14b" if shared else "32b")
-    if "supplement_case" in spec:
+    if model in MISTRAL:
+        tp, pp, gbs = spec["model"]["tp"], spec["model"]["pp"], 4 * world
+    elif "supplement_case" in spec:
         tp, pp = spec["model"]["tp"], spec["model"]["pp"]
         gbs = 128 * (world // (tp * pp))
     else:
@@ -152,7 +163,7 @@ def memory_report(run: Path) -> dict:
             if shared:
                 start, end = commit["interval_start_s"], commit["interval_end_s"]
                 if (commit.get("rank_location") != spec["contract"]["rank_mapping"][rank]
-                        or commit.get("padded_vocab_size") != 152576):
+                        or commit.get("padded_vocab_size") != vocabulary(model)):
                     raise ValueError(f"invalid T0 rank mapping or vocab rank {rank} step {i}")
                 if (not math.isfinite(start) or not math.isfinite(end) or end <= start
                         or not math.isclose(end - start, commit["commit_interval_s"])
@@ -246,7 +257,7 @@ def collect(suite, part: str) -> None:
         model = T0_MODELS.get(part, "14b" if part in CHAIN_NO_FAULT else "32b")
         world = suite.world_size if part in CHAIN_NO_FAULT else 256
         manifest = generate(out, world, 1, part, models=(model,), methods=("soft",), cases=("no_fault",),
-                            calibration_mode="build", reference_mtti_s=600, index_cache_policy=suite.index_cache_policy)
+                            calibration_mode="build", reference_mtti_s=600, index_cache_policy=suite.index_cache_policy, topology=getattr(suite, "topology", None))
         path, = map(Path, read_json(manifest)["runs"])
         result = launcher.run_spec(path, suite.job, ",".join(suite.nodes[:world // 8]), dry_run=suite.dry,
                                    pool=getattr(suite, "pool", None))

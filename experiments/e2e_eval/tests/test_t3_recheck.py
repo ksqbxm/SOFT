@@ -39,7 +39,7 @@ def test_comparison_keeps_failed_gate_and_unknown_old_gap(tmp_path, monkeypatch)
     old, new = tmp_path / "old", tmp_path / "new"
     _matrix(old, t3.OLD)
     monkeypatch.setattr(cluster, "source_identity", lambda: dict(commit=t3.NEW, dirty=False))
-    monkeypatch.setattr(cluster, "new_output", lambda path, dry: path)
+    monkeypatch.setattr(cluster, "new_output", lambda path, dry, *, only=(): path)
 
     def controller():
         assert "--checked-run" in sys.argv and sys.argv[sys.argv.index("--only") + 1] == "t3-14b"

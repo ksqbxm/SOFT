@@ -31,7 +31,13 @@ ATOMIC = "atomic256"
 ATOMIC_VERSION = 4
 # Independent, uncalibrated 64-card t0 pair. No override for production modes.
 SPLIT_T0 = {"split64-1": "1", "split64-0": "0"}
+_MISTRAL_RAW = (Path(__file__).parent / "faults/burst_v4.json").read_bytes()
+BURST_V4_SHA256 = "40296e4206ee42e3209c67ccff5756e9e9a2b5afc1e6d43e5b55dcbac0a71439"
+if hashlib.sha256(_MISTRAL_RAW).hexdigest() != BURST_V4_SHA256:
+    raise ValueError("changed Mistral contract")
+MISTRAL = json.loads(_MISTRAL_RAW)["model_specs"]
 T0_MODELS = {"t0-14b": "14b", "t0-8b": "8b", "t0-32b": "32b"}
+T0_MODELS.update({"t0-" + name: name for name in MISTRAL})
 CHAIN_NO_FAULT = (*T0_MODELS, "reference-14b", "loss116-14b", *SPLIT_T0)
 P3_MODES = {"p3-pp4": 4, "p3-pp8": 8, **dict.fromkeys(CHAIN_NO_FAULT, 8)}
 # Same horizon for t0, reference and both fault families at a given scale.
@@ -48,6 +54,24 @@ MODELS = {
     "14b": dict(layers=40, hidden=5120, ffn=17408, heads=40, groups=8, kv=128, tp=4, pp=4),
     "32b": dict(layers=64, hidden=5120, ffn=25600, heads=64, groups=8, kv=128, tp=8, pp=4),
 }
+QWEN_MODELS = tuple(MODELS)
+for _model, _spec in MISTRAL.items():
+    MODELS[_model] = dict({k: _spec[k] for k in ("layers", "hidden", "ffn", "heads", "groups", "kv")},
+                          tp=4, pp=8)
+
+
+def vocabulary(name):
+    return MISTRAL[name]["padded_vocab_size"] if name in MISTRAL else 152576
+
+
+def mistral_shape(name, world, tp, pp):
+    dims = MODELS[name]
+    if (MISTRAL[name]["world_size"] != world or tp not in (1, 2, 4, 8) or pp < 1
+            or dims["layers"] % pp or world % (tp * pp) or world // (tp * pp) < 2):
+        raise ValueError("invalid Mistral topology")
+    return dict(dims, tp=tp, pp=pp)
+
+
 CHAIN_SMOKE_MODEL = dict(MODELS["14b"], layers=8, tp=4, pp=2)
 WORLD_SIZES = (32, 64, 128, 256)
 TOPOLOGY_256 = {"8b": (8, 4), "14b": (4, 8), "32b": (8, 8)}
@@ -230,6 +254,8 @@ def chain_model(name: str, world: int) -> dict:
     """TP4 × PP8 for t0 and validated chain tables."""
     if world not in LR_DECAY_ITERS or name not in MODELS:
         raise ValueError("wrong no-fault model or device count")
+    if name in MISTRAL:
+        return mistral_shape(name, world, 4, 8)
     return dict(MODELS[name], tp=4, pp=8)
 
 
@@ -325,11 +351,11 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
     if burst:
         trace = registered_burst(table)
         expected, = trace["events"]
-        if (table.get("fault_stream_version") != 3 or len(table["events"]) != 1
+        if (table.get("fault_stream_version") != (4 if model in MISTRAL else 3) or len(table["events"]) != 1
                 or table["events"][0]["failed_ranks"] != expected["target_ranks"]
                 or any(table["events"][0].get(k) != v for k, v in expected.items())):
             raise ValueError("wrong physical burst")
-    elif model != "14b" and (model not in ("8b", "32b") or name != CONTROL_PATH.get(table["world_size"])):
+    elif not (smoke and model in MISTRAL) and model != "14b" and (model not in ("8b", "32b") or name != CONTROL_PATH.get(table["world_size"])):
         raise ValueError("model controls require the matching A-11 stream")
     scale = {f"T4-{n}": n for n in LR_DECAY_ITERS}
     multi = {f"{family}-11-w{n}": n for n in (64, 128) for family in ("A", "B")}
@@ -337,6 +363,11 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
         multi[name] = table["world_size"]
     world = 16 if smoke else scale.get(name, multi.get(name, 256))
     dims = dict(CHAIN_SMOKE_MODEL) if smoke else chain_model(model, world)
+    prefix = 20
+    if model in MISTRAL:
+        dims = (dict(MODELS[model], tp=4, pp=2, layers=8) if smoke else
+                mistral_shape(model, world, table["tp"], table["pp"]))
+        prefix = 6
     gbs = 256 if smoke else 1024 if name in scale else 4 * world
     mtti = 600 * (256 // world) if name in multi else 600
     timed = name == "A-11-short"
@@ -345,16 +376,16 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
             or (name in scale and [e["failed_ranks"] for e in table["events"]] != [[34]])):
         raise ValueError("invalid T4/T5 schedule")
     if (table["initial_layout"] != layout(dims, world, gbs=gbs) or table["budget_gib"] != 30.6
-            or table["gbs"] != gbs or table.get("padded_vocab_size") != 152576
+            or table["gbs"] != gbs or table.get("padded_vocab_size") != vocabulary(model)
             or table.get("world_size", world) != world or table["mtti_s"] != mtti
             or bool(table["calibration_digest"]) == smoke):
         raise ValueError("invalid chain topology or calibration")
     events = table["events"]
-    faults = [dict(event_id=i, iteration=20+6*i, kill_ranks=e["failed_ranks"], offset=e["offset"])
+    faults = [dict(event_id=i, iteration=prefix+6*i, kill_ranks=e["failed_ranks"], offset=e["offset"])
               for i, e in enumerate(events)]
     spec = dict(schema_version=SCHEMA_VERSION, run_id=run.name, method="soft", model_name=model,
                 model=dims, world_size=world, gbs=gbs, repeat_id=0, mode="chain", case_id=table["sequence_id"],
-                seed=1234, faults=faults, checkpoint_interval=0, train_iters=1500 if timed else 20+9*len(events),
+                seed=1234, faults=faults, checkpoint_interval=0, train_iters=1500 if timed else prefix+9*len(events),
                 recompute=True, image=IMAGE, env=dict(_mode_env("chain", world),
                     SOFT_CHAIN_TABLE=str(run / "table.json"),
                     NCCL_DEBUG="INFO", NCCL_DEBUG_SUBSYS="INIT", TORCH_CPP_LOG_LEVEL="INFO",
@@ -415,7 +446,11 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
         raise ValueError("P3 only permits one uncalibrated no-fault feasibility run with production flags")
     if world not in WORLD_SIZES or (world == 32 and spec["mode"] == "formal") or spec["method"] not in ("soft", "ckpt_restart"):
         raise ValueError("unsupported world size or method")
-    if m != model_preset(spec["model_name"], world, spec["mode"]):
+    if spec["model_name"] in MISTRAL:
+        if spec["mode"] != "t0-" + spec["model_name"] or m != mistral_shape(
+                spec["model_name"], world, m["tp"], m["pp"]):
+            raise ValueError("wrong Mistral t0")
+    elif m != model_preset(spec["model_name"], world, spec["mode"]):
         raise ValueError("model differs from the reference topology or dimensions")
     # Preserve the frozen v4 examples and old measurements without inferring
     # their overlap policy. Only specs with the explicit policy can launch.
@@ -483,7 +518,7 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
     _, end, interval = run_window(spec["mode"], spec["case_id"], world)
     if spec["train_iters"] != end or spec["checkpoint_interval"] != interval:
         raise ValueError("configuration differs from experiment window")
-    if spec["recompute"] is not (spec["model_name"] in ("14b", "32b") or spec["mode"] == "t0-8b"):
+    if spec["recompute"] is not (spec["model_name"] in ("14b", "32b", *MISTRAL) or spec["mode"] == "t0-8b"):
         raise ValueError("configuration differs from required recompute policy")
     if atomic and (spec.get("workload_id") != digest(spec.get("contract")) or spec["fault_seed"] != 1234):
         raise ValueError("atomic workload fingerprint or shared fault seed differs")
@@ -530,6 +565,11 @@ def contract(spec: dict) -> dict:
                         initial_layout=raw, sample_cycle=192000, measurement_semantics="soft-chain-v2")
         if spec["mode"] == "chain":
             workload["steady_window"] = dict(skip=3, minimum=3, maximum=6, cv_limit=.03)
+    if spec["model_name"] in MISTRAL:
+        profile = MISTRAL[spec["model_name"]]
+        workload.update(padded_vocab_size=profile["padded_vocab_size"], tokenizer="NullTokenizer",
+                        data_path=profile["cache"], model_id=profile["hub"])
+        workload["architecture"].update(qk_layernorm=False, rotary_base=profile["rope_theta"])
     return workload
 
 
@@ -552,12 +592,12 @@ def parallel_identity(spec):
 
 
 def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "formal",
-             models: tuple = tuple(MODELS), methods: tuple = METHODS, cases: tuple = CASES,
+             models: tuple = QWEN_MODELS, methods: tuple = METHODS, cases: tuple = CASES,
              seed: int = 1234, fault_seed: int = 1234, reference_mtti_s: int = 1800,
              calibration_mode: str = "require", diagnostic: bool = False, s15_overlap=None,
              index_cache_policy: str = "require", comparison_library: Path | None = None,
              comparison_overlap: str | None = None, pin_resihp: str | None = None,
-             donor_report: bool = False) -> Path:
+             donor_report: bool = False, topology=None) -> Path:
     """Generate a de-duplicated matrix; JSON files are also valid YAML."""
     output = external_dir(output)
     if world not in WORLD_SIZES or repeats < 1 or mode not in ("formal", "smoke", ATOMIC, *P3_MODES):
@@ -576,7 +616,7 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
     manifest = dict(schema_version=version, output_dir=str(output), world_size=world, mode=mode,
                     image=IMAGE, env=env, runs=[])
     for name in models:
-        m = model_preset(name, world, mode)
+        m = mistral_shape(name, world, *topology) if topology else model_preset(name, world, mode)
         for method in methods:
             for case in cases:
                 if name != "14b" and case in ("same_node_double", "cross_node_double", "node_failure"):
@@ -592,7 +632,7 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                                 gbs=4 * world if mode in CHAIN_NO_FAULT else 128 if mode in P3_MODES else 16 * world // (m["tp"] * m["pp"]),
                                 repeat_id=repeat, mode=mode, case_id=case, seed=seed, faults=faults,
                                 fault_seed=fault_seed, checkpoint_interval=interval, train_iters=end,
-                                recompute=name in ("14b", "32b") or mode == "t0-8b",
+                                recompute=name in ("14b", "32b", *MISTRAL) or mode == "t0-8b",
                                 image=IMAGE, env=env, output_dir=str(output / run_id),
                                 reference_mtti_s=reference_mtti_s, recovery_mtti_seconds=reference_mtti_s * (256 // world),
                                 recovery_calibration_mode=calibration_mode, diagnostic=diagnostic,
@@ -651,6 +691,15 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
               "train-iters": spec["train_iters"], "seed": spec["seed"], "tokenizer-model": TOKENIZER,
               "data-path": DATA,
               "data-cache-path": INDEX_CACHE if "index_cache_policy" in spec else run_dir / "data_cache"}
+    if spec.get("model_name") in MISTRAL:
+        profile = MISTRAL[spec["model_name"]]
+        args.remove("--qk-layernorm")
+        args[args.index("--rotary-base")+1] = str(profile["rope_theta"])
+        args[args.index("--tokenizer-type")+1] = "NullTokenizer"
+        del values["tokenizer-model"], values["data-path"]
+        # Mock indices only. The evaluation hook verifies and serves frozen token rows.
+        args += ["--mock-data", "--vocab-size", str(profile["padded_vocab_size"]),
+                 "--padded-vocab-size", str(profile["padded_vocab_size"]), "--norm-epsilon", "1e-5"]
     for key, value in values.items():
         args += [f"--{key}", str(value)]
     if spec["recompute"]:
@@ -714,8 +763,9 @@ def validate_train_argv(spec: dict, args: list[str]) -> None:
         flag = "--make-vocab-size-divisible-by"
         divisor = 1024 // spec["model"]["tp"] if spec.get("supplement_case") else 256
         if (options.count(flag) != 1 or args[options.index(flag):options.index(flag)+2] != [flag, str(divisor)]
-                or "--padded-vocab-size" in options or spec["contract"]["padded_vocab_size"] != 152576):
-            raise ValueError("chain requires fixed padded vocabulary 152576")
+                or spec["contract"]["padded_vocab_size"] != vocabulary(spec["model_name"])
+                or ("--padded-vocab-size" in options) != (spec["model_name"] in MISTRAL)):
+            raise ValueError("chain requires fixed padded vocabulary")
     overlap_option = "--nonuniform-overlap-grad-reduce"
     formal = spec["mode"] != "smoke"
     if spec["mode"] in P3_MODES:

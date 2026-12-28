@@ -5,16 +5,26 @@ from types import SimpleNamespace
 import pytest
 
 from experiments.e2e_eval import chain_planner as cp
-from experiments.e2e_eval.config import MODELS, digest, read_json, write_json
+from experiments.e2e_eval.config import MISTRAL, MODELS, digest, read_json, write_json
 from experiments.e2e_eval.dp_exposure import calibrate_dp
 from experiments.e2e_eval.tests.test_chain_planner import _library
 from scripts import batch4_cluster as cluster
-from scripts import chain_run
+from scripts import chain_run, e1_fit, e1_grid
 from scripts import sync14_probe as probe
 from scripts import t3_fast
 
+SYNC_NODES = [("8b", 4), ("32b", 8), ("m7b", 4), ("m12b", 4), ("m24b", 6)]
 
-@pytest.mark.parametrize("model,nodes", [("8b", 4), ("32b", 8)])
+
+def check_mistral_argv(argv, model):
+    assert "--mock-data" in argv and "--qk-layernorm" not in argv
+    assert "--tokenizer-model" not in argv and "--data-path" not in argv
+    assert argv.count("--padded-vocab-size") == 1
+    assert int(argv[argv.index("--padded-vocab-size") + 1]) == MISTRAL[model]["padded_vocab_size"]
+    assert int(argv[argv.index("--rotary-base") + 1]) == MISTRAL[model]["rope_theta"]
+
+
+@pytest.mark.parametrize("model,nodes", SYNC_NODES)
 def test_model_probe_commands(tmp_path, model, nodes):
     suite = cluster.Collection(SimpleNamespace(
         dry_run=True, output=tmp_path / "preview", only=(f"sync{model}",),
@@ -29,6 +39,8 @@ def test_model_probe_commands(tmp_path, model, nodes):
         assert argv[argv.index("--num-layers") + 1] == str(MODELS[model]["layers"])
         assert argv[argv.index("--recompute-granularity") + 1] == "full"
         assert argv[argv.index("--nonuniform-overlap-grad-reduce") + 1] == "off"
+        if model in MISTRAL:
+            check_mistral_argv(argv, model)
         layout = cp.NonuniformParallelLayout.from_dict(read_json(folder / "layout.json"))
         assert set(layout.active_ranks) == set(range(nodes * 8))
         assert int(argv[argv.index("--make-vocab-size-divisible-by") + 1]) * layout.local_tp_lcm == 1024
@@ -44,13 +56,13 @@ def test_model_probe_commands(tmp_path, model, nodes):
         assert cp._memory(layout, cp.engine._memory_estimator(args, layout, {}), 30.6)["headroom_gib"] >= 1
 
 
-@pytest.mark.parametrize("model,nodes", [("8b", 4), ("32b", 8)])
+@pytest.mark.parametrize("model,nodes", SYNC_NODES)
 def test_model_sync_fit_and_holdout(tmp_path, monkeypatch, model, nodes):
     data = read_json(_library(tmp_path / "fixture", monkeypatch))
     monkeypatch.setenv("DTK_VERSION", "test")
     args = cp.model_args(model, 600)
     data.update(model_name=model, model_fingerprint=cp.engine._model_fingerprint(args))
-    data["workload"]["nodes"] = 2 if model == "8b" else 3
+    data["workload"]["nodes"] = cluster.CONTROL_CAL[f"cal{model}"]
     data["comm"]["boundary_payload_bytes"] = args.hidden_size * 2048 * 2
     library = tmp_path / "base"
     write_json(library / f"calibration_{data['model_fingerprint']}_{data['hw_digest']}.json", data)
@@ -77,7 +89,7 @@ def test_model_sync_fit_and_holdout(tmp_path, monkeypatch, model, nodes):
     assert result["provenance"]["cross_layout_sync"] == f"measured_{model}_dp2"
     assert result["sync_probe"]["nodes"] == nodes
     assert result["sync_probe"]["model"] == model
-    for world in (64, 128, 256):
+    for world in (() if model in MISTRAL else (64, 128, 256)):
         with monkeypatch.context() as patch:
             check_chain_preview(tmp_path / str(world), out / "library", result, model, patch, world)
     bad = run / f"rank-{nodes * 8 - 1}.json"
@@ -88,7 +100,8 @@ def test_model_sync_fit_and_holdout(tmp_path, monkeypatch, model, nodes):
         probe.summarize(run, name, model)
 
 
-@pytest.mark.parametrize("model,nodes,size", [("8b", 2, 16), ("32b", 3, 20)])
+@pytest.mark.parametrize("model,nodes,size", [
+    ("8b", 2, 16), ("32b", 3, 20), ("m7b", 2, 16), ("m12b", 2, 20), ("m24b", 3, 20)])
 def test_model_calibration_commands(tmp_path, model, nodes, size):
     part = f"cal{model}"
     suite = cluster.Collection(SimpleNamespace(
@@ -102,6 +115,37 @@ def test_model_calibration_commands(tmp_path, model, nodes, size):
         assert argv[argv.index("-N") + 1] == str(nodes)
         assert f"-{nodes}n-{model}-" in argv[-4]
     assert int(bw[bw.index("--mbytes") + 1]) == size
+
+
+@pytest.mark.parametrize("model", MISTRAL)
+def test_mistral_e1_fit(tmp_path, monkeypatch, model):
+    monkeypatch.setenv("SLURM_PROCID", "0")
+    monkeypatch.setenv("MASTER_ADDR", "localhost")
+    monkeypatch.setattr(e1_grid, "check", lambda: None)
+    monkeypatch.setattr(e1_grid, "subprocess", SimpleNamespace(run=lambda *a, **kw: None,
+                                                              DEVNULL=e1_grid.subprocess.DEVNULL))
+    monkeypatch.setattr(e1_grid, "ENV", {})
+    monkeypatch.setenv("TORCH_COMPILE_DISABLE", "1")
+    monkeypatch.setenv("SOFT_INDEX_CACHE_POLICY", "require")
+    samples = {}
+    paths = e1_grid.generate_reduced(tmp_path, 30.6, model + "-control")
+    assert len(paths) == 5
+    for path in paths:
+        layout = e1_grid.Path(path)
+        run = layout.parent / "run"
+        e1_grid.worker(layout, run, 10)
+        context = read_json(run / "context.json")
+        check_mistral_argv(context["argv"], model)
+        assert context["model_name"] == model
+        assert context["stages"][-1]["layers"][1] == MODELS[model]["layers"]
+        assert context["nodes"] == cluster.CONTROL_CAL[f"cal{model}"]
+        if context["layout"].startswith("fitting-"):
+            for i, stage in enumerate(context["stages"]):
+                start, end = stage["layers"]
+                role = (end - start, int(i == 0), int(i + 1 == len(context["stages"])))
+                for phase in ("fwd", "bwd"):
+                    samples[phase, stage["tp_size"], role] = [10 * role[0] + 1 + role[1] + role[2]]
+    assert e1_fit.fit(samples)["fwd"]["theta_us_per_layer"] == pytest.approx(dict.fromkeys("1248", 10))
 
 
 def check_chain_preview(tmp_path, library, data, model, monkeypatch, world):

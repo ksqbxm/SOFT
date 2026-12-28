@@ -12,16 +12,14 @@ from collections import defaultdict
 from pathlib import Path
 
 if __package__:
-    from .config import digest, parse_json, rank_mapping, read_json, write_json
+    from .config import MISTRAL, digest, parse_json, rank_mapping, read_json, vocabulary, write_json
     from .dp_exposure import exposure
-    from .faults.gen_sequences import (V2, read_sequence, registered_burst,
-                                       resolve_event)
+    from .faults.gen_sequences import V2, read_sequence, registered_burst, resolve_event
     from .shared_samples import COUNT, GBS, VOCAB, committed_rows, verify_batch
 else:
-    from config import digest, parse_json, rank_mapping, read_json, write_json
+    from config import MISTRAL, digest, parse_json, rank_mapping, read_json, vocabulary, write_json
     from dp_exposure import exposure
-    from faults.gen_sequences import (V2, read_sequence, registered_burst,
-                                      resolve_event)
+    from faults.gen_sequences import V2, read_sequence, registered_burst, resolve_event
     from shared_samples import COUNT, GBS, VOCAB, committed_rows, verify_batch
 
 
@@ -120,7 +118,7 @@ def _cost(steps, wall, gbs, idle, *, timed=False, kill_ack=None):
     return result
 
 
-def _read(path, clock, errors, gbs, external_budget, drains):
+def _read(path, clock, errors, gbs, external_budget, drains, prefix=T0):
     hbm, hosts = defaultdict(list), {}
     commits, marks, phases, waits = defaultdict(dict), {}, {}, defaultdict(dict)
     capacity, clocks, t0_ready = {}, {}, False
@@ -134,7 +132,7 @@ def _read(path, clock, errors, gbs, external_budget, drains):
             _check(rank not in group, "duplicate commit")
             group[rank] = row
         elif event == "chain_t0_verified" and rank == clock:
-            t0_ready = row["steps"] == T0 and row["samples"] == T0 * gbs
+            t0_ready = row["steps"] == prefix and row["samples"] == prefix * gbs
         elif event == "runtime":
             capacity[str(rank)] = row["memory_bytes"]
             if row.get("hostname"):
@@ -171,7 +169,7 @@ def _lines(path):
         yield from stream
 
 
-def _step(i, rows, active, gbs, expected, clock, layout):
+def _step(i, rows, active, gbs, expected, clock, layout, vocab=VOCAB):
     _check(set(rows) == active, f"missing or unexpected ranks at step {i}")
     samples = []
     losses = {}
@@ -185,7 +183,7 @@ def _step(i, rows, active, gbs, expected, clock, layout):
     if gbs == GBS:
         samples.sort()
     else:
-        samples = committed_rows(rows.values(), layout)
+        samples = committed_rows(rows.values(), layout, vocab)
     start = (i - 1) * gbs
     checksum = verify_batch(samples, i, gbs, expected)
     primary = rows[clock]
@@ -297,6 +295,7 @@ def _check_kill(report, event, active, window):
 
 
 def _measure(summary, run, table, errors):
+    prefix = 6 if table.get("model") in MISTRAL else T0
     meta = run / "measurements"
     receipt = read_json(meta / "shared_samples.json")
     clock = min(table["events"][-1]["active_ranks"])
@@ -304,7 +303,7 @@ def _measure(summary, run, table, errors):
     kill = table.get("kill_windows", False)
     drains = defaultdict(dict)
     commits, marks, phases, waits, capacity, clocks, t0_ready, hbm, hosts = _read(
-        meta / "events.jsonl", clock, errors, gbs, table.get("recovery_external_bytes"), drains)
+        meta / "events.jsonl", clock, errors, gbs, table.get("recovery_external_bytes"), drains, prefix)
     if kill:
         summary["training_processes"] = _kill_receipts(meta / "kill", table["events"], clocks)
     summary.update(clock_rank=clock, clock_id=clocks.get(clock), capacity_bytes=capacity,
@@ -313,8 +312,8 @@ def _measure(summary, run, table, errors):
     def collect(begin, end, ranks, layout, lost=0):
         window = []
         for i in range(begin, end):
-            step = _step(i, commits[i], ranks, gbs, receipt["batch_sha256"], clock, layout)
-            if table.get("fault_stream_version") in (2, 3):
+            step = _step(i, commits[i], ranks, gbs, receipt["batch_sha256"], clock, layout, table.get("padded_vocab_size", VOCAB))
+            if table.get("fault_stream_version") in (2, 3, 4):
                 step.update(active_count=len(ranks), idle_count=summary["world_size"]-lost-len(ranks))
             summary["steps"].append(step)
             window.append(step)
@@ -322,7 +321,7 @@ def _measure(summary, run, table, errors):
 
     def contamination(begin, end):
         # Include the last t0 snapshot only when the first fault immediately follows it.
-        start = T0 if begin == T0 + 1 else begin
+        start = prefix if begin == prefix + 1 else begin
         readings = [row for i in range(start, end) for row in hbm.get(i, ())]
         nodes = summary.get("placement", {}).get("nodes", [])
         affected = {nodes[r // 8] if r // 8 < len(nodes) else hosts.get(r, f"node-{r // 8}")
@@ -334,9 +333,9 @@ def _measure(summary, run, table, errors):
         return _peaks(row for i in range(begin, end) for row in commits[i].values())
 
     active = set(range(summary["world_size"]))
-    first = collect(1, T0 + 1, active, table["initial_layout"])
+    first = collect(1, prefix + 1, active, table["initial_layout"])
     _check(t0_ready, "missing live t0 sample verification")
-    summary["t0"] = dict(batch_verified=t0_ready, windows=_windows(first, gbs), peak=memory(1, T0 + 1))
+    summary["t0"] = dict(batch_verified=t0_ready, windows=_windows(first, gbs), peak=memory(1, prefix + 1))
     if gbs != GBS and table["sequence_id"].startswith("T4-"):
         summary["t0"]["dp_sync"] = exposure(commits, summary["world_size"],
                                             bandwidth=table["dp_sync"]["bandwidth_bytes_per_s"])
@@ -344,8 +343,8 @@ def _measure(summary, run, table, errors):
     if timed:
         summary["failed_fault_index"] = 1
         before = marks[1]["iteration"] if 1 in marks else max(commits) + 1
-        collect(T0 + 1, before, active, table["initial_layout"])
-        _check(not any(r["recovery"] for i in range(T0 + 1, before) for r in commits[i].values()),
+        collect(prefix + 1, before, active, table["initial_layout"])
+        _check(not any(r["recovery"] for i in range(prefix + 1, before) for r in commits[i].values()),
                "unexpected recovery before first fault")
         previous_signal = first[-1]["end_s"]
     for plan in table["events"]:
@@ -423,6 +422,7 @@ def _measure(summary, run, table, errors):
     summary["failed_fault_index"] = None
 
 def validate(report: dict) -> None:
+    prefix = 6 if report.get("model") in MISTRAL else T0
     """Raise on an incomplete chain or an inconsistent physical layout, timing, loss or sample credit."""
     _check(report["status"] == "ok" and report["failed_fault_index"] is None,
            f"chain stopped at {report.get('failed_fault_index')}: {report.get('failure_reason')}")
@@ -436,7 +436,7 @@ def validate(report: dict) -> None:
            and len(faults) == report["planned_faults"] > 0 and len(report["cache_sha256"]) == 64
            and _ranks(layout, gbs, layers) == active and set(capacity) == set(map(str, active)), "bad chain identity")
     if gbs != GBS:
-        _check(report["padded_vocab_size"] == VOCAB and report["sample_cycle"] == COUNT
+        _check(report["padded_vocab_size"] == vocabulary(report["model"]) and report["sample_cycle"] == COUNT
                and report["rank_mapping"] == rank_mapping(layout, report["world_size"]),
                "invalid initial placement or sample contract")
     _check(report["total_samples"] == gbs * len(steps) and
@@ -458,8 +458,8 @@ def validate(report: dict) -> None:
                and all(v["reserved_bytes"] <= capacity[r] for r, v in by_rank.items()), "missing or bad rank peak")
 
     timed = "interval_s" in report
-    _check(report["t0"]["batch_verified"] and report["t0"]["windows"] == _windows(steps[:T0], gbs)
-           and (faults[0]["iteration"] > T0 if timed else faults[0]["iteration"] == T0+1), "invalid t0")
+    _check(report["t0"]["batch_verified"] and report["t0"]["windows"] == _windows(steps[:prefix], gbs)
+           and (faults[0]["iteration"] > prefix if timed else faults[0]["iteration"] == prefix+1), "invalid t0")
     check_peak(report["t0"]["peak"])
     alive = active.copy()
     stream = None
@@ -468,7 +468,7 @@ def validate(report: dict) -> None:
         _check(not timed and report.get("fault_stream_version") == 2
                and (report["world_size"], report["sequence_id"], len(faults))
                in ((16, "smoke", 1), (64, "A-11-w64", 3)), "summary differs from the registered kill stream")
-    burst = report.get("fault_stream_version") == 3
+    burst = report.get("fault_stream_version") in (3, 4)
     if burst:
         stream = registered_burst(report)["events"]
         _check(not timed and len(faults) == 1, "wrong burst contract")
@@ -515,7 +515,7 @@ def validate(report: dict) -> None:
         previous_active, active = active, target
         online = event["online"]
         if timed:
-            origin = steps[T0-1]["end_s"]
+            origin = steps[prefix-1]["end_s"]
             previous_signal = origin if k == 1 else faults[k-2]["injection_s"]
             signal, due = event["injection_s"], event["scheduled_injection_s"]
             _check(report["interval_s"] == 600 and online is None and event["online_match"] is None
@@ -576,7 +576,7 @@ def _build(run, table, failure=None):
         location = read_json(provenance).get("placement")
         if location:
             report["placement"] = location
-    if table.get("fault_stream_version") in (2, 3):
+    if table.get("fault_stream_version") in (2, 3, 4):
         report["fault_stream_version"] = table["fault_stream_version"]
     if table.get("memory_feasible_events"):
         report.update(memory_feasible=True, memory_feasible_events=table["memory_feasible_events"],

@@ -30,7 +30,15 @@ BURST_V3_SHA256 = "950458fe107e4dd042fd9561421a8767c1956a66698a703bcddc53f41d506
 BURST_NAMES = ("S1", "S2", "S4", "S8", "S16", "S32")
 
 
-def _burst_contract(grid: bool) -> dict:
+BURST_V4_SHA256 = "40296e4206ee42e3209c67ccff5756e9e9a2b5afc1e6d43e5b55dcbac0a71439"
+
+
+def _burst_contract(grid: bool, mistral=False) -> dict:
+    if mistral:
+        raw = (FROZEN / "burst_v4.json").read_bytes()
+        if not grid or hashlib.sha256(raw).hexdigest() != BURST_V4_SHA256:
+            raise ValueError("wrong Mistral burst contract")
+        return json.loads(raw)
     raw = (FROZEN / ("burst_v3.json" if grid else "burst_v2.json")).read_bytes()
     if hashlib.sha256(raw).hexdigest() != (BURST_V3_SHA256 if grid else BURST_SHA256):
         raise ValueError("changed burst contract")
@@ -44,14 +52,17 @@ def burst_cases(world: int) -> dict:
 
 def burst_trace(world: int, model: str, case: str | None = None) -> dict:
     """Load a single synchronized physical loss. No case keeps the original 12.5% contract."""
-    doc = _burst_contract(case is not None)
+    mistral = model in ("m7b", "m12b", "m24b")
+    doc = _burst_contract(case is not None, mistral)
+    if mistral and doc["model_specs"][model]["world_size"] != world:
+        raise ValueError("wrong Mistral scale")
     if world not in BURSTS or model not in doc["models"]:
         raise ValueError("unknown burst scale or model")
     config = doc["scales"][str(world)]
     if case is not None:
         if case not in config["cases"]:
             raise ValueError(f"invalid burst {case} at world size {world}")
-        return dict(schema_version=3, sequence_id=case, world_size=world, model=model, burst_case=case,
+        return dict(schema_version=4 if mistral else 3, sequence_id=case, world_size=world, model=model, burst_case=case,
                     mtti_s=config["mtti_s"], events=config["cases"][case])
     name, = config["cases"]
     if name != BURSTS[world]:
@@ -63,9 +74,11 @@ def burst_trace(world: int, model: str, case: str | None = None) -> dict:
 def registered_burst(record: dict) -> dict:
     """Bind overlapping case names to the exact frozen contract recorded by T3."""
     sha = record.get("sequence_sha256")
-    if sha not in (BURST_SHA256, BURST_V3_SHA256):
+    if (sha == BURST_V4_SHA256) != (record["model"] in ("m7b", "m12b", "m24b")):
+        raise ValueError("wrong model for frozen contract")
+    if sha not in (BURST_SHA256, BURST_V3_SHA256, BURST_V4_SHA256):
         raise ValueError("wrong burst contract hash")
-    case = record["sequence_id"] if sha == BURST_V3_SHA256 else None
+    case = record["sequence_id"] if sha in (BURST_V3_SHA256, BURST_V4_SHA256) else None
     trace = burst_trace(record["world_size"], record["model"], case)
     if record["sequence_id"] != trace["sequence_id"] or record["mtti_s"] != trace["mtti_s"]:
         raise ValueError("wrong burst case or MTTI")

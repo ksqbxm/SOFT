@@ -1,0 +1,300 @@
+{
+  "schema_version": 4,
+  "id": "paper-mistral-burst-v4",
+  "gpus_per_node": 8,
+  "repair": false,
+  "seed": 1234,
+  "mbs": 1,
+  "seq_length": 2048,
+  "initial_steps": 6,
+  "aftershock_steps": 2,
+  "steady_steps": [
+    3,
+    6
+  ],
+  "cv_limit": 0.03,
+  "models": [
+    "m7b",
+    "m12b",
+    "m24b"
+  ],
+  "scales": {
+    "64": {
+      "gbs": 256,
+      "mtti_s": 2400,
+      "lr_decay_iters": 92,
+      "cases": {
+        "S1": [
+          {
+            "fault_index": 1,
+            "kind": "single_gpu",
+            "target_ranks": [
+              9
+            ],
+            "offset": 0.20239074186485384
+          }
+        ],
+        "S2": [
+          {
+            "fault_index": 1,
+            "kind": "multi_gpu",
+            "target_ranks": [
+              8,
+              9
+            ],
+            "offset": 0.20239074186485384
+          }
+        ],
+        "S4": [
+          {
+            "fault_index": 1,
+            "kind": "multi_gpu",
+            "target_ranks": [
+              8,
+              9,
+              10,
+              11
+            ],
+            "offset": 0.20239074186485384
+          }
+        ],
+        "S8": [
+          {
+            "fault_index": 1,
+            "kind": "node_failure",
+            "target_ranks": [
+              8,
+              9,
+              10,
+              11,
+              12,
+              13,
+              14,
+              15
+            ],
+            "offset": 0.20239074186485384
+          }
+        ]
+      }
+    },
+    "128": {
+      "gbs": 512,
+      "mtti_s": 1200,
+      "lr_decay_iters": 164,
+      "cases": {
+        "S1": [
+          {
+            "fault_index": 1,
+            "kind": "single_gpu",
+            "target_ranks": [
+              17
+            ],
+            "offset": 0.20239074186485384
+          }
+        ],
+        "S4": [
+          {
+            "fault_index": 1,
+            "kind": "multi_gpu",
+            "target_ranks": [
+              8,
+              9,
+              10,
+              11
+            ],
+            "offset": 0.20239074186485384
+          }
+        ],
+        "S8": [
+          {
+            "fault_index": 1,
+            "kind": "node_failure",
+            "target_ranks": [
+              8,
+              9,
+              10,
+              11,
+              12,
+              13,
+              14,
+              15
+            ],
+            "offset": 0.20239074186485384
+          }
+        ],
+        "S16": [
+          {
+            "fault_index": 1,
+            "kind": "multi_node_failure",
+            "target_ranks": [
+              8,
+              9,
+              10,
+              11,
+              12,
+              13,
+              14,
+              15,
+              40,
+              41,
+              42,
+              43,
+              44,
+              45,
+              46,
+              47
+            ],
+            "offset": 0.20239074186485384
+          }
+        ]
+      }
+    },
+    "256": {
+      "gbs": 1024,
+      "mtti_s": 600,
+      "lr_decay_iters": 308,
+      "cases": {
+        "S1": [
+          {
+            "fault_index": 1,
+            "kind": "single_gpu",
+            "target_ranks": [
+              33
+            ],
+            "offset": 0.20239074186485384
+          }
+        ],
+        "S8": [
+          {
+            "fault_index": 1,
+            "kind": "node_failure",
+            "target_ranks": [
+              8,
+              9,
+              10,
+              11,
+              12,
+              13,
+              14,
+              15
+            ],
+            "offset": 0.20239074186485384
+          }
+        ],
+        "S16": [
+          {
+            "fault_index": 1,
+            "kind": "multi_node_failure",
+            "target_ranks": [
+              8,
+              9,
+              10,
+              11,
+              12,
+              13,
+              14,
+              15,
+              40,
+              41,
+              42,
+              43,
+              44,
+              45,
+              46,
+              47
+            ],
+            "offset": 0.20239074186485384
+          }
+        ],
+        "S32": [
+          {
+            "fault_index": 1,
+            "kind": "multi_node_failure",
+            "target_ranks": [
+              8,
+              9,
+              10,
+              11,
+              12,
+              13,
+              14,
+              15,
+              40,
+              41,
+              42,
+              43,
+              44,
+              45,
+              46,
+              47,
+              72,
+              73,
+              74,
+              75,
+              76,
+              77,
+              78,
+              79,
+              104,
+              105,
+              106,
+              107,
+              108,
+              109,
+              110,
+              111
+            ],
+            "offset": 0.20239074186485384
+          }
+        ]
+      }
+    }
+  },
+  "model_specs": {
+    "m7b": {
+      "world_size": 64,
+      "layers": 32,
+      "hidden": 4096,
+      "ffn": 14336,
+      "heads": 32,
+      "groups": 8,
+      "kv": 128,
+      "padded_vocab_size": 32768,
+      "rope_theta": 1000000,
+      "eps": 1e-05,
+      "qk_layernorm": false,
+      "hub": "mistralai/Mistral-7B-v0.3",
+      "cache": "/public/home/qianyj1/harry/lxh/e2e_runs/soft_samples_m7b_s1234_n192000_v4"
+    },
+    "m12b": {
+      "world_size": 128,
+      "layers": 40,
+      "hidden": 5120,
+      "ffn": 14336,
+      "heads": 32,
+      "groups": 8,
+      "kv": 128,
+      "padded_vocab_size": 131072,
+      "rope_theta": 1000000,
+      "eps": 1e-05,
+      "qk_layernorm": false,
+      "hub": "mistralai/Mistral-Nemo-Base-2407",
+      "cache": "/public/home/qianyj1/harry/lxh/e2e_runs/soft_samples_m12b_s1234_n192000_v4"
+    },
+    "m24b": {
+      "world_size": 256,
+      "layers": 40,
+      "hidden": 5120,
+      "ffn": 32768,
+      "heads": 32,
+      "groups": 8,
+      "kv": 128,
+      "padded_vocab_size": 131072,
+      "rope_theta": 100000000,
+      "eps": 1e-05,
+      "qk_layernorm": false,
+      "hub": "mistralai/Mistral-Small-24B-Base-2501",
+      "cache": "/public/home/qianyj1/harry/lxh/e2e_runs/soft_samples_m24b_s1234_n192000_v4"
+    }
+  }
+}

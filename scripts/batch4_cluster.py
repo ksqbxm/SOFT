@@ -50,8 +50,8 @@ CONSTRUCTION = ("serial-all", "parallel-all", "serial-used", "parallel-used", "t
 ABORT = ("control", "parallel-abort", "defer-abort", "parallel-defer-abort")
 PHASE_A = ("groups", "c5", "s15", "b7")
 COMPARISONS = {"baseline32": 4, "prod32": 4, "prod64": 8, "pin-resihp": 4, "pin-top1": 4}
-CONTROL_CAL = {"cal8b": 2, "cal32b": 3}
-CONTROL_SYNC = {"sync8b": 4, "sync32b": 8}
+CONTROL_CAL = {"cal8b": 2, "cal32b": 3, "calm7b": 2, "calm12b": 2, "calm24b": 3}
+CONTROL_SYNC = {"sync8b": 4, "sync32b": 8, "syncm7b": 4, "syncm12b": 4, "syncm24b": 6}
 CHAIN_PARTS = {**CONTROL_CAL, **CONTROL_SYNC, "cal14": 2, "sync14": 4, "node0-check": 2, "t3-14b": 1, "p3-cpu": 1, "p3-pp4": 32, "p3-pp8": 32,
                "t0-14b": 32, "t0-8b": 16, "t0-32b": 16, "reference-14b": 16, "loss116-14b": 16, "split64": 8}
 NODE_COUNTS = dict(groups=8, c5=8, s15=4, b7=4, calibration=2, **COMPARISONS, **CHAIN_PARTS)
@@ -508,6 +508,8 @@ def main():
         if args.estimate_minutes is None:
             args.estimate_minutes = {
                 "cal8b": 45, "cal32b": 65, "sync8b": 25, "sync32b": 35,
+                "calm7b": 45, "calm12b": 75, "calm24b": 65,
+                "syncm7b": 25, "syncm12b": 55, "syncm24b": 35,
                 "t0-14b": 12, "t0-8b": 12, "t0-32b": 25, "loss116-14b": 30, "split64": 25,
             }.get(args.only[0], 30 if args.world_size == 64 else 45)
     elif args.jobids is not None or args.t0_source or args.exclude_nodes:
