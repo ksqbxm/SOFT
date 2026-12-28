@@ -88,7 +88,7 @@ def build(args):
         from e1_grid import IMAGE, model_dims
 
         dims = model_dims(model_name + "-control")
-        grid_nodes = 3 if model_name in ("32b", "m24b") else 2
+        grid_nodes = 3 if model_name in ("32b", "g30b") else 2
         payload_mib = 2048 * dims.hidden_size * 2 // 2**20
         if (not fit.get("reduced") or fit.get("diagnostic_priors") is not None
                 or fit["num_microbatches"] != 16 or fit["overlap_grad_reduce"] is not False

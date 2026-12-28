@@ -10,11 +10,11 @@ _WINDOW = range(4, 21)
 
 def _contract(world, model="14b", tp=4, pp=8):
     if __package__:
-        from .config import MISTRAL, mistral_shape, vocabulary
+        from .config import DENSE_GPT, gpt_shape, vocabulary
     else:
-        from config import MISTRAL, mistral_shape, vocabulary
-    if model in MISTRAL:
-        mistral_shape(model, world, tp, pp)
+        from config import DENSE_GPT, gpt_shape, vocabulary
+    if model in DENSE_GPT:
+        gpt_shape(model, world, tp, pp)
     elif (model not in ("8b", "14b", "32b") or (tp, pp) != (4, 8)):
         raise ValueError("unexpected model or topology")
     if world not in (64, 128, 256):

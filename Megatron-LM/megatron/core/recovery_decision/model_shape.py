@@ -31,11 +31,12 @@ class ModelShape:
     recompute_full: bool = False
     sequence_parallel: bool = False
     flash_attention: bool = False
+    learned_positions: int = 0
 
 
 def qwen3_8b_shape(*, hidden_size=4096, num_attention_heads=32, num_query_groups=8,
                    ffn_hidden_size=12288, vocab_size=152064, kv_channels=None,
-                   recompute_full=False, sequence_parallel=False, flash_attention=False) -> ModelShape:
+                   recompute_full=False, sequence_parallel=False, flash_attention=False, learned_positions=0) -> ModelShape:
     """Untied Qwen3-8B parameter counts (36 layers; design doc §0-3 anchor)."""
     head_dim = kv_channels or hidden_size // num_attention_heads
     kv = num_query_groups * head_dim
@@ -44,13 +45,15 @@ def qwen3_8b_shape(*, hidden_size=4096, num_attention_heads=32, num_query_groups
         + 2 * hidden_size * kv     # Wk, Wv
         + hidden_size * num_attention_heads * head_dim  # Wo
     )
-    mlp = 3 * hidden_size * ffn_hidden_size  # gate, up, down (swiglu)
-    per_layer = attention + mlp + 2 * hidden_size  # input + post-attn norms
+    # The v5 GPT workload uses GELU and affine LayerNorm instead of SwiGLU and RMSNorm.
+    mlp = (2 if learned_positions else 3) * hidden_size * ffn_hidden_size
+    per_layer = attention + mlp + (4 if learned_positions else 2) * hidden_size
     return ModelShape(
         decoder_params_per_layer=float(per_layer),
         embedding_params=float(vocab_size * hidden_size),
         output_params=float(vocab_size * hidden_size),
-        final_norm_params=float(hidden_size),
+        final_norm_params=float((2 if learned_positions else 1) * hidden_size),
+        learned_positions=learned_positions,
         hidden_size=hidden_size,
         padded_vocab_size=vocab_size,
         num_attention_heads=num_attention_heads,
@@ -64,7 +67,7 @@ QWEN3_8B_SHAPE = qwen3_8b_shape()
 
 
 def stage_param_count(
-    num_layers: int, *, first: bool, last: bool, model: ModelShape
+    num_layers: int, *, first: bool, last: bool, model: ModelShape, tp: int = 1
 ) -> float:
     """Parameters held by one stage of ``num_layers`` layers with the role bits."""
     count = num_layers * model.decoder_params_per_layer
@@ -72,6 +75,10 @@ def stage_param_count(
         count += model.embedding_params
     if last:
         count += model.output_params + model.final_norm_params
+    if model.learned_positions:
+        # Replicated tensors are paid once per TP rank in the aggregate stage count.
+        count += first * model.learned_positions * model.hidden_size * tp
+        count += (tp - 1) * (4 * num_layers * model.hidden_size + last * model.final_norm_params)
     return count
 
 
@@ -94,7 +101,7 @@ def stage_memory_bytes(
     recompute, count checkpoint inputs plus one layer of transient workspace.
     The last stage additionally holds fp32 vocabulary-parallel logits.
     """
-    params = stage_param_count(num_layers, first=first, last=last, model=model)
+    params = stage_param_count(num_layers, first=first, last=last, model=model, tp=tp)
     tokens = seq_length * micro_batch_size
     replicated = 1 if not model.sequence_parallel else tp
     layer_activations = tokens * model.hidden_size * (10 / replicated + 24 / tp)
@@ -134,7 +141,7 @@ class ReplicaStageMemoryEstimator:
                 for stage in replica.stages:
                     params = stage_param_count(
                         stage.num_layers, first=stage.local_stage_id == 0,
-                        last=stage.layer_end == num_layers, model=model,
+                        last=stage.layer_end == num_layers, model=model, tp=stage.tp_size,
                     )
                     old = params * model.bytes_factor * resident_fraction / stage.tp_size
                     self.old_bytes.update(dict.fromkeys(stage.tp_ranks, old))

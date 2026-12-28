@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from experiments.e2e_eval.config import (
-    MISTRAL,
+    DENSE_GPT,
     MODELS,
     ROOT,
     digest,
@@ -28,20 +28,20 @@ SHAPES = {
     "holdout": ((4, 9), (2, 5), (1, 3), (1, 3), (8, 20)),
 }
 MODEL_SHAPES = {
-    "m7b": {
+    "g6b7": {
         "control": ((4, 8),) * 4,
         "narrow": ((8, 16), (4, 8), (1, 2), (1, 2), (2, 4)),
         "holdout": ((4, 8), (2, 4), (1, 2), (1, 2), (8, 16)),
     },
-    "m12b": {
+    "g13b": {
         "control": ((4, 10),) * 4,
         "narrow": ((8, 20), (4, 9), (1, 3), (1, 3), (2, 5)),
         "holdout": ((4, 9), (2, 5), (1, 3), (1, 3), (8, 20)),
     },
-    "m24b": {
-        "control": ((4, 7), (4, 7), (4, 6), (4, 6), (4, 7), (4, 7)),
-        "narrow": ((8, 14), (4, 7), (1, 2), (1, 2), (2, 3), (4, 6), (4, 6)),
-        "holdout": ((4, 6), (2, 3), (1, 2), (1, 2), (4, 7), (4, 6), (8, 14)),
+    "g30b": {
+        "control": ((4, 8),) * 6,
+        "narrow": ((8, 16), (4, 8), (1, 2), (1, 2), (2, 4), (4, 8), (4, 8)),
+        "holdout": ((4, 8), (2, 4), (1, 2), (1, 2), (4, 8), (4, 8), (8, 16)),
     },
     "14b": SHAPES,
     "8b": {
@@ -223,7 +223,8 @@ def worker(run: Path, argv: list[str]) -> None:
                 or cfg.padded_vocab_size != vocabulary(cfg.recovery_calibration_data["model_name"])):
             raise ValueError("unexpected DP2 training context")
         model = cfg.recovery_calibration_data["model_name"]
-        if model in MISTRAL and (cfg.qk_layernorm or cfg.rotary_base != MISTRAL[model]["rope_theta"]):
+        if model in DENSE_GPT and (cfg.qk_layernorm or cfg.swiglu or cfg.normalization != "LayerNorm"
+                or cfg.position_embedding_type != "learned_absolute" or cfg.num_query_groups != cfg.num_attention_heads):
             raise ValueError(f"unexpected {model} attention configuration")
         marks.clear()
         for key in ("start", "ready", "done"):

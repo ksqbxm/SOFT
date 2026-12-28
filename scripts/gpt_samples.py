@@ -1,4 +1,4 @@
-"""Publish an immutable Mistral token cache from the shared training corpus."""
+"""Publish an immutable Dense GPT token cache from the shared training corpus."""
 import argparse
 import math
 import os
@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from experiments.e2e_eval.config import MISTRAL, TOKENIZER, write_json
+from experiments.e2e_eval.config import DENSE_GPT, TOKENIZER, write_json
 from experiments.e2e_eval.shared_samples import CACHE, COLUMNS, COUNT, SEQ, sha, verify
 from scripts.export_samples14 import metadata
 
@@ -35,20 +35,22 @@ def export(name, tokenizer, commit):
     import numpy as np
     from tokenizers import Tokenizer
 
-    target = Path(MISTRAL[name]["cache"])
+    target = Path(DENSE_GPT[name]["cache"])
     if target.exists():
         raise FileExistsError(target)
     out = target.with_name(target.name + ".partial-" + str(os.getpid()))
     out.mkdir()
     original = verify(CACHE)
     source = Tokenizer.from_file(str(Path(TOKENIZER) / "tokenizer.json"))
+    if sha(tokenizer) != "8414cab924d8b9b33013f0d221c5862f365ee9be39c5c2bfae8a5a9e970478a6":
+        raise ValueError("unexpected GPT-2 tokenizer digest")
     encoder = Tokenizer.from_file(str(tokenizer))
     encoder.no_padding()
     encoder.no_truncation()
-    vocab = MISTRAL[name]["padded_vocab_size"]
-    eos = encoder.token_to_id("</s>")
-    if eos is None or encoder.get_vocab_size() != vocab:
-        raise ValueError("expected the specified base-model tokenizer with </s> and matching vocabulary")
+    vocab = DENSE_GPT[name]["padded_vocab_size"]
+    eos = encoder.token_to_id("<|endoftext|>")
+    if eos != 50256 or encoder.get_vocab_size() != 50257 or vocab != 51200:
+        raise ValueError("expected GPT-2 tokenizer with 50257 tokens and EOS 50256")
     # The first 20 x 128 rows are a fixed, pre-shuffled training-only sample.
     # Preserve row boundaries as document separators. Never reuse Qwen token IDs.
     stream = []
@@ -59,7 +61,7 @@ def export(name, tokenizer, commit):
     arrays = fill(out, stream, vocab)
     inputs = {"tokenizer.json": sha(tokenizer), "source_cache": original}
     metadata(out, arrays, COUNT, inputs, commit, name)
-    write_json(out / "manifest.json", dict(model=name, hub=MISTRAL[name]["hub"], tokenizer=str(tokenizer),
+    write_json(out / "manifest.json", dict(model=name, hub=DENSE_GPT[name]["hub"], tokenizer=str(tokenizer),
                source=str(CACHE), source_rows=2560, seed=1234, count=COUNT, seq=SEQ, sha256=inputs,
                stream_tokens=len(stream), repetitions=math.ceil((COUNT*SEQ+1)/len(stream)), commit=commit))
     write_json(out / "t0_diff.json", dict(comparable=False, reason="different vocabulary"))
@@ -76,7 +78,7 @@ def export(name, tokenizer, commit):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("model", choices=MISTRAL)
+    parser.add_argument("model", choices=DENSE_GPT)
     parser.add_argument("tokenizer", type=Path)
     parser.add_argument("commit")
     args = parser.parse_args()

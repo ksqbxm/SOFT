@@ -18,7 +18,7 @@ from config import (
     ATOMIC,
     CHAIN_NO_FAULT,
     DATA,
-    MISTRAL,
+    DENSE_GPT,
     P3_MODES,
     ROOT,
     SPLIT_T0,
@@ -207,7 +207,7 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
     cyclic = cyclic_samples(spec)
     mode = spec.get("mode")
     t0 = mode in T0_MODELS or mode in SPLIT_T0
-    initial_steps = 6 if mode == "chain" and spec.get("model_name") in MISTRAL else 20
+    initial_steps = 6 if mode == "chain" and spec.get("model_name") in DENSE_GPT else 20
     measure_dp = cyclic and (t0 or spec["case_id"].startswith("T4-"))
     if mode in SPLIT_T0:
         import torch.distributed as c10d
@@ -322,11 +322,14 @@ def install_hooks(namespace: dict, spec: dict, attempt: dict, recorder: Recorder
                           "eod_mask_loss", "reset_position_ids", "reset_attention_mask",
                           "init_method_std", "fp16", "bf16", "accumulate_allreduce_grads_in_fp32",
                           "main_params_dtype", "main_grads_dtype", "exp_avg_dtype", "exp_avg_sq_dtype")
+                if spec.get("model_name") in DENSE_GPT:
+                    fields += ("group_query_attention", "qk_layernorm", "normalization", "add_bias_linear",
+                               "swiglu", "position_embedding_type", "untie_embeddings_and_output_weights")
                 if "comparison_overlap" in spec or spec.get("mode") in P3_MODES:
                     fields += ("overlap_grad_reduce", "timing_log_level", "nonuniform_parallel_profile_timers")
-                evidence = dict(input_sha256=(read_json(Path(MISTRAL[spec["model_name"]]["cache"]) / "cache.json")
+                evidence = dict(input_sha256=(read_json(Path(DENSE_GPT[spec["model_name"]]["cache"]) / "cache.json")
                                               ["evidence_identity"]["input_sha256"]
-                                              if spec.get("model_name") in MISTRAL else fingerprint_inputs()), runtime=recorder.runtime_identity,
+                                              if spec.get("model_name") in DENSE_GPT else fingerprint_inputs()), runtime=recorder.runtime_identity,
                                 effective_model={k: str(getattr(effective, k, None)) for k in fields})
                 if cyclic:
                     evidence.update(padded_vocab_size=effective.padded_vocab_size, lr_decay_iters=effective.lr_decay_iters,

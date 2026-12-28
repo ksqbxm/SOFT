@@ -1,14 +1,14 @@
-"""Synthetic native summaries for the four burst-v4 implementations."""
+"""Synthetic native summaries for the four burst-v5 implementations."""
 
 import csv
 import json
 
 import pytest
 
-from scripts import mistral_results as results
+from scripts import gpt_results as results
 
 
-def save_run(root, system, model="m7b", case="S8", factor=1, extended=False):
+def save_run(root, system, model="g6b7", case="S8", factor=1, extended=False):
     world = results.MODELS[model]["world_size"]
     scale = results.CONTRACT["scales"][str(world)]
     gbs = scale["gbs"]
@@ -25,12 +25,12 @@ def save_run(root, system, model="m7b", case="S8", factor=1, extended=False):
                  aftershock_s=[6*factor, 5*factor], status="ok" if system in ("resihp", "rcclx") else "selected")
     fault["failed_ranks"] = fault["target_ranks"]
     report = dict(system=system, status="ok", world_size=world, gbs=gbs, sequence_id=case,
-                  sequence_sha256=results.BURST_V4_SHA256, cache_sha256="a"*64, steps=steps, faults=[fault],
+                  sequence_sha256=results.BURST_V5_SHA256, cache_sha256="a"*64, steps=steps, faults=[fault],
                   total_wall_s=start-100, total_samples=len(steps)*gbs,
                   t0=dict(batch_verified=True, windows=dict(from_4=dict(n=3, median_s=2*factor))))
     report["model_name" if system in ("rcclx", "resihp") else "model"] = model
     if system != "rcclx":
-        report["fault_stream_version"] = 4
+        report["fault_stream_version"] = 5
     if system == "resihp":
         report["model"] = {"layers": 32}
     path = root / system / model / case / ("summary.json" if system == "rcclx" else "chain_summary.json")
@@ -70,7 +70,7 @@ def test_incomplete_and_extended(tmp_path):
     path.write_text(json.dumps(dict(report, status="failed")))
     output = tmp_path / "csv"
     results.write_report(tmp_path, output, draw=False)
-    data = [r for r in rows(output / "measured.csv") if r["case"] == "S8" and r["model"] == "m7b"]
+    data = [r for r in rows(output / "measured.csv") if r["case"] == "S8" and r["model"] == "g6b7"]
     assert [r["status"] for r in data] == ["ok", "failed", "missing", "missing"]
     assert not any(r["samples_per_s"] for r in data[1:])
     assert float(data[0]["samples_per_s_12"]) == pytest.approx(12*256/59)
@@ -108,7 +108,7 @@ def test_incomplete_half_window_and_contamination(tmp_path):
     path.write_text(json.dumps(report))
     measured = results.collect(tmp_path)
     observed = {row["horizon"]: row for row in results.replay(measured)
-                if row["system"] == "soft" and row["model"] == "m7b"}
+                if row["system"] == "soft" and row["model"] == "g6b7"}
     assert observed["45m"]["samples_per_s"] > 0
     assert observed["30m"]["status"] == "insufficient_window"
     assert "samples_per_s" not in observed["30m"]
@@ -116,9 +116,9 @@ def test_incomplete_half_window_and_contamination(tmp_path):
 
 
 def test_contaminated_retry_does_not_seal_ledger(tmp_path):
-    from scripts.mistral_matrix import register
+    from scripts.gpt_matrix import register
 
-    ledger = tmp_path / "reports" / "m7b"
+    ledger = tmp_path / "reports" / "g6b7"
     ledger.mkdir(parents=True)
     path, report = save_run(tmp_path / "raw", "soft")
     report["faults"][0]["contaminated"] = True
@@ -131,3 +131,10 @@ def test_contaminated_retry_does_not_seal_ledger(tmp_path):
     other, _ = save_run(tmp_path / "raw", "rcclx")
     register("nx_S8", other.parent, ledger)
     assert (ledger / "nx_S8" / "chain_summary.json").read_bytes() == other.read_bytes()
+
+def test_no_mixed_policy_chart(tmp_path):
+    for tag in ("best-each", "soft-favorable"):
+        (tmp_path / tag).mkdir()
+        (tmp_path / tag / "layout_policy.txt").write_text(tag)
+    with pytest.raises(ValueError, match="separately"):
+        results.collect(tmp_path)

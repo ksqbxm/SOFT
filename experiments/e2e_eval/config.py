@@ -31,13 +31,14 @@ ATOMIC = "atomic256"
 ATOMIC_VERSION = 4
 # Independent, uncalibrated 64-card t0 pair. No override for production modes.
 SPLIT_T0 = {"split64-1": "1", "split64-0": "0"}
-_MISTRAL_RAW = (Path(__file__).parent / "faults/burst_v4.json").read_bytes()
-BURST_V4_SHA256 = "40296e4206ee42e3209c67ccff5756e9e9a2b5afc1e6d43e5b55dcbac0a71439"
-if hashlib.sha256(_MISTRAL_RAW).hexdigest() != BURST_V4_SHA256:
-    raise ValueError("changed Mistral contract")
-MISTRAL = json.loads(_MISTRAL_RAW)["model_specs"]
+_DENSE_GPT_RAW = (Path(__file__).parent / "faults/burst_v5.json").read_bytes()
+BURST_V5_SHA256 = "452b107c9bf618cc8b0589e9a55e56e9694cfde0ade622119433df0f85585bd7"
+if hashlib.sha256(_DENSE_GPT_RAW).hexdigest() != BURST_V5_SHA256:
+    raise ValueError("changed Dense GPT contract")
+DENSE_GPT = json.loads(_DENSE_GPT_RAW)["model_specs"]
+GPT_ARCH = json.loads(_DENSE_GPT_RAW)["architecture"]
 T0_MODELS = {"t0-14b": "14b", "t0-8b": "8b", "t0-32b": "32b"}
-T0_MODELS.update({"t0-" + name: name for name in MISTRAL})
+T0_MODELS.update({"t0-" + name: name for name in DENSE_GPT})
 CHAIN_NO_FAULT = (*T0_MODELS, "reference-14b", "loss116-14b", *SPLIT_T0)
 P3_MODES = {"p3-pp4": 4, "p3-pp8": 8, **dict.fromkeys(CHAIN_NO_FAULT, 8)}
 # Same horizon for t0, reference and both fault families at a given scale.
@@ -55,20 +56,20 @@ MODELS = {
     "32b": dict(layers=64, hidden=5120, ffn=25600, heads=64, groups=8, kv=128, tp=8, pp=4),
 }
 QWEN_MODELS = tuple(MODELS)
-for _model, _spec in MISTRAL.items():
+for _model, _spec in DENSE_GPT.items():
     MODELS[_model] = dict({k: _spec[k] for k in ("layers", "hidden", "ffn", "heads", "groups", "kv")},
                           tp=4, pp=8)
 
 
 def vocabulary(name):
-    return MISTRAL[name]["padded_vocab_size"] if name in MISTRAL else 152576
+    return DENSE_GPT[name]["padded_vocab_size"] if name in DENSE_GPT else 152576
 
 
-def mistral_shape(name, world, tp, pp):
+def gpt_shape(name, world, tp, pp):
     dims = MODELS[name]
-    if (MISTRAL[name]["world_size"] != world or tp not in (1, 2, 4, 8) or pp < 1
+    if (DENSE_GPT[name]["world_size"] != world or tp not in (1, 2, 4, 8) or pp < 1
             or dims["layers"] % pp or world % (tp * pp) or world // (tp * pp) < 2):
-        raise ValueError("invalid Mistral topology")
+        raise ValueError("invalid Dense GPT topology")
     return dict(dims, tp=tp, pp=pp)
 
 
@@ -254,8 +255,8 @@ def chain_model(name: str, world: int) -> dict:
     """TP4 × PP8 for t0 and validated chain tables."""
     if world not in LR_DECAY_ITERS or name not in MODELS:
         raise ValueError("wrong no-fault model or device count")
-    if name in MISTRAL:
-        return mistral_shape(name, world, 4, 8)
+    if name in DENSE_GPT:
+        return gpt_shape(name, world, 4, 8)
     return dict(MODELS[name], tp=4, pp=8)
 
 
@@ -351,11 +352,11 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
     if burst:
         trace = registered_burst(table)
         expected, = trace["events"]
-        if (table.get("fault_stream_version") != (4 if model in MISTRAL else 3) or len(table["events"]) != 1
+        if (table.get("fault_stream_version") != (5 if model in DENSE_GPT else 3) or len(table["events"]) != 1
                 or table["events"][0]["failed_ranks"] != expected["target_ranks"]
                 or any(table["events"][0].get(k) != v for k, v in expected.items())):
             raise ValueError("wrong physical burst")
-    elif not (smoke and model in MISTRAL) and model != "14b" and (model not in ("8b", "32b") or name != CONTROL_PATH.get(table["world_size"])):
+    elif not (smoke and model in DENSE_GPT) and model != "14b" and (model not in ("8b", "32b") or name != CONTROL_PATH.get(table["world_size"])):
         raise ValueError("model controls require the matching A-11 stream")
     scale = {f"T4-{n}": n for n in LR_DECAY_ITERS}
     multi = {f"{family}-11-w{n}": n for n in (64, 128) for family in ("A", "B")}
@@ -364,9 +365,9 @@ def chain_spec(run: Path, table: dict, library: Path) -> dict:
     world = 16 if smoke else scale.get(name, multi.get(name, 256))
     dims = dict(CHAIN_SMOKE_MODEL) if smoke else chain_model(model, world)
     prefix = 20
-    if model in MISTRAL:
+    if model in DENSE_GPT:
         dims = (dict(MODELS[model], tp=4, pp=2, layers=8) if smoke else
-                mistral_shape(model, world, table["tp"], table["pp"]))
+                gpt_shape(model, world, table["tp"], table["pp"]))
         prefix = 6
     gbs = 256 if smoke else 1024 if name in scale else 4 * world
     mtti = 600 * (256 // world) if name in multi else 600
@@ -446,10 +447,10 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
         raise ValueError("P3 only permits one uncalibrated no-fault feasibility run with production flags")
     if world not in WORLD_SIZES or (world == 32 and spec["mode"] == "formal") or spec["method"] not in ("soft", "ckpt_restart"):
         raise ValueError("unsupported world size or method")
-    if spec["model_name"] in MISTRAL:
-        if spec["mode"] != "t0-" + spec["model_name"] or m != mistral_shape(
+    if spec["model_name"] in DENSE_GPT:
+        if spec["mode"] != "t0-" + spec["model_name"] or m != gpt_shape(
                 spec["model_name"], world, m["tp"], m["pp"]):
-            raise ValueError("wrong Mistral t0")
+            raise ValueError("wrong Dense GPT t0")
     elif m != model_preset(spec["model_name"], world, spec["mode"]):
         raise ValueError("model differs from the reference topology or dimensions")
     # Preserve the frozen v4 examples and old measurements without inferring
@@ -518,7 +519,7 @@ def validate_spec(spec: dict, *, historical: bool = False) -> None:
     _, end, interval = run_window(spec["mode"], spec["case_id"], world)
     if spec["train_iters"] != end or spec["checkpoint_interval"] != interval:
         raise ValueError("configuration differs from experiment window")
-    if spec["recompute"] is not (spec["model_name"] in ("14b", "32b", *MISTRAL) or spec["mode"] == "t0-8b"):
+    if spec["recompute"] is not (spec["model_name"] in ("14b", "32b", *DENSE_GPT) or spec["mode"] == "t0-8b"):
         raise ValueError("configuration differs from required recompute policy")
     if atomic and (spec.get("workload_id") != digest(spec.get("contract")) or spec["fault_seed"] != 1234):
         raise ValueError("atomic workload fingerprint or shared fault seed differs")
@@ -565,11 +566,11 @@ def contract(spec: dict) -> dict:
                         initial_layout=raw, sample_cycle=192000, measurement_semantics="soft-chain-v2")
         if spec["mode"] == "chain":
             workload["steady_window"] = dict(skip=3, minimum=3, maximum=6, cv_limit=.03)
-    if spec["model_name"] in MISTRAL:
-        profile = MISTRAL[spec["model_name"]]
+    if spec["model_name"] in DENSE_GPT:
+        profile = DENSE_GPT[spec["model_name"]]
         workload.update(padded_vocab_size=profile["padded_vocab_size"], tokenizer="NullTokenizer",
                         data_path=profile["cache"], model_id=profile["hub"])
-        workload["architecture"].update(qk_layernorm=False, rotary_base=profile["rope_theta"])
+        workload["architecture"] = GPT_ARCH.copy()
     return workload
 
 
@@ -616,7 +617,7 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
     manifest = dict(schema_version=version, output_dir=str(output), world_size=world, mode=mode,
                     image=IMAGE, env=env, runs=[])
     for name in models:
-        m = mistral_shape(name, world, *topology) if topology else model_preset(name, world, mode)
+        m = gpt_shape(name, world, *topology) if topology else model_preset(name, world, mode)
         for method in methods:
             for case in cases:
                 if name != "14b" and case in ("same_node_double", "cross_node_double", "node_failure"):
@@ -632,7 +633,7 @@ def generate(output: Path, world: int = 128, repeats: int = 3, mode: str = "form
                                 gbs=4 * world if mode in CHAIN_NO_FAULT else 128 if mode in P3_MODES else 16 * world // (m["tp"] * m["pp"]),
                                 repeat_id=repeat, mode=mode, case_id=case, seed=seed, faults=faults,
                                 fault_seed=fault_seed, checkpoint_interval=interval, train_iters=end,
-                                recompute=name in ("14b", "32b", *MISTRAL) or mode == "t0-8b",
+                                recompute=name in ("14b", "32b", *DENSE_GPT) or mode == "t0-8b",
                                 image=IMAGE, env=env, output_dir=str(output / run_id),
                                 reference_mtti_s=reference_mtti_s, recovery_mtti_seconds=reference_mtti_s * (256 // world),
                                 recovery_calibration_mode=calibration_mode, diagnostic=diagnostic,
@@ -691,10 +692,17 @@ def train_argv(spec: dict, config_dir: Path, run_dir: Path, load: bool = False) 
               "train-iters": spec["train_iters"], "seed": spec["seed"], "tokenizer-model": TOKENIZER,
               "data-path": DATA,
               "data-cache-path": INDEX_CACHE if "index_cache_policy" in spec else run_dir / "data_cache"}
-    if spec.get("model_name") in MISTRAL:
-        profile = MISTRAL[spec["model_name"]]
+    if spec.get("model_name") in DENSE_GPT:
+        profile = DENSE_GPT[spec["model_name"]]
         args.remove("--qk-layernorm")
-        args[args.index("--rotary-base")+1] = str(profile["rope_theta"])
+        args.remove("--swiglu")
+        args.remove("--group-query-attention")
+        args[args.index("--num-query-groups")+1] = str(m["heads"])
+        args[args.index("--position-embedding-type")+1] = "learned_absolute"
+        args[args.index("--normalization")+1] = "LayerNorm"
+        start = args.index("--rotary-base")
+        del args[start:start + 2]
+        args.append("--no-bias-gelu-fusion")
         args[args.index("--tokenizer-type")+1] = "NullTokenizer"
         del values["tokenizer-model"], values["data-path"]
         # Mock indices only. The evaluation hook verifies and serves frozen token rows.
@@ -753,6 +761,19 @@ def validate_train_argv(spec: dict, args: list[str]) -> None:
         if len(cache) != 1 or args[cache[0]:cache[0]+2] != ["--data-cache-path", INDEX_CACHE]:
             raise ValueError("evaluation requires the shared GPTDataset index cache")
     options = [token.partition("=")[0] for token in args]
+    if spec.get("model_name") in DENSE_GPT:
+        dims = DENSE_GPT[spec["model_name"]]
+        expected = {"--position-embedding-type": "learned_absolute", "--normalization": "LayerNorm",
+                    "--num-query-groups": str(dims["heads"]), "--padded-vocab-size": "51200",
+                    "--ffn-hidden-size": str(dims["ffn"]), "--num-attention-heads": str(dims["heads"]),
+                    "--hidden-size": str(dims["hidden"]), "--kv-channels": "128",
+                    "--max-position-embeddings": "2048", "--tokenizer-type": "NullTokenizer"}
+        if (any(options.count(k) != 1 or args[options.index(k):options.index(k)+2] != [k, v]
+                for k, v in expected.items())
+                or not {"--untie-embeddings-and-output-weights", "--disable-bias-linear"} <= set(options)
+                or {"--rotary-base", "--swiglu", "--qk-layernorm", "--group-query-attention",
+                    "--use-rotary-position-embeddings", "--sequence-parallel"} & set(options)):
+            raise ValueError("Dense GPT architecture differs from the v5 contract")
     if spec["mode"] in ("chain", *CHAIN_NO_FAULT):
         if spec["checkpoint_interval"] or "--save" in options or "--load" in options:
             raise ValueError("SOFT chains and no-fault measurements must not use checkpoints")
@@ -764,7 +785,7 @@ def validate_train_argv(spec: dict, args: list[str]) -> None:
         divisor = 1024 // spec["model"]["tp"] if spec.get("supplement_case") else 256
         if (options.count(flag) != 1 or args[options.index(flag):options.index(flag)+2] != [flag, str(divisor)]
                 or spec["contract"]["padded_vocab_size"] != vocabulary(spec["model_name"])
-                or ("--padded-vocab-size" in options) != (spec["model_name"] in MISTRAL)):
+                or ("--padded-vocab-size" in options) != (spec["model_name"] in DENSE_GPT)):
             raise ValueError("chain requires fixed padded vocabulary")
     overlap_option = "--nonuniform-overlap-grad-reduce"
     formal = spec["mode"] != "smoke"

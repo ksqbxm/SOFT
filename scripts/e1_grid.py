@@ -10,7 +10,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "Megatron-LM")]
 
-from experiments.e2e_eval.config import ENV, IMAGE, MISTRAL, MODELS, train_argv, vocabulary
+from experiments.e2e_eval.config import ENV, IMAGE, DENSE_GPT, MODELS, train_argv, vocabulary
 from experiments.e2e_eval.dataset_helpers import check
 from experiments.e2e_eval.planner_cpu.recovery_decision.calibration import hw_digest
 from experiments.e2e_eval.planner_cpu.recovery_decision.layout_gen import (
@@ -43,26 +43,26 @@ REDUCED_14B = {
 # Keep the original 8B diagnostics separate. Chain grids fit every TP and
 # role from the current model, with 16 microbatches and full recomputation.
 CHAIN_GRIDS = {
-    "m7b": {
-        "fitting-2n-m7b-A": [(1, 1), (2, 4), (8, 16), (4, 10), (1, 1)],
-        "fitting-2n-m7b-B": [(2, 4), (1, 2), (1, 4), (2, 8), (8, 10), (2, 4)],
-        "fitting-2n-m7b-C": [(8, 11), (4, 11), (4, 10)],
-        "fitting-2n-m7b-D": [(4, 7), (4, 9), (8, 16)],
-        "holdout-2n-m7b-E": [(1, 2), (1, 3), (2, 6), (4, 9), (8, 12)],
+    "g6b7": {
+        "fitting-2n-g6b7-A": [(1, 1), (2, 4), (8, 16), (4, 10), (1, 1)],
+        "fitting-2n-g6b7-B": [(2, 4), (1, 2), (1, 4), (2, 8), (8, 10), (2, 4)],
+        "fitting-2n-g6b7-C": [(8, 11), (4, 11), (4, 10)],
+        "fitting-2n-g6b7-D": [(4, 7), (4, 9), (8, 16)],
+        "holdout-2n-g6b7-E": [(1, 2), (1, 3), (2, 6), (4, 9), (8, 12)],
     },
-    "m12b": {
-        "fitting-2n-m12b-A": [(1, 1), (2, 4), (8, 24), (4, 10), (1, 1)],
-        "fitting-2n-m12b-B": [(2, 4), (1, 2), (1, 4), (2, 10), (8, 16), (2, 4)],
-        "fitting-2n-m12b-C": [(8, 17), (4, 13), (4, 10)],
-        "fitting-2n-m12b-D": [(4, 9), (4, 9), (8, 22)],
-        "holdout-2n-m12b-E": [(1, 2), (1, 3), (2, 6), (4, 11), (8, 18)],
+    "g13b": {
+        "fitting-2n-g13b-A": [(1, 1), (2, 4), (8, 24), (4, 10), (1, 1)],
+        "fitting-2n-g13b-B": [(2, 4), (1, 2), (1, 4), (2, 10), (8, 16), (2, 4)],
+        "fitting-2n-g13b-C": [(8, 17), (4, 13), (4, 10)],
+        "fitting-2n-g13b-D": [(4, 9), (4, 9), (8, 22)],
+        "holdout-2n-g13b-E": [(1, 2), (1, 3), (2, 6), (4, 11), (8, 18)],
     },
-    "m24b": {
-        "fitting-3n-m24b-A": [(1, 1), (2, 3), (8, 14), (8, 15), (4, 6), (1, 1)],
-        "fitting-3n-m24b-B": [(2, 3), (1, 1), (1, 2), (2, 4), (8, 13), (8, 14), (2, 3)],
-        "fitting-3n-m24b-C": [(8, 13), (8, 14), (4, 7), (4, 6)],
-        "fitting-3n-m24b-D": [(4, 6), (4, 6), (8, 14), (8, 14)],
-        "holdout-3n-m24b-E": [(1, 1), (1, 2), (2, 4), (4, 7), (8, 13), (8, 13)],
+    "g30b": {
+        "fitting-3n-g30b-A": [(1, 1), (2, 4), (8, 17), (8, 17), (4, 8), (1, 1)],
+        "fitting-3n-g30b-B": [(2, 4), (1, 1), (1, 2), (2, 5), (8, 16), (8, 16), (2, 4)],
+        "fitting-3n-g30b-C": [(8, 15), (8, 16), (4, 9), (4, 8)],
+        "fitting-3n-g30b-D": [(4, 8), (4, 8), (8, 16), (8, 16)],
+        "holdout-3n-g30b-E": [(1, 1), (1, 2), (2, 4), (4, 8), (8, 16), (8, 17)],
     },
     "8b": {
         "fitting-2n-8b-A": [(1, 1), (2, 4), (8, 20), (4, 10), (1, 1)],
@@ -99,7 +99,8 @@ def e1_shape(model_name):
     return qwen3_8b_shape(hidden_size=dims.hidden_size, num_attention_heads=dims.num_attention_heads,
                           num_query_groups=dims.num_query_groups, kv_channels=dims.kv_channels,
                           ffn_hidden_size=dims.ffn_hidden_size, vocab_size=dims.padded_vocab_size,
-                          recompute_full=dims.recompute_granularity == "full")
+                          recompute_full=dims.recompute_granularity == "full",
+                          learned_positions=2048 if model_name.removesuffix("-control") in DENSE_GPT else 0)
 
 
 def reduced_layout(name):
@@ -199,7 +200,7 @@ def worker(layout, run, iters):
         args += ["--nonuniform-parallel-profile-timers-warmup", "3"]
     # The normal tokenizer pads to the layout's TP LCM. Keep the 8b anchor
     # fixed even when calibration deliberately varies that LCM.
-    if model_name != "14b" and model_name not in MISTRAL:
+    if model_name != "14b" and model_name not in DENSE_GPT:
         args += ["--padded-vocab-size", "152576" if model_name else "152064"]
     args[args.index("--nonuniform-parallel-profile-timers-output") + 1] = str(run / "profile.jsonl")
     run.mkdir(parents=True, exist_ok=True)
@@ -229,7 +230,7 @@ if __name__ == "__main__":
     grid.add_argument("--hbm-gib", type=float, required=True)
     grid.add_argument("--reduced", action="store_true")
     grid.add_argument("--model", choices=("8b", "14b", "8b-control", "32b-control",
-                                          *(f"{m}-control" for m in MISTRAL)), default="8b")
+                                          *(f"{m}-control" for m in DENSE_GPT)), default="8b")
     launch = sub.add_parser("worker")
     launch.add_argument("layout", type=Path)
     launch.add_argument("run", type=Path)

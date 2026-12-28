@@ -1,4 +1,4 @@
-"""Independent Mistral burst-v4 entry point. Never reuse a Qwen decision table."""
+"""Independent Dense GPT burst-v5 entry point. Never reuse a Qwen decision table."""
 import argparse
 import os
 import sys
@@ -8,12 +8,12 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from experiments.e2e_eval.config import (
-    BURST_V4_SHA256,
+    BURST_V5_SHA256,
+    DENSE_GPT,
     ENV,
-    MISTRAL,
     RECOVERY_PROBE_ENV,
     digest,
-    mistral_shape,
+    gpt_shape,
     read_json,
     source_identity,
     write_json,
@@ -27,11 +27,11 @@ from scripts import chain_run, chain_stages
 
 
 def cache_sha(name):
-    return sha(Path(MISTRAL[name]["cache"]) / "cache.json")
+    return sha(Path(DENSE_GPT[name]["cache"]) / "cache.json")
 
 
 def verified_dp(path, name, commit):
-    world = MISTRAL[name]["world_size"]
+    world = DENSE_GPT[name]["world_size"]
     dp = validate_dp_sync(read_json(path), world, model=name)
     report = read_json(path.with_name("t0.json"))
     spec = read_json(path.parent / f"soft-{name}-no_fault-r0/spec.json")
@@ -58,7 +58,7 @@ def build_tables(name, output, library=None, dp_path=None, cases=None, commit=No
         table.update(sequence_sha256=sha(raw))
         tables = {"smoke": table}
     else:
-        world = MISTRAL[name]["world_size"]
+        world = DENSE_GPT[name]["world_size"]
         dp = verified_dp(dp_path, name, commit)
         calibration = cp.load_library(library, name)
         if "sync_probe" not in calibration:
@@ -68,7 +68,7 @@ def build_tables(name, output, library=None, dp_path=None, cases=None, commit=No
             trace = burst_trace(world, name, case)
             table = cp.replay(name, dp["pp"], trace, trace["mtti_s"], cp.BUDGET, calibration,
                               global_uniform=True, dp_sync=dp, initial_tp=dp["tp"])
-            table.update(sequence_sha256=BURST_V4_SHA256)
+            table.update(sequence_sha256=BURST_V5_SHA256)
             tables[case] = table
     summary = {}
     for case, table in tables.items():
@@ -85,18 +85,18 @@ def build_tables(name, output, library=None, dp_path=None, cases=None, commit=No
 def load_table(name, case, root, library, dp_path):
     from experiments.e2e_eval import chain_planner as cp
 
-    world = MISTRAL[name]["world_size"]
+    world = DENSE_GPT[name]["world_size"]
     table = read_json(root / (case + ".json"))
     row = read_json(root / "summary.json")[case]
     dp = verified_dp(dp_path, name, source_identity()["commit"])
     calibration = cp.load_library(library, name)
     if (not row["gate_ok"] or not cp._summary(table, row["file"], checked_probe(chain_run.PROBE))["gate_ok"]
-            or digest(table) != row["digest"] or table["sequence_sha256"] != BURST_V4_SHA256
+            or digest(table) != row["digest"] or table["sequence_sha256"] != BURST_V5_SHA256
             or table["calibration_digest"] != digest(calibration) or "sync_probe" not in calibration
             or table["model"] != name or table["world_size"] != world or table["sequence_id"] != case
             or table["dp_sync"] != dp
             or (table["tp"], table["pp"]) != (dp["tp"], dp["pp"])):
-        raise ValueError("wrong or unverified Mistral T3 table")
+        raise ValueError("wrong or unverified Dense GPT T3 table")
     event, = table["events"]
     active = [r for rep in event["layout"]["replicas"] for stage in rep["stages"] for r in stage["ranks"]]
     if (event["min_copies"] < 1 or event["zero_copies"] or sorted(active) != event["active_ranks"]
@@ -109,7 +109,7 @@ def load_table(name, case, root, library, dp_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("samples", "smoke", "t0", "t3", "main", "cpu"))
-    parser.add_argument("--model", choices=MISTRAL, required=True)
+    parser.add_argument("--model", choices=DENSE_GPT, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--tokenizer", type=Path)
     parser.add_argument("--tp", type=int, default=4)
@@ -124,7 +124,7 @@ def main():
     batch.allocation_pool.add_options(parser)
     args = parser.parse_args()
     phase, name = args.phase, args.model
-    world = MISTRAL[name]["world_size"]
+    world = DENSE_GPT[name]["world_size"]
     if args.case and args.case not in burst_cases(world):
         parser.error("case is not frozen at this scale")
     if phase == "cpu":
@@ -135,7 +135,7 @@ def main():
     if phase in ("main", "t3") and not (args.library and args.dp_sync):
         parser.error("provide --library and --dp-sync from this model")
     if phase == "t0":
-        mistral_shape(name, world, args.tp, args.pp)
+        gpt_shape(name, world, args.tp, args.pp)
     if not args.dry_run and (not os.getenv("TMUX") or source_identity()["dirty"]):
         parser.error("run inside tmux from a clean worktree")
     if phase == "main":
@@ -161,7 +161,7 @@ def main():
         t0_source=args.dp_sync.parent.parent / "source.json" if phase == "main" else None,
         build_missing_index=True))
     if phase == "samples":
-        suite.step(1, suite.root / "export.log", "scripts/mistral_samples.py", name, args.tokenizer,
+        suite.step(1, suite.root / "export.log", "scripts/gpt_samples.py", name, args.tokenizer,
                    source_identity()["commit"], env=chain_stages.CPU_ENV, timeout=1800)
     elif phase == "t0":
         part = "t0-" + name
@@ -178,7 +178,7 @@ def main():
                 extra += ["--case", args.case]
             suite.step(1, suite.root / "imports.log", "scripts/cpu_import_smoke.py", "chain",
                        env=chain_stages.CPU_ENV, timeout=300)
-            suite.step(1, suite.root / "planner.log", "scripts/mistral_burst.py", "cpu", "--output",
+            suite.step(1, suite.root / "planner.log", "scripts/gpt_burst.py", "cpu", "--output",
                        suite.root / "tables", "--model", name, "--commit", source_identity()["commit"], *extra, env=chain_stages.CPU_ENV, timeout=3600)
             if not suite.dry:
                 if phase == "t3":

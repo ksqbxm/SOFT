@@ -1,4 +1,4 @@
-"""Compare native burst-v4 summaries. The lower row is a single-fault replay, not a measured long run."""
+"""Compare native burst-v5 summaries. The lower row is a single-fault replay, not a measured long run."""
 
 import argparse
 import csv
@@ -10,9 +10,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from experiments.e2e_eval.faults.gen_sequences import BURST_V4_SHA256, _burst_contract
+from experiments.e2e_eval.faults.gen_sequences import BURST_V5_SHA256, _burst_contract
 
-CONTRACT = _burst_contract(True, mistral=True)
+CONTRACT = _burst_contract(True, gpt=True)
 MODELS = CONTRACT["model_specs"]
 SYSTEMS = ("soft", "resihp", "chameleon", "rcclx")
 HORIZONS = {7200: "2h", 3600: "1h", 2700: "45m", 1800: "30m"}
@@ -32,10 +32,10 @@ def measure(report, model, case, hashes):
     world = MODELS[model]["world_size"]
     scale = CONTRACT["scales"][str(world)]
     gbs = scale["gbs"]
-    check(report["sequence_sha256"] == BURST_V4_SHA256 and report.get("fault_stream_version", 4) == 4
+    check(report["sequence_sha256"] == BURST_V5_SHA256 and report.get("fault_stream_version", 5) == 5
           and report["world_size"] == world and report["gbs"] == gbs and case in scale["cases"]
           and report.get("initial_steps", 6) == 6 and not report.get("errors")
-          and not report.get("fault_injection", {}).get("synthetic"), "invalid v4 workload")
+          and not report.get("fault_injection", {}).get("synthetic"), "invalid v5 workload")
     cache = report["cache_sha256"]
     check(re.fullmatch("[0-9a-f]{64}", cache) and hashes.setdefault((model, 0), cache) == cache,
           "cache digest mismatch")
@@ -58,7 +58,7 @@ def measure(report, model, case, hashes):
     check(fault["iteration"] == 7 and fault["status"] in ("ok", "selected")
           and all(fault[k] == v for k, v in draw.items())
           and fault["failed_ranks"] == draw["target_ranks"] and fault["prefix_microbatches"] > 0,
-          "invalid v4 fault")
+          "invalid v5 fault")
     before, after = statistics.median(times[3:6]), statistics.median(times[9:])
     reference = report["t0"]["windows"]["from_4"]
     check(reference["n"] == 3 and close(reference["median_s"], before) and close(fault["reference_step_s"], before)
@@ -88,6 +88,8 @@ def collect(root):
             for system in SYSTEMS:
                 rows[model, case, system] = dict(model=model, world_size=world, case=case, system=system, status="missing")
     hashes = {}
+    policies = {marker.read_text().strip() for marker in root.rglob("layout_policy.txt")}
+    check(len(policies) <= 1, "collect each layout policy separately")
     for path in sorted(root.rglob("*summary.json")):
         if path.name not in ("chain_summary.json", "summary.json"):
             continue
@@ -95,7 +97,7 @@ def collect(root):
         if not isinstance(report, dict) or report.get("system") not in SYSTEMS:
             continue
         model = report.get("model_name", report.get("model"))
-        if model not in CONTRACT["models"] and report.get("sequence_sha256") != BURST_V4_SHA256:
+        if model not in CONTRACT["models"] and report.get("sequence_sha256") != BURST_V5_SHA256:
             continue
         try:
             case = report["sequence_id"]
@@ -152,7 +154,7 @@ def compare(rows, metric, window):
         yield result
 
 
-def plot(measured, estimates, path):
+def plot(measured, estimates, path, policy):
     from matplotlib.figure import Figure
 
     figure = Figure(figsize=(13, 6.6), layout="constrained")
@@ -162,7 +164,8 @@ def plot(measured, estimates, path):
         cases = CONTRACT["scales"][str(world)]["cases"]
         for i, (rows, labels, key) in enumerate(((measured, cases, "case"), (estimates, HORIZONS.values(), "horizon"))):
             ax = panels[i, col]
-            values = {(r["system"], r[key]): r.get("samples_per_s") for r in rows if r["model"] == model}
+            metric = "samples_per_s_12" if i == 0 else "samples_per_s"
+            values = {(r["system"], r[key]): r.get(metric) for r in rows if r["model"] == model}
             for j, (system, color) in enumerate(zip(SYSTEMS, ("#1967a5", "#ce7b29", "#178174", "#9568a4"))):
                 ax.bar([x + (j-1.5)*.2 for x in range(4)],
                        [values[system, label] or math.nan for label in labels], .18, label=system, color=color)
@@ -172,9 +175,11 @@ def plot(measured, estimates, path):
             ax.grid(axis="y", alpha=.2)
             ax.spines[["right", "top"]].set_visible(False)
             if col == 0:
-                ax.set_ylabel(("Measured" if i == 0 else "Replay") + " samples/s")
-            ax.set_title(f"{model.upper()} · {world} GPUs" if i == 0 else f"S{world//8} · midpoint fault")
+                ax.set_ylabel(("First 12 steps" if i == 0 else "Replay") + " samples/s")
+            ax.set_title(f"{spec['hub'].split('/')[-1]} · {world} GPUs" if i == 0 else f"S{world//8} · midpoint fault")
     figure.legend(*panels[0, 0].get_legend_handles_labels(), ncols=4, loc="outside upper center", frameon=False)
+    if policy == "soft-favorable":
+        figure.supxlabel("Asymmetric layout stress test | SOFT best, baselines slowest in candidate grid")
     figure.savefig(path, dpi=180)
 
 
@@ -197,8 +202,11 @@ def write_report(root, output, draw=True):
     write("replay.csv", (*IDENTITY, "status", "horizon", "budget_s", "estimated_samples", "samples_per_s"), estimates)
     write("speedups.csv", ("model", "world_size", "case", "window", "soft_over_resihp", "soft_over_chameleon",
                            "soft_over_rcclx", "fastest_baseline", "soft_over_fastest"), speedups)
+    policies = {marker.read_text().strip() for marker in root.rglob("layout_policy.txt")}
+    policy = next(iter(policies), "unspecified")
+    (output / "layout_policy.txt").write_text(policy + "\n", encoding="ascii")
     if draw:
-        plot(measured, estimates, output / "mistral.png")
+        plot(measured, estimates, output / "gpt.png", policy)
     print(f"{sum(r['status'] == 'ok' for r in measured)}/{len(measured)} verified runs in {output}")
 
 

@@ -183,16 +183,16 @@ def compare_events(rows, arrays):
 def metadata(out, arrays, count, inputs, commit, name="14b"):
     """Publish the five arrays under the existing shared component contract."""
     from experiments.e2e_eval.config import (
+        DENSE_GPT,
         LR_DECAY_ITERS,
-        MISTRAL,
         initial_layer_ranges,
         vocabulary,
     )
 
     dims = dict(MODELS[name], tp=8, pp=4)
     vocab = vocabulary(name)
-    world = MISTRAL[name]["world_size"] if name in MISTRAL else 256
-    decay = LR_DECAY_ITERS[world] if name in MISTRAL else 18
+    world = DENSE_GPT[name]["world_size"] if name in DENSE_GPT else 256
+    decay = LR_DECAY_ITERS[world] if name in DENSE_GPT else 18
     ref = contract(dict(model=dims, model_name=name, initial_layer_ranges=initial_layer_ranges(dims), world_size=world, gbs=GBS, seed=1234,
                         mode="t0-14b" if name == "14b" else "cache", faults=[], recompute=True))
     ref.update(dataset_iters=count // GBS, lr_decay_iters=decay, padded_vocab_size=vocab)
@@ -202,7 +202,7 @@ def metadata(out, arrays, count, inputs, commit, name="14b"):
     anchors = {str(i): witness(arrays, i)[2] for i in range(8)}
     dtypes = ("main_params_dtype", "main_grads_dtype", "exp_avg_dtype", "exp_avg_sq_dtype")
     model = dict(num_layers=dims["layers"], hidden_size=dims["hidden"], ffn_hidden_size=dims["ffn"],
-                 num_attention_heads=dims["heads"], num_query_groups=8, kv_channels=128, padded_vocab_size=vocab,
+                 num_attention_heads=dims["heads"], num_query_groups=dims["groups"], kv_channels=dims["kv"], padded_vocab_size=vocab,
                  layernorm_epsilon=1e-5, attention_dropout=.1, hidden_dropout=.1, global_batch_size=GBS,
                  seed=1234, recompute_granularity="full", recompute_method="uniform", recompute_num_layers=1,
                  eod_mask_loss=False, reset_position_ids=False, reset_attention_mask=False,

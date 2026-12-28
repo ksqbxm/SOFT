@@ -1,6 +1,6 @@
 """Guard one controller on the login node.
 
-python3 -B soft/scripts/mistral_guard.py --jobids J1,J2 -- rh/scripts/run_resihp_chain.py ...
+python3 -B soft/scripts/gpt_guard.py --jobids J1,J2 -- rh/scripts/run_resihp_chain.py ...
 With no command, print the exclusion option for the current scheduling snapshot.
 For offline previews, invoke the controller directly without this cluster preflight.
 """
@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 RUNS = Path("/public/home/qianyj1/harry/lxh/e2e_runs")
 BAD = {"a14r4n15", "a12r3n06", "f14r1n01", "f14r1n02"}
-CONTROLLERS = {"soft/scripts/mistral_burst.py", "soft/scripts/batch4_cluster.py",
+CONTROLLERS = {"soft/scripts/gpt_burst.py", "soft/scripts/batch4_cluster.py",
                "rh/scripts/run_resihp_chain.py", "ch/scripts/chain_run.py", "nx/hygon_adapter/run.py"}
 
 

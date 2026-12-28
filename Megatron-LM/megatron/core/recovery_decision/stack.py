@@ -107,7 +107,7 @@ def _validate_cross_layout_sync(data):
         return
     evidence = data.get("sync_probe", {})
     model = data.get("model_name")
-    nodes = {"8b": 4, "14b": 4, "32b": 8, "m7b": 4, "m12b": 4, "m24b": 6}
+    nodes = {"8b": 4, "14b": 4, "32b": 8, "g6b7": 4, "g13b": 4, "g30b": 6}
     if model not in nodes:
         raise ValueError("unknown cross-layout sync model")
     expected = dict(model=model, nodes=nodes[model], dp=2,
@@ -291,6 +291,8 @@ def _gpt_model_shape(args):
         ffn_hidden_size=args.ffn_hidden_size,
         vocab_size=getattr(args, "padded_vocab_size", None) or getattr(args, "vocab_size", 0),
         kv_channels=getattr(args, "kv_channels", None),
+        learned_positions=(args.max_position_embeddings if getattr(args, "position_embedding_type", None)
+                           == "learned_absolute" and not getattr(args, "swiglu", True) else 0),
         recompute_full=getattr(args, "recompute_granularity", None) == "full",
         sequence_parallel=bool(getattr(args, "sequence_parallel", False)),
         flash_attention=bool(getattr(args, "use_flash_attn", False)),

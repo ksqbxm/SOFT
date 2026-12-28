@@ -17,15 +17,15 @@ from unittest.mock import patch
 from .config import (
     CHAIN_SMOKE_MODEL,
     CONTROL_PATH,
+    DENSE_GPT,
     ENV,
     IMAGE,
-    MISTRAL,
     MODELS,
     RECOVERY_PROBE_ENV,
     chain_hbm_profile,
     digest,
+    gpt_shape,
     layout,
-    mistral_shape,
     rank_mapping,
     read_json,
     vocabulary,
@@ -52,18 +52,21 @@ EXPECTED = {"14b": (40, 1140), "32b": (2, 64)}
 
 def model_args(model: str, mtti: int, *, smoke=False) -> SimpleNamespace:
     """Build the production model context without importing training entrypoints."""
-    dims = MODELS[model] if not smoke or model in MISTRAL else CHAIN_SMOKE_MODEL
+    dims = MODELS[model] if not smoke or model in DENSE_GPT else CHAIN_SMOKE_MODEL
     return SimpleNamespace(
+        normalization="LayerNorm" if model in DENSE_GPT else "RMSNorm",
+        position_embedding_type="learned_absolute" if model in DENSE_GPT else "rope",
+        max_position_embeddings=2048, swiglu=model not in DENSE_GPT,
         num_layers=dims["layers"], hidden_size=dims["hidden"], ffn_hidden_size=dims["ffn"],
         num_attention_heads=dims["heads"], num_query_groups=dims["groups"], kv_channels=dims["kv"],
-        padded_vocab_size=vocabulary(model), qk_layernorm=model not in MISTRAL, global_batch_size=128, micro_batch_size=1, seq_length=2048,
+        padded_vocab_size=vocabulary(model), qk_layernorm=model not in DENSE_GPT, global_batch_size=128, micro_batch_size=1, seq_length=2048,
         bf16=True, timing_log_level=0, overlap_grad_reduce=False, sequence_parallel=False,
         recompute_granularity="full", use_flash_attn=False, recovery_mtti_seconds=mtti,
     )
 
 
 def parameter_schema(args: SimpleNamespace) -> dict:
-    """Match logical parameter shapes, paths and TP sharding in the dense Qwen model."""
+    """Match logical parameter shapes, paths and TP sharding in Qwen or Dense GPT."""
     h, f, kv = args.hidden_size, args.ffn_hidden_size, args.kv_channels
     q = args.num_attention_heads * kv
     vocab = ParameterSpec(0, 1, (args.padded_vocab_size, h))
@@ -79,7 +82,17 @@ def parameter_schema(args: SimpleNamespace) -> dict:
     }
     if not getattr(args, "qk_layernorm", True):
         del weights["self_attention.q_layernorm"], weights["self_attention.k_layernorm"]
+    extras = {}
+    if getattr(args, "position_embedding_type", None) == "learned_absolute":
+        weights["mlp.linear_fc1"] = ParameterSpec(0, 1, (f, h))
+        extras[ParameterSemanticId("embedding", None, "position_embeddings.weight")] = ParameterSpec(
+            None, 1, (args.max_position_embeddings, h))
+        extras[ParameterSemanticId("final_norm", None, "bias")] = norm
+        for i in range(args.num_layers):
+            for name in ("input_layernorm", "pre_mlp_layernorm"):
+                extras[ParameterSemanticId("decoder", i, name + ".bias")] = norm
     return {
+        **extras,
         ParameterSemanticId("embedding", None, "word_embeddings.weight"): vocab,
         ParameterSemanticId("output", None, "weight"): vocab,
         ParameterSemanticId("final_norm", None, "weight"): norm,
@@ -105,7 +118,7 @@ def load_library(path: Path, model: str = "14b") -> dict:
     data = read_json(path)
     provenance = data.get("provenance", {})
     hw = data.get("hardware_env", {})
-    expected = dict(nodes=3 if model in ("32b", "m24b") else 2, dp=1, global_batch_size=16, seq_length=2048, micro_batch_size=1,
+    expected = dict(nodes=3 if model in ("32b", "g30b") else 2, dp=1, global_batch_size=16, seq_length=2048, micro_batch_size=1,
                     overlap_grad_reduce=False, recompute_granularity="full")
     if (data.get("model_name") != model or data.get("image") != IMAGE or hw.get("TORCH_COMPILE_DISABLE") != "1"
             or any(data.get("workload", {}).get(k) != v for k, v in expected.items())
@@ -249,13 +262,13 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
            memory_feasible: bool = False, initial_tp: int = 4) -> dict:
     """Walk one sequence. A failure closes only this path. No later event is silently removed."""
     v2 = global_uniform is not None
-    burst = sequence.get("schema_version") in (3, 4)
-    if model in MISTRAL and not smoke:
+    burst = sequence.get("schema_version") in (3, 5)
+    if model in DENSE_GPT and not smoke:
         if not burst:
-            raise ValueError("Mistral requires a v4 burst")
-        mistral_shape(model, sequence["world_size"], initial_tp, pp)
+            raise ValueError("Dense GPT requires a v5 burst")
+        gpt_shape(model, sequence["world_size"], initial_tp, pp)
     elif initial_tp != 4:
-        raise ValueError("only v4 permits a different TP")
+        raise ValueError("only v5 permits a different TP")
     if memory_feasible and (not v2 or model != "32b" or smoke or burst or budget != BUDGET):
         raise ValueError("steady headroom retry is for standard 32B A-11 only")
     if burst:
@@ -266,7 +279,7 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
                 or dp_sync.get("dp") != world // (pp * initial_tp)):
             raise ValueError("burst requires the frozen trace and matching calibration")
     elif smoke:
-        if model not in ("14b", *MISTRAL) or pp != 2 or library:
+        if model not in ("14b", *DENSE_GPT) or pp != 2 or library:
             raise ValueError("expected scaled 14B smoke without library")
     elif v2 and model != "14b":
         world = sequence["world_size"]
@@ -278,7 +291,7 @@ def replay(model: str, pp: int, sequence: dict, mtti: int, budget: float, librar
         raise ValueError("14B requires a library, 32B uses only priors")
     args = model_args(model, mtti, smoke=smoke and v2)
     if v2:
-        if model not in MISTRAL and pp != (2 if smoke else 8):
+        if model not in DENSE_GPT and pp != (2 if smoke else 8):
             raise ValueError("TP4 chain topology mismatch")
         args.global_batch_size = (256 if smoke else 1024 if sequence["sequence_id"].startswith("T4-")
                                   else 4 * sequence["world_size"])

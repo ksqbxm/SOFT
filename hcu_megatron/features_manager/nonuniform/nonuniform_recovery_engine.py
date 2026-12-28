@@ -410,7 +410,7 @@ def install_recovery_engine(*, args, runtime, model=None):
         layout, faults,
         stage_memory_bytes=lambda stage: stage_param_count(
             stage.num_layers, first=stage.layer_start == 0, last=stage.layer_end == layout.num_layers,
-            model=shape,
+            model=shape, tp=stage.tp_size,
         ) * shape.bytes_factor / stage.tp_size,
         hbm_bytes_per_gpu=_planner_hbm_limit(library),
         ranks_per_node=int(os.environ.get("LOCAL_WORLD_SIZE", 8)),

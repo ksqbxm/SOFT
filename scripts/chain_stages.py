@@ -9,7 +9,7 @@ from pathlib import Path
 from experiments.e2e_eval.chain_report import _peaks, _step, _windows
 from experiments.e2e_eval.config import (
     CHAIN_NO_FAULT,
-    MISTRAL,
+    DENSE_GPT,
     P3_MODES,
     ROOT,
     T0_MODELS,
@@ -115,7 +115,7 @@ def memory_report(run: Path) -> dict:
     shared = spec["mode"] in CHAIN_NO_FAULT
     world, count = spec["world_size"], spec["train_iters"]
     model = T0_MODELS.get(spec["mode"], "14b" if shared else "32b")
-    if model in MISTRAL:
+    if model in DENSE_GPT:
         tp, pp, gbs = spec["model"]["tp"], spec["model"]["pp"], 4 * world
     elif "supplement_case" in spec:
         tp, pp = spec["model"]["tp"], spec["model"]["pp"]

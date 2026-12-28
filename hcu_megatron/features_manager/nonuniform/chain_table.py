@@ -8,14 +8,12 @@ from datetime import timedelta
 from pathlib import Path
 
 import torch.distributed as dist
-from megatron.core.nonuniform_parallel_layout import (NonuniformParallelLayout,
-                                                      migration_is_feasible)
-from megatron.core.nonuniform_parallel_recovery_policy import (
-    RecoveryAction, RecoveryDecision)
+from megatron.core.nonuniform_parallel_layout import NonuniformParallelLayout, migration_is_feasible
+from megatron.core.nonuniform_parallel_migration import param_schema_digest
+from megatron.core.nonuniform_parallel_recovery_policy import RecoveryAction, RecoveryDecision
 from megatron.core.recovery_decision.stack import _model_fingerprint
 
-from experiments.e2e_eval.config import (chain_hbm_profile, digest, read_json,
-                                         write_json)
+from experiments.e2e_eval.config import DENSE_GPT, chain_hbm_profile, digest, read_json, write_json
 
 # The subprocess owns no device or process group. Keep the logical training
 # ranks fixed even when c10d WORLD compacts the backend ranks after each fault.
@@ -37,7 +35,7 @@ def validate_table(table, initial, args, faults, capacity):
             or not table["events"] or len(table["events"]) != len(faults)):
         raise ValueError("T3 table and live model, calibration or schedule disagree")
     external = table.get("recovery_external_bytes", 0)
-    profile = chain_hbm_profile(table["world_size"]) if table.get("tp") == 4 or table.get("fault_stream_version") == 4 else None
+    profile = chain_hbm_profile(table["world_size"]) if table.get("tp") == 4 or table.get("fault_stream_version") == 5 else None
     if profile and (table.get("recovery_profile") != profile or external != profile["reserve_bytes"]
             or table["recovery_limit_bytes"] != table["hardware_bytes"] - table["recovery_margin_bytes"] - external):
         raise ValueError("stale T3 recovery memory budget")
@@ -71,6 +69,8 @@ def install(args, layout, faults, schema, capacity, hbm):
     global _control, _worker, _timed_coordinator, _parking, _last_fault
     path = Path(os.environ["SOFT_CHAIN_TABLE"])
     table = read_json(path)
+    if table.get("model") in DENSE_GPT and table["param_schema_digest"] != param_schema_digest(schema):
+        raise ValueError("Dense GPT live parameter schema differs from the offline T3 migration plan")
     args._chain_targets, coordinator = validate_table(table, layout, args, faults, capacity)
     _control = dist.PrefixStore("nu-chain/", dist.distributed_c10d._get_default_store())
     _parking, _last_fault = None, 0
@@ -85,7 +85,8 @@ def install(args, layout, faults, schema, capacity, hbm):
     if _timed_coordinator:
         return
     fields = ("num_layers hidden_size num_attention_heads num_query_groups ffn_hidden_size kv_channels "
-              "padded_vocab_size qk_layernorm seq_length decoder_seq_length global_batch_size micro_batch_size "
+              "padded_vocab_size qk_layernorm normalization position_embedding_type max_position_embeddings swiglu "
+              "seq_length decoder_seq_length global_batch_size micro_batch_size "
               "recompute_granularity sequence_parallel use_flash_attn fp32_residual_connection bf16 fp16 "
               "timing_log_level overlap_grad_reduce recovery_mtti_seconds").split()
     job = dict(table=table, args={k: getattr(args, k) for k in fields if hasattr(args, k)}, hbm=hbm,

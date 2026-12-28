@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts import mistral_guard as guard
+from scripts import gpt_guard as guard
 
 
 def test_snapshot(monkeypatch):

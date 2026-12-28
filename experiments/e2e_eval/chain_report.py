@@ -12,12 +12,28 @@ from collections import defaultdict
 from pathlib import Path
 
 if __package__:
-    from .config import MISTRAL, digest, parse_json, rank_mapping, read_json, vocabulary, write_json
+    from .config import (
+        DENSE_GPT,
+        digest,
+        parse_json,
+        rank_mapping,
+        read_json,
+        vocabulary,
+        write_json,
+    )
     from .dp_exposure import exposure
     from .faults.gen_sequences import V2, read_sequence, registered_burst, resolve_event
     from .shared_samples import COUNT, GBS, VOCAB, committed_rows, verify_batch
 else:
-    from config import MISTRAL, digest, parse_json, rank_mapping, read_json, vocabulary, write_json
+    from config import (
+        DENSE_GPT,
+        digest,
+        parse_json,
+        rank_mapping,
+        read_json,
+        vocabulary,
+        write_json,
+    )
     from dp_exposure import exposure
     from faults.gen_sequences import V2, read_sequence, registered_burst, resolve_event
     from shared_samples import COUNT, GBS, VOCAB, committed_rows, verify_batch
@@ -295,7 +311,7 @@ def _check_kill(report, event, active, window):
 
 
 def _measure(summary, run, table, errors):
-    prefix = 6 if table.get("model") in MISTRAL else T0
+    prefix = 6 if table.get("model") in DENSE_GPT else T0
     meta = run / "measurements"
     receipt = read_json(meta / "shared_samples.json")
     clock = min(table["events"][-1]["active_ranks"])
@@ -313,7 +329,7 @@ def _measure(summary, run, table, errors):
         window = []
         for i in range(begin, end):
             step = _step(i, commits[i], ranks, gbs, receipt["batch_sha256"], clock, layout, table.get("padded_vocab_size", VOCAB))
-            if table.get("fault_stream_version") in (2, 3, 4):
+            if table.get("fault_stream_version") in (2, 3, 5):
                 step.update(active_count=len(ranks), idle_count=summary["world_size"]-lost-len(ranks))
             summary["steps"].append(step)
             window.append(step)
@@ -422,7 +438,7 @@ def _measure(summary, run, table, errors):
     summary["failed_fault_index"] = None
 
 def validate(report: dict) -> None:
-    prefix = 6 if report.get("model") in MISTRAL else T0
+    prefix = 6 if report.get("model") in DENSE_GPT else T0
     """Raise on an incomplete chain or an inconsistent physical layout, timing, loss or sample credit."""
     _check(report["status"] == "ok" and report["failed_fault_index"] is None,
            f"chain stopped at {report.get('failed_fault_index')}: {report.get('failure_reason')}")
@@ -468,7 +484,7 @@ def validate(report: dict) -> None:
         _check(not timed and report.get("fault_stream_version") == 2
                and (report["world_size"], report["sequence_id"], len(faults))
                in ((16, "smoke", 1), (64, "A-11-w64", 3)), "summary differs from the registered kill stream")
-    burst = report.get("fault_stream_version") in (3, 4)
+    burst = report.get("fault_stream_version") in (3, 5)
     if burst:
         stream = registered_burst(report)["events"]
         _check(not timed and len(faults) == 1, "wrong burst contract")
@@ -576,7 +592,7 @@ def _build(run, table, failure=None):
         location = read_json(provenance).get("placement")
         if location:
             report["placement"] = location
-    if table.get("fault_stream_version") in (2, 3, 4):
+    if table.get("fault_stream_version") in (2, 3, 5):
         report["fault_stream_version"] = table["fault_stream_version"]
     if table.get("memory_feasible_events"):
         report.update(memory_feasible=True, memory_feasible_events=table["memory_feasible_events"],

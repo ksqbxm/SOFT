@@ -151,7 +151,7 @@ def gradient_finish(
         start = max(stage.layer_start for stage in owners)
         if len({s.tp_size for s in owners}) > 1:
             count = stage_param_count(end - start, first=start == 0, last=end == layout.num_layers,
-                                      model=model)
+                                      model=model, tp=min(s.tp_size for s in owners))
             payload = 4 * count / min(stage.tp_size for stage in owners)
             arrive = max(row[pos] for row, pos in zip(clocks, positions))
             finish = arrive + ring_factor * payload / bandwidth
@@ -184,6 +184,7 @@ class DPSync:
     replicated_per_layer: int
     vocab_matrix: int
     final_norm: int
+    position_table: int = 0
 
     @classmethod
     def from_args(cls, args, shape):
@@ -191,13 +192,17 @@ class DPSync:
         if not 0 < bandwidth < float("inf"):
             raise ValueError("invalid DP gradient bandwidth")
         h = args.hidden_size
+        if shape.learned_positions:
+            return cls(bandwidth, int(shape.decoder_params_per_layer) - 4*h, 4*h,
+                       int(shape.embedding_params), 2*h, shape.learned_positions*h)
         return cls(bandwidth, int(shape.decoder_params_per_layer) - 2*h, 2*(h + (args.kv_channels if getattr(args, "qk_layernorm", True) else 0)),
                    int(shape.embedding_params), h)
 
     @lru_cache(maxsize=4096)
     def payload(self, layers, tp, first, last):
         weights = self.sharded_per_layer * layers + self.vocab_matrix * (int(first) + int(last))
-        return 4 * (weights // tp + self.replicated_per_layer * layers + self.final_norm * int(last))
+        return 4 * (weights // tp + self.replicated_per_layer * layers + self.final_norm * int(last)
+                    + self.position_table * int(first))
 
     def sizes(self, layout):
         return [(self.payload(stage.num_layers, stage.tp_size, i == 0, i == len(rep.stages)-1),

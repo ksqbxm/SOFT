@@ -6,7 +6,7 @@ if __package__:
     from .config import (
         CONTROL_PATH,
         DATA,
-        MISTRAL,
+        DENSE_GPT,
         TOKENIZER,
         cyclic_samples,
         digest,
@@ -18,7 +18,7 @@ else:
     from config import (
         CONTROL_PATH,
         DATA,
-        MISTRAL,
+        DENSE_GPT,
         TOKENIZER,
         cyclic_samples,
         digest,
@@ -35,8 +35,8 @@ TOKENIZER_SHA256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492
 
 
 def cache_for(spec):
-    if spec["model_name"] in MISTRAL:
-        return Path(MISTRAL[spec["model_name"]]["cache"])
+    if spec["model_name"] in DENSE_GPT:
+        return Path(DENSE_GPT[spec["model_name"]]["cache"])
     return CACHE
 
 
@@ -44,14 +44,14 @@ def applies(spec):
     """Model controls use the same immutable Qwen3 token rows as 14B."""
     if spec["method"] != "soft":
         return False
-    if spec["model_name"] in MISTRAL and spec.get("case_id") == "smoke":
+    if spec["model_name"] in DENSE_GPT and spec.get("case_id") == "smoke":
         return (spec["mode"], spec["world_size"], spec["gbs"]) == ("chain", 16, 256)
     if spec.get("supplement_case"):
         return (spec["model_name"] in ("8b", "14b", "32b") and spec["world_size"] in (56, 64, 128)
                 and spec["mode"] in ("t0-" + spec["model_name"], "chain") and cyclic_samples(spec))
     if spec["model_name"] != "14b":
         world, mode = spec.get("world_size"), spec.get("mode")
-        return (spec["model_name"] in ("8b", "32b", *MISTRAL) and world in (64, 128, 256)
+        return (spec["model_name"] in ("8b", "32b", *DENSE_GPT) and world in (64, 128, 256)
                 and spec["gbs"] == 4 * world
                 and (mode == "t0-" + spec["model_name"] or
                      (mode == "chain" and (spec.get("case_id") == CONTROL_PATH[world]
@@ -129,8 +129,8 @@ def verify(root, count=COUNT, model="14b"):
         if path.is_symlink() or sha(path) != expected:
             raise ValueError(f"shared cache checksum mismatch: {name}")
     contract = cache["reference_contract"]
-    if model in MISTRAL:
-        match = (contract["tokenizer"] == "NullTokenizer" and contract["data_path"] == MISTRAL[model]["cache"]
+    if model in DENSE_GPT:
+        match = (contract["tokenizer"] == "NullTokenizer" and contract["data_path"] == DENSE_GPT[model]["cache"]
                  and len(cache["evidence_identity"]["input_sha256"]["tokenizer.json"]) == 64)
     else:
         model = "14b"

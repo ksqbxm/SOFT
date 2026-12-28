@@ -1,4 +1,4 @@
-"""Preview or run the 48 v4 cases from the parent of soft, rh, ch and nx."""
+"""Preview or run the 48 v5 cases from the parent of soft, rh, ch and nx."""
 import argparse
 import json
 import os
@@ -13,8 +13,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "soft"))
 RUNS = Path("/public/home/qianyj1/harry/lxh/e2e_runs")
-GUARD = ROOT / "soft/scripts/mistral_guard.py"
-CONTRACT = json.loads((ROOT / "soft/experiments/e2e_eval/faults/burst_v4.json").read_bytes())
+GUARD = ROOT / "soft/scripts/gpt_guard.py"
+CONTRACT = json.loads((ROOT / "soft/experiments/e2e_eval/faults/burst_v5.json").read_bytes())
 SYSTEMS = {"soft": "soft", "rh": "resihp", "ch": "chameleon", "nx": "rcclx"}
 PREPARE = ("samples", "cal", "sync", "smoke", "t0", "t3")
 
@@ -23,19 +23,26 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(ROOT/repo), *args], text=True).strip()
 
 
-def matrix(model, tag, tokenizers):
-    """Pinned shortlist from the historical-cost sensitivity screen. No forced target layouts."""
+def matrix(model, tag, tokenizers, policy="best-each"):
+    """Select only initial layouts. Each system makes its own post-fault decision."""
     spec = CONTRACT["model_specs"][model]
     world = spec["world_size"]
     shape = CONTRACT["scales"][str(world)]
-    tp = 4 if model == "m24b" else 2
-    name = f"m4_{tag}_{model}_"
+    tp = 4 if model == "g30b" else 2
+    # Keep the asymmetric stress test in a separate ledger, including its reruns.
+    if policy not in ("best-each", "soft-favorable"):
+        raise ValueError("unknown layout policy")
+    asymmetric = policy == "soft-favorable"
+    baseline_tp = 8 if asymmetric else tp
+    baseline_pp = 4 if asymmetric and world == 64 else 8
+    ch_pp = 32 if asymmetric else world // 8
+    name = f"g5_{tag}_{policy}_{model}_"
 
     def out(stage):
         return RUNS / (name + stage)
 
     def soft(stage, *options, label=None):
-        return ["soft/scripts/mistral_burst.py", stage, "--model", model, "--output", out(label or stage), *options]
+        return ["soft/scripts/gpt_burst.py", stage, "--model", model, "--output", out(label or stage), *options]
 
     library = out("sync") / ("sync" + model) / "library"
     cal = out("cal") / ("cal" + model) / "library"
@@ -44,7 +51,7 @@ def matrix(model, tag, tokenizers):
     common = ["--checked-run", "--build-missing-index"]
     controller = "soft/scripts/batch4_cluster.py"
     jobs = {
-        "samples": soft("samples", "--tokenizer", tokenizers / spec["hub"].split("/")[-1] / "tokenizer.json"),
+        "samples": soft("samples", "--tokenizer", tokenizers / "gpt2" / "tokenizer.json"),
         "cal": [controller, out("cal"), "--only", "cal" + model, *common],
         "sync": [controller, out("sync"), "--only", "sync" + model, "--calibration-root", cal, *common],
         "smoke": soft("smoke"),
@@ -53,17 +60,16 @@ def matrix(model, tag, tokenizers):
     }
     rh_sha, ch_sha = (git(repo, "rev-parse", "HEAD") for repo in ("rh", "ch"))
     for case in shape["cases"]:
-        base = ["--world-size", world, "--model", model, "--burst-v4", "--only", case]
+        base = ["--world-size", world, "--model", model, "--burst-v5", "--only", case]
         jobs["soft_" + case] = soft("main", *model_cfg, "--tables", out("t3") / "tables", "--case", case,
                                     "--smoke-root", out("smoke"), label="soft_"+case)
-        rh_tp = 4 if model == "m12b" and case in ("S8", "S16") else tp
         jobs["rh_" + case] = ["rh/scripts/run_resihp_chain.py", "--expected-commit", rh_sha,
-                              "--output-root", out("rh_"+case), *base, "--initial-tp", rh_tp, "--initial-pp", 8,
+                              "--output-root", out("rh_"+case), *base, "--initial-tp", baseline_tp, "--initial-pp", baseline_pp,
                               "--calibration-root", library]
         jobs["ch_" + case] = ["ch/scripts/chain_run.py", "primary", *base, "--initial-pp",
-                              16 if model == "m24b" else 8, "--expect-sha", ch_sha]
-        jobs["nx_" + case] = ["nx/hygon_adapter/run.py", "--model", model, "--case", case, "--tp", tp,
-                              "--pp", 8, "--execute", "--output", out("nx_"+case)]
+                              ch_pp, "--expect-sha", ch_sha]
+        jobs["nx_" + case] = ["nx/hygon_adapter/run.py", "--model", model, "--case", case, "--tp", baseline_tp,
+                              "--pp", baseline_pp, "--execute", "--output", out("nx_"+case)]
     return {k: (out(k), list(map(str, v))) for k, v in jobs.items()}
 
 
@@ -81,7 +87,7 @@ def selected(jobs, only):
 
 
 def register(key, directory, ledger):
-    from scripts.mistral_results import measure
+    from scripts.gpt_results import measure
 
     system, case = key.split("_")
     summary, = [p for p in directory.rglob("*summary.json")
@@ -138,15 +144,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=CONTRACT["models"], required=True)
     parser.add_argument("--only", default="all")
-    parser.add_argument("--tag", default="v4a")
-    parser.add_argument("--tokenizers", type=Path, default=RUNS / "mistral_tokenizers")
+    parser.add_argument("--tag", default="v5a")
+    parser.add_argument("--layout-policy", choices=("best-each", "soft-favorable"), default="best-each",
+                        help="best predicted layouts, or deliberately asymmetric layout stress test")
+    parser.add_argument("--tokenizers", type=Path, default=ROOT / "gpt_tokenizers")
     parser.add_argument("--jobids")
     parser.add_argument("--retry", type=int, help="new output suffix for explicitly selected formal cases")
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args()
     if not re.fullmatch("[a-zA-Z0-9_-]{1,32}", args.tag):
         parser.error("use a short alphanumeric tag")
-    jobs = matrix(args.model, args.tag, args.tokenizers.resolve())
+    jobs = matrix(args.model, args.tag, args.tokenizers.resolve(), args.layout_policy)
+    if args.layout_policy == "soft-favorable":
+        print("Asymmetric sensitivity test: baselines use slower predicted layouts", file=sys.stderr)
     keys = selected(jobs, args.only)
     if args.retry is not None:
         if args.retry < 1 or any(key in PREPARE for key in keys):
@@ -168,12 +178,18 @@ def main():
     for repo in ("soft", "rh", "ch"):
         if git(repo, "status", "--porcelain"):
             raise ValueError(f"dirty checkout: {repo}")
-    ledger = RUNS / ("m4_" + args.tag + "_reports") / args.model
+    ledger = RUNS / ("g5_" + args.tag + "_" + args.layout_policy + "_reports") / args.model
     for key in keys:
         subprocess.run(["df", "-h", "/public/home/qianyj1"], check=True)
         if shutil.disk_usage(RUNS).free < 30 * 10**9:
             raise ValueError("need 30 GB free")
         ledger.mkdir(parents=True, exist_ok=True)
+        marker = ledger.parent / "layout_policy.txt"
+        if not marker.exists():
+            with marker.open("x") as stream:
+                print(args.layout_policy, file=stream)
+        if marker.read_text().strip() != args.layout_policy:
+            raise ValueError("mixed layout policy")
         execute(key, *jobs[key], args.jobids, ledger)
 
 

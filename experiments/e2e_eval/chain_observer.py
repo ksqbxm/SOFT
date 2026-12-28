@@ -83,7 +83,7 @@ class ChainObserver:
         self.number = 0
         self.interval_s = self.table.get("interval_s")
         self.deadline = None
-        self.prefix = 6 if spec.get("model_name") in ("m7b", "m12b", "m24b") else 20
+        self.prefix = 6 if spec.get("model_name") in ("g6b7", "g13b", "g30b") else 20
         self.next_iteration = None if self.interval_s else self.prefix
         self.last_injected = None
         self.done = False
@@ -172,18 +172,17 @@ class ChainObserver:
                          schedule, groups, p2p, args):
         """Run real uncommitted work up to the cooperative fault cut, never a partial optimizer update."""
         import torch
-        from megatron.core.tensor_parallel.random import (_get_all_rng_states,
-                                                          _set_all_rng_states)
+        from megatron.core.tensor_parallel.random import _get_all_rng_states, _set_all_rng_states
 
         if iteration != self.next_iteration:
             return None
         self.current = self.events[self.number]
-        if self.table.get("fault_stream_version") in (2, 3, 4):
+        if self.table.get("fault_stream_version") in (2, 3, 5):
             runtime = self.space["get_active_nonuniform_parallel_runtime"]()
             active = set(runtime.topology.layout.active_ranks)
             expected = (self.events[self.number - 1]["active_ranks"] if self.number
                         else range(self.table["world_size"]))
-            if self.table["fault_stream_version"] in (3, 4):
+            if self.table["fault_stream_version"] in (3, 5):
                 event, = registered_burst(self.table)["events"]
                 targets = event["target_ranks"]
             else:
@@ -302,8 +301,7 @@ class ChainObserver:
                 self._boundary(i, statistics.median(self.durations[3:]))
         elif i == self.last_injected:
             if self.idle:
-                from hcu_megatron.features_manager.nonuniform.chain_table import \
-                    record_chain_idle
+                from hcu_megatron.features_manager.nonuniform.chain_table import record_chain_idle
 
                 self._publish_signal(0)
                 record_chain_idle(self.number)

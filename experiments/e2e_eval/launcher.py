@@ -17,6 +17,7 @@ from config import (
     ATOMIC,
     CHAIN_NO_FAULT,
     DATA,
+    DENSE_GPT,
     ROOT,
     TOKENIZER,
     cyclic_samples,
@@ -513,13 +514,17 @@ def main() -> None:
             write_json(Path(attempt["directory"]) / f"hbm-host-{node_rank}.json", host_processes())
         cid = Path(attempt["directory"]) / f"node-{node_rank}.cid"
         run_owned_container(command, cid, Path(attempt["endpoint"]) if node_rank == 0 else None)
-    for path in (Path(TOKENIZER), Path(DATA + ".bin"), Path(DATA + ".idx")):
+    spec = read_json(args.spec)
+    if spec.get("model_name") in DENSE_GPT:
+        required = (Path(DENSE_GPT[spec["model_name"]]["cache"]) / "cache.json",)
+    else:
+        required = (Path(TOKENIZER), Path(DATA + ".bin"), Path(DATA + ".idx"))
+    for path in required:
         if not path.exists():
             raise FileNotFoundError(path)
     import torch
     if torch.cuda.device_count() != 8:
         raise RuntimeError("expected exactly 8 visible DCUs per node")
-    spec = read_json(args.spec)
     if (args.node_rank == 0 and "index_cache_policy" in spec and not spec.get("diagnostic")
             and "SOFT_EXCHANGE_TIMEOUT_S" not in spec["env"]):
         # Formal runs may bypass batch4_cluster.py. Check the shared worktree
